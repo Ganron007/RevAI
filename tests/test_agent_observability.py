@@ -140,3 +140,44 @@ def test_progress_sse_endpoint_emits_existing_lines(tmp_path, monkeypatch):
     body = b"".join(resp.response).decode("utf-8", "replace")
     assert 'data: {"event": "tool_start", "tool": "api_lookup"}' in body
     assert body.count("data: ") >= 2
+
+
+def test_orch_trace_endpoint_resolves_mode_when_omitted(tmp_path, monkeypatch):
+    import os
+    import time
+    try:
+        import app as app_mod
+        import v2_lib
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"app/v2_lib import unavailable: {exc}")
+
+    monkeypatch.setattr(app_mod, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
+    monkeypatch.delenv("REVAI_RUN_MODE", raising=False)
+    sha = "d" * 64
+    agentic_dir = tmp_path / sha / "agentic"
+    ui_dir = tmp_path / sha / "ui"
+    (agentic_dir / "deep_dive").mkdir(parents=True)
+    (ui_dir / "deep_dive").mkdir(parents=True)
+    # Two competing mode dirs carrying 01-tools-raw.json so case_dir(sha, None) refuses to guess
+    (agentic_dir / "deep_dive" / "01-tools-raw.json").write_text("{}")
+    (ui_dir / "deep_dive" / "01-tools-raw.json").write_text("{}")
+    old_trace = agentic_dir / "orchestrator_trace.json"
+    new_trace = ui_dir / "orchestrator_trace.json"
+    old_trace.write_text('{"mode": "agentic", "events": []}')
+    new_trace.write_text('{"mode": "ui", "events": [{"tool": "intake"}]}')
+    now = time.time()
+    os.utime(old_trace, (now - 100, now - 100))
+    os.utime(new_trace, (now, now))
+
+    client = app_mod.app.test_client()
+    r_default = client.get(f"/api/orch/{sha}/trace")
+    assert r_default.status_code == 200
+    assert r_default.get_json()["mode"] == "ui"
+
+    r_explicit = client.get(f"/api/orch/{sha}/trace?mode=agentic")
+    assert r_explicit.status_code == 200
+    assert r_explicit.get_json()["mode"] == "agentic"
+
+    r_missing = client.get(f"/api/orch/{sha}/trace?mode=scripted")
+    assert r_missing.status_code == 404

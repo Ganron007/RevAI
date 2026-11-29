@@ -524,7 +524,7 @@ def verify_claim(claim: dict, evidence_text: str,
     _prose_query = (
         _q in ("summary", "verdict", "the summary", "the verdict")
         or ("summary" in _q and len(_q) < 40)
-        or _q.startswith("verdict.")
+        or (_q.startswith("verdict.") and _q != "verdict.json")
     )
     if src in ("summary", "the summary", "prose", "narrative") or (
             src in ("llm_judge", "llm", "llm verdict") and _prose_query):
@@ -1109,9 +1109,28 @@ def _resolve_json_path(value: Any, expression: str,
             # `$.dynamic_stage.post_analysis.steps...`). Only rewritten when
             # the target exists, so a genuinely absent branch stays
             # unresolved instead of being silently legitimized.
-            if isinstance(value.get("dynamic_stage"), dict) and isinstance(
+            _post_pull_pm = (
+                (value.get("meta") or {}).get("post_pull") or {}
+            ).get("post_mortem")
+            if (len(tokens) > 1 and tokens[1] == "post_mortem"
+                    and isinstance(_post_pull_pm, dict)
+                    and not (isinstance((value.get("dynamic_stage") or {}).get("post_analysis"), dict)
+                             and "post_mortem" in value["dynamic_stage"]["post_analysis"])):
+                tokens = ["meta", "post_pull", "post_mortem"] + tokens[2:]
+            elif isinstance(value.get("dynamic_stage"), dict) and isinstance(
                     value["dynamic_stage"].get("post_analysis"), dict):
                 tokens = ["dynamic_stage", "post_analysis"] + tokens[1:]
+        elif (first == "dynamic_stage" and len(tokens) > 2
+              and tokens[1] == "post_analysis"
+              and tokens[2] == "memory_harvest"):
+            _ds_pa = (value.get("dynamic_stage") or {}).get("post_analysis")
+            _post_pull_mh = (
+                ((value.get("meta") or {}).get("post_pull") or {})
+                .get("post_mortem") or {}
+            ).get("memory_harvest")
+            if (not (isinstance(_ds_pa, dict) and "memory_harvest" in _ds_pa)
+                    and isinstance(_post_pull_mh, dict)):
+                tokens = ["meta", "post_pull", "post_mortem", "memory_harvest"] + tokens[3:]
         elif first == "dynamic_stage" and len(tokens) > 2 and tokens[1] == "findings":
             # RC-76: data-driven first -- if the nested findings map really
             # carries this key, the missing segment is the alias's to add.
@@ -1211,18 +1230,49 @@ def _resolve_json_path(value: Any, expression: str,
             and tokens[1] == "signals_summary"):
         tokens[1] = "summary"
     if (len(tokens) >= 3
-            and tokens[:3] == ["status", "frida_runtime", "process_coverage_complete"]
+            and tokens[:2] == ["status", "frida_runtime"]
+            and tokens[2] in ("process_coverage_complete", "apis_fired")
             and isinstance(value, dict)):
         _fr = (value.get("status") or {}).get("frida_runtime")
         if (isinstance(_fr, dict)
-                and "process_coverage_complete" not in _fr
+                and tokens[2] not in _fr
                 and isinstance(_fr.get("hook_coverage"), dict)
-                and "process_coverage_complete" in _fr["hook_coverage"]):
-            tokens = ["status", "frida_runtime", "hook_coverage", "process_coverage_complete"] + tokens[3:]
+                and tokens[2] in _fr["hook_coverage"]):
+            tokens = ["status", "frida_runtime", "hook_coverage"] + tokens[2:]
+    if (isinstance(value, dict)
+            and "tool_summaries" in value
+            and "source_decisions" in value
+            and tokens):
+        if tokens == ["sample_sha256"] and "sample_sha256" not in value and "sha256" in value:
+            tokens = ["sha256"]
+        elif (tokens[0] in ("sample_path", "path")
+              and tokens[0] not in value
+              and isinstance((value.get("tool_summaries") or {}).get("malcat"), dict)
+              and "file_path" in value["tool_summaries"]["malcat"]):
+            tokens = ["tool_summaries", "malcat", "file_path"] + tokens[1:]
+    if (isinstance(value, dict)
+            and "source" in value and "engine" in value and "key_evidence" in value
+            and tokens == ["deep_source"] and "deep_source" not in value):
+        tokens = ["source"]
     current = value
-    if source_branch and tokens and tokens[0] == source_branch:
-        tokens = tokens[1:]
-        if isinstance(current, dict) and source_branch in current:
+    if source_branch and tokens:
+        if tokens[0] == source_branch:
+            tokens = tokens[1:]
+            if isinstance(current, dict) and source_branch in current:
+                current = current[source_branch]
+        elif (source_branch in ("capa", "yara")
+              and len(tokens) >= 2 and tokens[:2] == ["malcat", source_branch]):
+            tokens = tokens[2:]
+            if isinstance(current, dict) and source_branch in current:
+                current = current[source_branch]
+        elif (isinstance(current, dict) and source_branch in current
+              and isinstance(current[source_branch], dict)
+              and isinstance(tokens[0], str)
+              and tokens[0] not in current
+              and (tokens[0] in current[source_branch]
+                   or (source_branch == "xor"
+                       and tokens[0] == "xorsearch_candidates"
+                       and "candidates" in current[source_branch]))):
             current = current[source_branch]
     # RC-76: tokens the parser split at a dot that belongs to a single dict
     # key (Windows paths used as keys, e.g.
@@ -1238,6 +1288,13 @@ def _resolve_json_path(value: Any, expression: str,
                 if key in current:
                     current = current[key]
                     continue
+                if current and all(isinstance(v, dict) for v in current.values()):
+                    _nxt = tokens[position + 1] if position + 1 < len(tokens) else None
+                    if not (isinstance(_nxt, str) and _nxt in current):
+                        if 0 <= token < len(current):
+                            current = list(current.values())[token]
+                            continue
+                        return None
                 # RC-49a (run 36): writers index dict-shaped containers —
                 # `$.hashes[0].sha1` where `hashes` is {sha256, sha1, md5}.
                 # The `[0]` names the container's entry; on a dict (whose
@@ -1351,6 +1408,23 @@ def _resolve_json_path(value: Any, expression: str,
                 if selected is not None:
                     current = selected
                     continue
+                # Named [key, value] pair lists such as `frida_summary.top_apis`
+                # (`[["GetProcAddress", 106], ...]`) cited as `.top_apis.GetProcAddress`.
+                if (current and all(isinstance(item, (list, tuple))
+                                    and len(item) == 2
+                                    and isinstance(item[0], str)
+                                    for item in current)):
+                    pair = next((item for item in current if item[0] == token), None)
+                    if pair is None:
+                        pair = next(
+                            (item for item in current
+                             if item[0].casefold() == token.casefold()),
+                            None,
+                        )
+                    if pair is not None:
+                        current = pair
+                        continue
+                    return None
                 # A range/filter produced a list, and the citation selects one
                 # field from each matched row (for example
                 # `imports[ea=1..3].name`). Preserve the list of exact values.
@@ -1362,6 +1436,19 @@ def _resolve_json_path(value: Any, expression: str,
                 current = mapped
                 continue
             if not isinstance(current, dict) or token not in current:
+                if isinstance(current, dict):
+                    if token == "arch" and "architecture" in current:
+                        current = current["architecture"]
+                        continue
+                    if (token == "import_count"
+                            and isinstance((current.get("views") or {}).get("imports"), list)):
+                        current = len(current["views"]["imports"])
+                        continue
+                    if (token == "xorsearch_candidates"
+                            and "xorsearch_ok" in current
+                            and "candidates" in current):
+                        current = current["candidates"]
+                        continue
                 # RC-76: rejoin tokens the parser split inside one dict key.
                 # The writer cited a Windows path used as a key
                 # (`frida_summary.file_effects.C:\Windows\system32\wlogon.dll`);
@@ -1579,6 +1666,17 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                                 matched_key = key
                                 break
                         if matched_key:
+                            break
+                if matched_key == "malcat":
+                    for _sub_eng in ("yara", "capa"):
+                        if (row_stripped.startswith((f"$.malcat.{_sub_eng}.",
+                                                     f"$.malcat.{_sub_eng}[",
+                                                     f"malcat.{_sub_eng}.",
+                                                     f"malcat.{_sub_eng}["))
+                                and _sub_eng in decoded
+                                and not (isinstance(decoded.get("malcat"), dict)
+                                         and _sub_eng in decoded["malcat"])):
+                            matched_key = _sub_eng
                             break
                 if matched_key:
                     if matched_key not in decoded:

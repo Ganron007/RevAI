@@ -1591,12 +1591,13 @@ def _strip_unverified_indicators(md: str, sha: str) -> str:
         r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b",
         _re.IGNORECASE)
     _url_shape = _re.compile(
-        r"\bhttps?://[^\s\"'<>()\[\]{}\\]+", _re.IGNORECASE)
+        r"\bhttps?://[^\s\"'<>()\[\]{}\\`]+", _re.IGNORECASE)
     _NON_DOMAIN_EXTS = frozenset({
         ".json", ".exe", ".dll", ".sys", ".cpl", ".ocx", ".drv", ".log",
         ".txt", ".py", ".cpp", ".c", ".h", ".md", ".dat", ".bin", ".vir",
         ".tmp", ".bat", ".cmd", ".vbs", ".ps1", ".asm", ".rst", ".yaml",
-        ".yml", ".toml", ".ini", ".cfg", ".conf", ".sig", ".yar", ".yara"
+        ".yml", ".toml", ".ini", ".cfg", ".conf", ".sig", ".yar", ".yara",
+        ".db", ".sqlite", ".db3", ".plist", ".etl", ".evtx", ".dmp", ".hiv",
     })
 
     def _in_corpus(token: str) -> bool:
@@ -1722,11 +1723,12 @@ def _strip_unverified_indicators(md: str, sha: str) -> str:
                 if not _in_corpus(token):
                     line_to_scrub = line_to_scrub.replace(
                         token, "[redacted: not in evidence]")
-            for m in _url_shape.finditer(line_to_scrub):
-                token = m.group(0)
-                if not _in_corpus(token):
-                    line_to_scrub = line_to_scrub.replace(
-                        token, "[redacted: not in evidence]")
+            for m in list(_url_shape.finditer(line_to_scrub)):
+                probe = m.group(0).rstrip(".,;:!?`")
+                if not probe or not _in_corpus(probe):
+                    if probe:
+                        line_to_scrub = line_to_scrub.replace(
+                            probe, "[redacted: not in evidence]")
 
             # RC-93 (2026-11-20, re-run 14): hash-shaped tokens are the same
             # #42 class as registry paths and domains. The writer transcribed
@@ -2282,7 +2284,12 @@ Rules (evidence-first, MORE detail preferred):
 - For JSON evidence, query_or_table must be the exact source artifact path and
   row_or_rule the exact JSONPath (for example
   query_or_table: deep_dive/01-tools-raw.json,
-  row_or_rule: $.malcat.file_summary.entropy). Do not invent table names. Use
+  row_or_rule: $.malcat.file_summary.entropy). Cite verdict.json with
+  `source: verdict.json` (never `llm_judge`); cite YARA matches from
+  `deep_dive/01-tools-raw.json` via `$.yara.matches[i]` (never
+  `rule.yara.json $.matches` or `$.malcat.yara.*`); cite `pe-imports.json` only
+  for `signals` / `import_count` and cite raw IAT entries from
+  `$.malcat.views.imports[i]`. Do not invent table names. Use
   one JSONPath per citation; repeat the citation for every field needed to
   support a claim instead of joining paths with commas.
 - The Verdict and Deep-Dive blocks are NARRATIVE CONTEXT, not evidence: their

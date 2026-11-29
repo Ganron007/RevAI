@@ -324,9 +324,9 @@ During the S1 validation campaign (`331bcdf17104`), all four combinations of int
 ## Snapshot Restore & Attestation Loop
 
 To ensure forensic containment and prevent guest pollution between runs, the snapshot gate operates in `enforce` mode:
-1. **Revert Guest:** Revert FlareVM to clean snapshot `GOLD-2026-11-10`:
+1. **Revert Guest:** Revert FlareVM to clean snapshot `GOLD-2026-11-30`:
    ```bash
-   vmrun -T ws revertToSnapshot "D:\Virtual Machines\Flare-VM\Flare-VM.vmx" GOLD-2026-11-10
+   vmrun -T ws revertToSnapshot "D:\Virtual Machines\Flare-VM\Flare-VM.vmx" GOLD-2026-11-30
    vmrun -T ws start "D:\Virtual Machines\Flare-VM\Flare-VM.vmx"
    ```
 2. **Verify Connectivity:** Poll SSH until `echo ok` succeeds.

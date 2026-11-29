@@ -378,7 +378,7 @@ nothing looks like it heard something.
 1. **intake** - session + Ghidra (optional IDA)
 2. **quick_scan** - triage tools (capa, yara, floss, malcat, pe_imports, packer, **revai-tools sec/sinks**) -> `evidence-pack.md` -> LLM verdict
 3. **winre_dynamic** - *(optional, `REVAI_WINRE_RUN=1`)* Flare detonation. Runs **between triage and the deep dive** so the deep dive ingests it as evidence: the pack's observed domains, sample-process-tree file create/write rows, Frida-decoded runtime paths, and unpack artifact are rendered into the deep-dive prompt under their own heading, outside the findings budget, and added to `deep_dive/evidence-pack.md`. Decoded paths do not prove file creation. Dynamic findings are **corroborating only** - a static finding is never overridden by a dynamic observation (`static_yara_wins`). With no pack the prompt is byte-identical to a static-only run. Auto-skips when WinRE is not installed.
-4. **deep_dive** - agentic LangGraph deep dive (`deep_dive_agentic` — one engine; `deep_dive_v2` survives only in the smoke validator, not the pipeline). With `REVAI_DEEP_DIVE_GRAPH=1` the dive runs the domain-node graph (4.75). Checklist + agent-callable include **revai-tools sec/sinks/audit**
+4. **deep_dive** - agentic LangGraph deep dive (`deep_dive_agentic` — one engine; `deep_dive_v2` survives only in the smoke validator, not the pipeline). With `REVAI_DEEP_DIVE_GRAPH=1` the dive runs the domain-node graph (4.75). Checklist + agent-callable include **revai-tools sec/sinks/audit**. When an unpacked PE payload is recovered (`unpack_pe` / UPX / WinRE dump), `deep_dive_agentic` also runs `_run_payload_sql_pass()` via ephemeral `GhidraSqlClient.query_binary` (`ghidrasql --binary`, `--shutdown discard`) alongside `idasql` when present, writing `payload_sql.ghidra` into `deep_dive/01-tools-raw.json` for Section 4 analysis
 4.5. **function_recovery** - *(optional, `REVAI_ENABLE_AGENTIC_RECOVERY=1`)* agentic function-name recovery (see below)
 4.6. **artifact_gen** - *(optional, `REVAI_ENABLE_ARTIFACT_GEN=1`)* verifiable analysis scripts: the LLM authors a sample-specific extraction script, the pipeline runs it sandboxed and re-derives every claimed value from the sample bytes
 4.7. **behavioural_model** - *(optional, `REVAI_ENABLE_BEHAVIOURAL_MODEL=1`)* deterministic behavioural model assembled from the run's own artifacts into `behavioural_model.json` — capabilities with provenance, the concrete objects they act on, and the gaps. Never authored by the model, never gates the verdict
@@ -426,6 +426,10 @@ in `session.json` (`run_config`) and the task, so the trace/audit shows exactly
 what the run used.
 
 CLI runs are unaffected by UI settings — set `REVAI_*` explicitly in the shell.
+
+### Web Console UI workflow (`RC-115`)
+
+The Console renders the 11-tile `Stage timeline` (`Intake`, `Quick scan`, `WinRE`, `Deep dive`, `Recovery`, `Artifact gen`, `Behavioural`, `YARA`, `Publish`, `Section v3`, `Audit`, plus `Quality`) and 10-card `Manual Stages` (including mode-aware `Run WinRE`, live Snapshot Gate status/attestation, and `/api/hitl/<sha>/pending`). When standalone `winre.pipeline` overwrites shared `/opt/winre/logs/<sha>/dynamic/META.json`, the Console preserves run visibility using frozen `deep_dive/02-dynamic-pack.json` and `orchestrator_trace.json` fallbacks, and `/api/orch/<sha>/trace` automatically resolves the newest populated mode directory when `?mode=` is omitted.
 
 ## Optional stage: agentic function recovery
 

@@ -2982,8 +2982,20 @@ def api_orch_trace(sha):
     sha = require_sha(sha)
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
+    raw_mode = (request.args.get("mode") or "").strip()
     mode = _mode_from_request()
     p = case_dir(sha, mode) / "orchestrator_trace.json"
+    if not p.is_file() and not raw_mode:
+        # When ?mode= is omitted and multiple mode directories exist (e.g. both
+        # agentic and ui), case_dir(sha, None) refuses to guess. Pick the newest
+        # available trace across populated mode directories.
+        candidates = [
+            LOGS_DIR / sha / m / "orchestrator_trace.json"
+            for m in ("ui", "agentic", "scripted")
+        ]
+        existing = [c for c in candidates if c.is_file()]
+        if existing:
+            p = max(existing, key=lambda c: c.stat().st_mtime)
     if not p.is_file():
         return jsonify({"error": "no orchestrator_trace.json"}), 404
     return jsonify(_load_json_safe(p))

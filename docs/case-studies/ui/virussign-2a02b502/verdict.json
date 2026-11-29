@@ -1,0 +1,146 @@
+{
+  "verdict": "Suspicious",
+  "score": 65,
+  "family_guess": "UPX-packed downloader/dropper (generic)",
+  "cross_engine_notes": "Ghidra reports 0 functions vs IDA's 5 due to UPX packing and code obfuscation; Malcat and capa confirm UPX packing with consistent section names (UPX0/UPX1/UPX2); URL string appears in both FLOSS and YARA outputs; import tables differ between Ghidra (empty) and IDA (7 imports) due to packing/stripping; Malcat flags PossibleDownloaderApiDynamicImport anomaly.",
+  "key_evidence": [
+    {
+      "source": "capa",
+      "query_or_table": "top_rules",
+      "row_or_rule": "packed with UPX",
+      "why": "Confirms UPX packing (T1027.002), explaining high entropy and analysis discrepancies; neutral obfuscation signal that enables hidden functionality."
+    },
+    {
+      "source": "floss",
+      "query_or_table": "strings",
+      "row_or_rule": "http://wecan.hasthe.techno",
+      "why": "Hardcoded URL suggests C2 server or payload download endpoint, indicating potential network communication intent."
+    },
+    {
+      "source": "ida",
+      "query_or_table": "imports",
+      "row_or_rule": "WS2_32.bind",
+      "why": "Winsock bind API indicates network socket capability, consistent with C2 communication or backdoor listener functionality."
+    },
+    {
+      "source": "pe_imports",
+      "query_or_table": "signals",
+      "row_or_rule": "VirtualProtect (T1055)",
+      "why": "Memory protection change API enables execution of unpacked/injected code, a common technique in packers and process injection."
+    },
+    {
+      "source": "pe_imports",
+      "query_or_table": "signals",
+      "row_or_rule": "LoadLibraryA/GetProcAddress (T1129)",
+      "why": "Dynamic import resolution commonly used to obscure functionality and resolve additional APIs at runtime."
+    },
+    {
+      "source": "malcat",
+      "query_or_table": "anomalies",
+      "row_or_rule": "PossibleDownloaderApiDynamicImport",
+      "why": "Malcat heuristic flags potential downloader behavior based on combination of dynamic imports and network-capable API patterns."
+    }
+  ],
+  "summary": "This UPX-packed x86 PE exhibits high entropy (7.69) and numerous section anomalies consistent with strong obfuscation. Static analysis reveals indicators suggestive of a downloader/dropper: a hardcoded URL (http://wecan.hasthe.techno), Winsock network APIs, dynamic import resolution, and memory protection manipulation. However, definitive malicious behavioral evidence (confirmed C2 beaconing, payload execution, file system impact) is not observable due to packing. The sample is classified as Suspicious pending dynamic analysis to confirm network communication and payload retrieval behavior.",
+  "source": "llm_judge",
+  "model": "configured-llm",
+  "verdict_intent_signals": [
+    "c2",
+    "process injection",
+    "injection",
+    "socket"
+  ],
+  "agreement": "llm_v1_disagree",
+  "v1_verdict": {
+    "verdict": "malicious",
+    "score": 290,
+    "findings": [
+      "yara: 21 matches",
+      "capa: 2 rules"
+    ],
+    "source": "fallback_v1",
+    "verdict_intent_signals": [
+      "c2",
+      "process injection",
+      "injection",
+      "socket"
+    ]
+  },
+  "v1_summary": {
+    "verdict": "malicious",
+    "score": 290,
+    "findings": [
+      "yara: 21 matches",
+      "capa: 2 rules"
+    ]
+  },
+  "tool_gate": {
+    "ok": true,
+    "format": "pe",
+    "required": [
+      "capa",
+      "yara",
+      "malcat",
+      "floss",
+      "pe_imports"
+    ],
+    "tools": {
+      "capa": {
+        "ok": true,
+        "why": "ok"
+      },
+      "yara": {
+        "ok": true,
+        "why": "ok"
+      },
+      "floss": {
+        "ok": true,
+        "why": "ok"
+      },
+      "pe_imports": {
+        "ok": true,
+        "why": "ok"
+      }
+    },
+    "hard_failures": [],
+    "soft_failures": [],
+    "missing": [],
+    "not_applicable": [],
+    "large_sample": false
+  },
+  "yara_family_hits": [
+    "PackerUPX_CompresorGratuito_wwwupxsourceforgenet"
+  ],
+  "engine_citation_corrections": {
+    "corrected": 0,
+    "corrections": []
+  },
+  "citation_grounding": {
+    "ok": true,
+    "checked": 6,
+    "hits": 6,
+    "misses": [],
+    "hit_examples": [
+      "packed with UPX top_rules Confirms UPX packing (T1027.002), explaining high entropy and analysis discrepancies; neutral ",
+      "http://wecan.hasthe.techno strings Hardcoded URL suggests C2 server or payload download endpoint, indicating potential n",
+      "WS2_32.bind imports Winsock bind API indicates network socket capability, consistent with C2 communication or backdoor l",
+      "VirtualProtect (T1055) signals Memory protection change API enables execution of unpacked/injected code, a common techni",
+      "LoadLibraryA/GetProcAddress (T1129) signals Dynamic import resolution commonly used to obscure functionality and resolve"
+    ],
+    "reason": ""
+  },
+  "engine_citation": {
+    "ok": true,
+    "checked": 3,
+    "false_engine_citations": [],
+    "reason": ""
+  },
+  "_cadre_provenance": {
+    "schema": "revai-artifact-provenance/v1",
+    "sha256": "2a02b50282ab097ec157506ef474a4dd3c3515b8da98383d2ca7211eff5dbcd9",
+    "run_id": "e5c19bf5cf684025a3ab3771ad693360",
+    "mode": "ui",
+    "artifact": "verdict.json",
+    "generated_at": "2026-11-27T18:00:32.058204+00:00"
+  }
+}

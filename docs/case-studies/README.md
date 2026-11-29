@@ -63,7 +63,7 @@ those samples.
 
 ## Case studies (newest first within each mode)
 
-**56 published.** The full feature inventory with env gates and per-feature
+**57 published.** The full feature inventory with env gates and per-feature
 status lives in [`../FEATURES.md`](../FEATURES.md).
 
 ### Scripted
@@ -136,6 +136,7 @@ status lives in [`../FEATURES.md`](../FEATURES.md).
 
 | Sample | Description | Verdict | Report | Audit |
 |--------|-------------|---------|--------|-------|
+| `virussign-2a02b502` | UPX-packed PE32 downloader/dropper (UI + integrated WinRE detonation) | [suspicious](ui/virussign-2a02b502/verdict.json) | [REPORT-TECHNICAL-v3.md](ui/virussign-2a02b502/REPORT-TECHNICAL-v3.md) | [AUDIT-REPORT.md](ui/virussign-2a02b502/AUDIT-REPORT.md) |
 
 ### Sample pool
 
