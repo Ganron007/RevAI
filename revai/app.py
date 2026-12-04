@@ -897,8 +897,8 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
     llm_reasoning = cfg.get("llm_reasoning", "").strip()
     if llm_reasoning:
         env["REVAI_LLM_REASONING"] = llm_reasoning
-    else:
-        env.setdefault("REVAI_LLM_REASONING", "max")
+    elif (os.environ.get("REVAI_LLM_REASONING") or "").strip():
+        env["REVAI_LLM_REASONING"] = os.environ["REVAI_LLM_REASONING"].strip()
     # Key: always from the service environment / LLM env file — never from the
     # UI config (the UI cannot store secrets).
     llm_api_key = _read_llm_key()

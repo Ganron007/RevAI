@@ -230,3 +230,43 @@ def test_orch_live_payload_does_not_bleed_other_mode_winre_error(monkeypatch, tm
     )
     payload = app_mod.orch_live_payload(sha, mode="ui")
     assert payload.get("tools") == []
+
+
+def test_get_stage_env_does_not_force_max_reasoning(monkeypatch):
+    """Empty UI llm_reasoning must inherit llm.env or stay unset, never force 'max'."""
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "load_config", lambda: {"llm_reasoning": ""})
+    monkeypatch.setenv("REVAI_LLM_REASONING", "low")
+    env_with_file = app_mod.get_stage_env({})
+    assert env_with_file.get("REVAI_LLM_REASONING") == "low"
+
+    monkeypatch.delenv("REVAI_LLM_REASONING", raising=False)
+    env_unset = app_mod.get_stage_env({})
+    assert "REVAI_LLM_REASONING" not in env_unset
+
+    # And on DeepRelay, unset REVAI_LLM_REASONING sends no reasoning_effort (provider default)
+    import urllib.request
+    import v2_lib
+
+    bodies = []
+
+    class _Resp:
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "{\"ok\": true}"}, "finish_reason": "stop"}]}).encode()
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: bodies.append(json.loads(req.data.decode())) or _Resp())
+    monkeypatch.setattr(v2_lib, "llm_budget_acquire", lambda *_a, **_kw: 0)
+    monkeypatch.setenv("REVAI_LLM_API_URL", "https://api.deeprelay.ai/v1")
+    monkeypatch.setenv("REVAI_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("REVAI_LLM_MODEL", "deeprelay/deepseek-v4.1-flash")
+    monkeypatch.setenv("REVAI_LLM_STREAM", "0")
+    monkeypatch.delenv("REVAI_LLM_PLANNER_REASONING", raising=False)
+    v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=1)
+    assert len(bodies) == 1
+    assert "reasoning_effort" not in bodies[0]
+    assert "thinking" not in bodies[0]

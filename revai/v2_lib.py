@@ -4295,15 +4295,17 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
         if _is_agnes_api(api_url):
             reasoning = (os.environ.get("REVAI_LLM_PLANNER_REASONING")
                          or get_llm_reasoning() or "enabled")
-        elif _is_stepfun_api(api_url) or _is_deeprelay_api(api_url):
-            # Provider match BEFORE the name heuristic: `step-3.7-flash` and
-            # `deeprelay/deepseek-v4.1-flash` contain "flash", and the branch
-            # below was written for providers whose Flash models expose no
-            # thinking control. Letting the name win made REVAI_LLM_REASONING
-            # inert on these providers and left the provider's model-default
-            # reasoning active -- the declared-but-inert config key class.
+        elif _is_stepfun_api(api_url):
+            # Provider match BEFORE the name heuristic: `step-3.7-flash` contains
+            # "flash", and StepFun exposes no thinking-off toggle so an unset
+            # effort falls back to its documented "high" ladder level.
             reasoning = (os.environ.get("REVAI_LLM_PLANNER_REASONING")
                          or get_llm_reasoning() or "high")
+        elif _is_deeprelay_api(api_url):
+            # Honor configured DeepRelay effort (none..max); when unset, leave
+            # unset so the model uses its provider default (not forced high/max).
+            reasoning = (os.environ.get("REVAI_LLM_PLANNER_REASONING")
+                         or get_llm_reasoning() or "")
         elif "flash" in effective_model.lower():
             reasoning = os.environ.get("REVAI_LLM_PLANNER_REASONING") or "disabled"
         else:
