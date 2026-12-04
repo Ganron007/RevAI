@@ -503,6 +503,18 @@ export default function SettingsPage() {
               </Select>
             </Field>
             <Field
+              label="Agentic function recovery (Stage 3.5)"
+              hint="bottom-up call-graph symbol & type recovery via Ghidra/IDA pseudocode (agentic_recover_v4)"
+            >
+              <Select
+                value={rc.agentic_recovery ? '1' : '0'}
+                onChange={(e) => setRc({ ...rc, agentic_recovery: e.target.value === '1' })}
+              >
+                <option value="1">On — recover function names & types</option>
+                <option value="0">Off (default)</option>
+              </Select>
+            </Field>
+            <Field
               label="Behavioural model (plan #8)"
               hint="deterministic what-the-sample-does model from the run's own artifacts: capabilities with provenance, the objects they act on, and the gaps — each capability citing exact evidence rows"
             >

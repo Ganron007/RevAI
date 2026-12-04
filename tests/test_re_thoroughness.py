@@ -195,3 +195,38 @@ def test_domain_final_answer_includes_verdict_calibration_and_digest(monkeypatch
     assert "behavioral-intent evidence" in prompts[0].lower() or "behavioural-intent evidence" in prompts[0].lower()
     assert "capa: rule_count=32" in prompts[0]
     assert "ghidra_decompile:0x401564" in prompts[0]
+
+
+def test_resolve_sample_from_corpus_handles_missing_session(monkeypatch, tmp_path):
+    import hashlib
+    import stage_orchestrator as so
+
+    data = b"MZ" + b"\x90" * 64
+    sha = hashlib.sha256(data).hexdigest()
+    sample_dir = tmp_path / "corpus" / "samples" / sha
+    sample_dir.mkdir(parents=True)
+    # Place IDA sidecar ahead alphabetically to verify sidecars are ignored
+    (sample_dir / "a_s03.exe.i64").write_bytes(b"ida")
+    target = sample_dir / "s03.exe"
+    target.write_bytes(data)
+
+    monkeypatch.setattr(so, "LOGS_DIR", tmp_path / "logs")
+    found = so._resolve_sample_from_corpus(sha)
+    assert found == target
+
+
+def test_orch_live_payload_does_not_bleed_other_mode_winre_error(monkeypatch, tmp_path):
+    import app as app_mod
+
+    sha = "b" * 64
+    (tmp_path / sha / "ui").mkdir(parents=True)
+    monkeypatch.setattr(app_mod, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(
+        app_mod,
+        "_winre_live",
+        lambda s, mode=None: {
+            "run": {"mode": "agentic", "state": "failed", "rc": 1},
+        },
+    )
+    payload = app_mod.orch_live_payload(sha, mode="ui")
+    assert payload.get("tools") == []

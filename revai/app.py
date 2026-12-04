@@ -2650,9 +2650,17 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
                     break
     winre_info = _winre_live(sha, mode)
     # Surface WinRE stage state in tools mid-run (run_winre_dynamic runs
-    # in-process rather than writing ===== ... CMD banners to orchestrator.log)
+    # in-process rather than writing ===== ... CMD banners to orchestrator.log).
+    # Only inject into this mode's timeline if this mode itself wrote winre-run.json,
+    # so an older run in another mode (e.g. `agentic/`) does not bleed into `ui/`.
     winre_run = winre_info.get("run") if isinstance(winre_info, dict) else None
-    if isinstance(winre_run, dict) and winre_run.get("state"):
+    mode_winre_file = (root / "winre-run.json").is_file() if mode else True
+    if (
+        isinstance(winre_run, dict)
+        and winre_run.get("state")
+        and mode_winre_file
+        and (not mode or str(winre_run.get("mode") or mode) == str(mode))
+    ):
         w_state = str(winre_run.get("state") or "")
         tools_list = progress.setdefault("tools", [])
         if not any(t.get("tool") == "run_winre_dynamic" for t in tools_list):

@@ -1206,6 +1206,26 @@ def _run_deterministic_spine(runner: "StageRunner", order: str,
     }
 
 
+def _resolve_sample_from_corpus(sha: str) -> Path | None:
+    """Locate a staged binary under `<samples_root>/corpus/samples/<sha>/` when session JSON is absent."""
+    corpus_dir = LOGS_DIR.parent / "corpus" / "samples" / sha
+    if not corpus_dir.is_dir():
+        return None
+    skip_suffixes = {".i64", ".id0", ".id1", ".id2", ".nam", ".til", ".json", ".log", ".tmp"}
+    candidates = [
+        p for p in sorted(corpus_dir.iterdir())
+        if p.is_file() and p.suffix.lower() not in skip_suffixes
+        and not any(s in p.name for s in (".i64.", ".id0.", ".id1.", ".id2."))
+    ]
+    for cand in candidates:
+        try:
+            if _sha_of(cand) == sha:
+                return cand
+        except OSError:
+            continue
+    return candidates[0] if candidates else None
+
+
 def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_openai import ChatOpenAI
@@ -1236,11 +1256,17 @@ def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
         need_intake = True
     else:
         assert sha
-        sess = load_session(sha)
-        sp = sess.get("sample_path")
-        if not sp:
-            raise SystemExit("session missing sample_path — pass sample path for intake")
-        sample = Path(sp)
+        sp = None
+        try:
+            sess = load_session(sha)
+            sp = sess.get("sample_path")
+        except FileNotFoundError:
+            sess = None
+        sample = Path(sp) if sp else _resolve_sample_from_corpus(sha)
+        if not sample or not sample.is_file():
+            raise SystemExit(
+                f"session and staged corpus sample missing for {sha} — pass sample path for intake"
+            )
         # Each invocation gets a new run ID and archives prior evidence. Re-run
         # intake so its output is bound to this execution, not a previous run.
         need_intake = True
