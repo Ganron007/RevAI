@@ -160,6 +160,41 @@ def test_stepfun_llm_judge_honors_configured_effort_despite_flash_name(
         "an unset effort falls back to the documented default, not disabled")
 
 
+def test_deeprelay_reasoning_contract_and_flash_override(monkeypatch):
+    """DeepRelay accepts reasoning_effort (none..max) and overrides flash-name inertia."""
+    endpoint = "https://api.deeprelay.ai/v1"
+    for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        assert v2_lib._build_reasoning_body(effort, endpoint) == {
+            "reasoning_effort": effort}
+    assert v2_lib._build_reasoning_body("disabled", endpoint) == {
+        "reasoning_effort": "none"}
+    assert v2_lib._build_reasoning_body("enabled", endpoint) == {}
+    assert v2_lib.get_llm_chat_options(4096, endpoint, "low") == {
+        "max_tokens": 4096, "extra_body": {"reasoning_effort": "low"}}
+
+    bodies = []
+
+    def fake_urlopen(request, timeout=None):
+        bodies.append(json.loads(request.data.decode("utf-8")))
+        return _Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(v2_lib, "llm_budget_acquire", lambda *_a, **_kw: 0)
+    monkeypatch.setenv("REVAI_LLM_API_URL", endpoint)
+    monkeypatch.setenv("REVAI_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("REVAI_LLM_MODEL", "deeprelay/deepseek-v4.1-flash")
+    monkeypatch.setenv("REVAI_LLM_REASONING", "low")
+    monkeypatch.setenv("REVAI_LLM_STREAM", "0")
+    monkeypatch.delenv("REVAI_LLM_PLANNER_REASONING", raising=False)
+
+    v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=1)
+    assert len(bodies) == 1
+    assert bodies[0]["model"] == "deeprelay/deepseek-v4.1-flash"
+    assert bodies[0]["reasoning_effort"] == "low"
+    assert "thinking" not in bodies[0]
+    assert "chat_template_kwargs" not in bodies[0]
+
+
 def test_non_stepfun_flash_provider_keeps_the_disabled_default(monkeypatch):
     """The name heuristic still governs providers we know expose no control."""
     bodies = []

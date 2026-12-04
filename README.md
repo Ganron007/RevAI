@@ -49,7 +49,7 @@ RevAI provides 5 execution modes tailored for different analysis workflows:
 | Mode | Entry Point | Key Characteristics |
 | :--- | :--- | :--- |
 | **Scripted Static** *(Default)* | `pipeline_single.py <sample>` | Deterministic, zero-variance pipeline spine; fails fast on errors. |
-| **Agentic Autonomous** | `stage_orchestrator.py --sha <sha>` | LangGraph ReAct planner with adaptive step inspection and HITL verdict review. |
+| **Agentic Autonomous** | `stage_orchestrator.py --sha <sha>` | Fixed deterministic stage spine by default (`REVAI_AGENTIC_PLANNER=off`, RC-84) or opt-in LangGraph ReAct planner (`=1`), with adaptive deep-dive inspection and HITL verdict review. |
 | **Integrated Dynamic** | `REVAI_WINRE_RUN=1 pipeline_single.py` | Full static RE plus remote FlareVM detonation, Frida API traces, and PCAP. |
 | **Interactive Console** | `http://<host>:5000` (`app.py`) | Browser-based visual laboratory for stage stepping, live progress, and artifact inspection. |
 | **Standalone Remote Driver** | `python -m winre.pipeline <sample>` | Rapid standalone dynamic detonation or debugger-assisted unpacking via WinRE. |
@@ -87,15 +87,13 @@ grounding from run-bound tool evidence and the Human-in-the-Loop approval gate, 
 
 ## Pipeline
 
-Orchestration is either the **LangGraph ReAct orchestrator**
-(`stage_orchestrator.py`, which plans and executes the whole spine — this is
-what the Console's **Run orch** button drives) or the **deterministic
-single-mode spine** (`pipeline_single.py`).
+Orchestration is either the **Agentic orchestrator**
+(`stage_orchestrator.py`, which runs the stage spine in a fixed deterministic order by default via `REVAI_AGENTIC_PLANNER=off`, or dynamically with LangGraph ReAct when `REVAI_AGENTIC_PLANNER=1` — this is what the Console's **Run orch** button drives) or the **deterministic single-mode spine** (`pipeline_single.py`).
 
 ```
 React Console / CLI
    |
-   |  stage_orchestrator.py   (LangGraph ReAct: plan -> act -> observe)
+   |  stage_orchestrator.py   (deterministic spine by default; opt-in ReAct planner)
    |     OR pipeline_single.py (deterministic spine)
    |
    |- 1.  intake_v2.py           session + Ghidra (optional IDA) -> SQLite
@@ -105,9 +103,9 @@ React Console / CLI
    |- 4.  deep_dive_agentic.py   AGENTIC LangGraph ReAct deep dive
    |        (Ghidra/IDA SQL, capa, Malcat, FLOSS, YARA, r2, revai-tools,
    |         api_lookup, load_skill)
-   |        '- 4.75 domain-graph phase [REVAI_DEEP_DIVE_GRAPH=1]
+   |        '- 4.75 domain-graph phase [REVAI_DEEP_DIVE_GRAPH=1, default on]
    |             one bounded tool-calling node per capability domain
-   |             replaces the flat planner loop (falls back on failure)
+   |             (set REVAI_DEEP_DIVE_GRAPH=0 for flat planner loop)
    |- 4.5 function_recovery      [REVAI_ENABLE_AGENTIC_RECOVERY=1]
    |        agentic function-name recovery, names cited in reports
    |- 4.6 artifact_gen           [REVAI_ENABLE_ARTIFACT_GEN=1]

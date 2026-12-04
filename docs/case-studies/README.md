@@ -58,7 +58,7 @@ those samples.
 | Directory | Mode | Description |
 |-----------|------|-------------|
 | [`scripted/`](scripted/) | Scripted (`pipeline_single.py`) | Fixed-order stages: intake → quick_scan → deep_dive → (function_recovery, optional) → yara → publish → section → audit |
-| [`agentic/`](agentic/) | Agentic (`stage_orchestrator.py`) | LangGraph ReAct planner decides stage order; retries on failure; HITL before publish |
+| [`agentic/`](agentic/) | Agentic (`stage_orchestrator.py`) | Deterministic stage order by default (`REVAI_AGENTIC_PLANNER=off`) or opt-in LangGraph ReAct planner (`=1`); HITL before publish |
 | [`ui/`](ui/) | Web Console (manual) | Interactive per-stage runs from `http://<host>:5000` |
 
 ## Case studies (newest first within each mode)

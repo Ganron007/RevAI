@@ -276,11 +276,10 @@ these limits alongside the observation counts so reviewers can distinguish
 | Settings → Run configuration → **Detonate with WinRE before publish** | opt-in per-run detonation stage |
 | Case view → **Run WinRE** | operator-triggered detonation for the selected case |
 | Orchestrator panel → **winre dynamic** chip | `running…` during a detonation, `pack · N DNS` when a pack exists, `no pack`, `not configured`, `off` (failed runs show `failed` with the reason in the tooltip) |
-| `GET /api/winre/status/<sha>?mode=…` | pack status + last run (`run`) + availability (`available`) |
+| `GET /api/winre/status/<sha>?mode=…` | pack status + last run (`run`) + availability (`available`) + snapshot gate (`gate`) |
 | `POST /api/winre/test` | SSH probe with the saved settings |
 | `POST /api/winre/run/<sha>` | start a detonation (202; 409 while running; 400 with the reason when unavailable) |
 | Settings / Case view → **Flare-VM Snapshot Gate** | dedicated status card displaying hypervisor marker state, ledger attestation, block status, and **Attest** button (`POST /api/winre/attest`) |
-| `GET /api/winre/gate` | query snapshot gate status (`blocked`, `reason`, `vm_state`, `ledger_clean`) |
 | `POST /api/winre/attest` | attest clean snapshot state (`python -m winre.snapshot_gate attest --action verified_clean`) |
 
 The status surfaces are read-only and fail open; with no WinRE install the

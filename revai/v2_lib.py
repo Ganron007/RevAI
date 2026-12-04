@@ -3501,6 +3501,15 @@ def _is_stepfun_api(api_url: str | None = None) -> bool:
         return False
 
 
+def _is_deeprelay_api(api_url: str | None = None) -> bool:
+    """Match DeepRelay's documented OpenAI-compatible host."""
+    try:
+        candidate = api_url or os.environ.get("REVAI_LLM_API_URL", "")
+        return urlsplit(candidate).hostname == "api.deeprelay.ai"
+    except ValueError:
+        return False
+
+
 def _build_reasoning_body(reasoning: str | None,
                           api_url: str | None = None) -> dict:
     """Build the reasoning/thinking control parameters for the LLM body.
@@ -3541,6 +3550,19 @@ def _build_reasoning_body(reasoning: str | None,
         # sending an undocumented field that could hard-fail the request.
         if r in ("minimal", "low", "medium", "high"):
             return {"reasoning_effort": "low" if r == "minimal" else r}
+        return {}
+    if _is_deeprelay_api(api_url):
+        # DeepRelay documents OpenAI-compatible `reasoning_effort`
+        # (none|minimal|low|medium|high|xhigh|max) and ignores unknown keys
+        # such as `thinking` (listed in `x-deeprelay-ignored-params`).
+        # Mapping disabled/off/false to `"none"` actually turns reasoning off
+        # instead of falling back to model-default.
+        if r in ("disabled", "none", "off", "false"):
+            return {"reasoning_effort": "none"}
+        if r in ("enabled", "on", "true"):
+            return {}
+        if r in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            return {"reasoning_effort": r}
         return {}
     if r in ("enabled", "on", "true"):
         return {}
@@ -4273,14 +4295,13 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
         if _is_agnes_api(api_url):
             reasoning = (os.environ.get("REVAI_LLM_PLANNER_REASONING")
                          or get_llm_reasoning() or "enabled")
-        elif _is_stepfun_api(api_url):
+        elif _is_stepfun_api(api_url) or _is_deeprelay_api(api_url):
             # Provider match BEFORE the name heuristic: `step-3.7-flash` and
-            # friends contain "flash", and the branch below was written for
-            # providers whose Flash models expose no thinking control. Letting
-            # the name win made REVAI_LLM_REASONING inert on this provider and
-            # left the provider default (high on some models) in force -- the
-            # declared-but-inert config key class this library keeps
-            # documenting, found live on the 2026-11-18 model switch.
+            # `deeprelay/deepseek-v4.1-flash` contain "flash", and the branch
+            # below was written for providers whose Flash models expose no
+            # thinking control. Letting the name win made REVAI_LLM_REASONING
+            # inert on these providers and left the provider's model-default
+            # reasoning active -- the declared-but-inert config key class.
             reasoning = (os.environ.get("REVAI_LLM_PLANNER_REASONING")
                          or get_llm_reasoning() or "high")
         elif "flash" in effective_model.lower():
@@ -4424,6 +4445,18 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
             if e == "medium":
                 return "low"
             return effort
+        if _is_deeprelay_api(api_url):
+            if e in ("max", "xhigh"):
+                return "high"
+            if e == "high":
+                return "medium"
+            if e == "medium":
+                return "low"
+            if e == "low":
+                return "minimal"
+            if e == "minimal":
+                return "none"
+            return effort
         if e in order and order.index(e) < len(order) - 1:
             return order[order.index(e) + 1]
         return effort
@@ -4439,6 +4472,8 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
             # DOCUMENTED effort, not the phantom `disabled` rung (which sends
             # no field and restores the provider default).
             return "low"
+        if _is_deeprelay_api(api_url):
+            return "none"
         if not _is_meta_api(api_url):
             return "disabled"
         e = (effort or "").strip().lower()
@@ -4714,7 +4749,9 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
                         # same-effort retry is the correct recovery, where the
                         # phantom `disabled` rung used to give up and lose the
                         # section.
-                        if _is_agnes_api(api_url) or _is_stepfun_api(api_url):
+                        if (_is_agnes_api(api_url)
+                                or _is_stepfun_api(api_url)
+                                or _is_deeprelay_api(api_url)):
                             sleep_s = 2 ** attempt + random.uniform(0, 1.0)
                             if _can_retry_after(
                                     sleep_s,
@@ -4995,7 +5032,9 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
             fallback_window_s = min(timeout_s, remaining)
         fallback_label = (
             f"reasoning_effort={fallback_reasoning}"
-            if _is_meta_api(api_url)
+            if (_is_meta_api(api_url)
+                or _is_stepfun_api(api_url)
+                or _is_deeprelay_api(api_url))
             else "thinking disabled"
         )
         print(
