@@ -50,7 +50,7 @@ CADRE_PIPELINE_MODE=large python3 /opt/scripts/intake_v2.py /path/to/sample.exe
 > cd ~/RevAI && sudo ./scripts/deploy.sh --restart && python3 /opt/scripts/v2_validate.py --smoke-only
 > ```
 
-The recommended way to run the whole spine is the **LangGraph ReAct orchestrator** — it plans and executes intake → quick_scan → (winre_dynamic) → agentic deep dive → (function_recovery) → (artifact_gen) → (behavioural_model) → yara_gen → publish v2 → section publish v3 → audit → quality gate, and retries transient stage failures. A failed report publisher freezes the evidence set; only the audit and quality reads follow. Parenthesised stages are opt-in and skip themselves when their flag is off. This is what the Console's **Run orch** button drives.
+The recommended way to run the whole spine is the **agentic orchestrator** (`stage_orchestrator.py`), which executes the fixed compliant order intake → quick_scan → (winre_dynamic) → agentic deep dive → (function_recovery) → (artifact_gen) → (behavioural_model) → yara_gen → publish v2 → section publish v3 → audit → quality gate by default (`REVAI_AGENTIC_PLANNER=off`, RC-84; set `=1` to opt into dynamic ReAct stage sequencing), and retries transient stage failures. A failed report publisher freezes the evidence set; only the audit and quality reads follow. Parenthesised stages are opt-in and skip themselves when their flag is off. This is what the Console's **Run orch** button drives.
 
 ```bash
 # Full agentic spine from a sample path (runs intake first)

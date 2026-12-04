@@ -101,8 +101,8 @@ React Console / CLI
    |- 3.  winre_dynamic          [REVAI_WINRE_RUN=1]
    |        Flare detonation, fed to the deep dive as evidence
    |- 4.  deep_dive_agentic.py   AGENTIC LangGraph ReAct deep dive
-   |        (Ghidra/IDA SQL, capa, Malcat, FLOSS, YARA, r2, revai-tools,
-   |         api_lookup, load_skill)
+   |        (Ghidra/IDA + unpacked-payload SQL, capa, Malcat, FLOSS, YARA,
+   |         r2, revai-tools, api_lookup, load_skill)
    |        '- 4.75 domain-graph phase [REVAI_DEEP_DIVE_GRAPH=1, default on]
    |             one bounded tool-calling node per capability domain
    |             (set REVAI_DEEP_DIVE_GRAPH=0 for flat planner loop)
@@ -113,11 +113,11 @@ React Console / CLI
    |        value re-derived from the sample bytes
    |- 4.7 behavioural_model      [REVAI_ENABLE_BEHAVIOURAL_MODEL=1]
    |        deterministic model of what the sample does -> behavioural_model.json
-   |- 5.  yara_gen_v2.py         YARA + Sigma generation
-   |- 6.  publish_report_v2.py   REPORT-MASTER (LLM-authored, source-tagged)
-   |- 7.  section_publisher.py   section-wise v3 reports (one LLM call per section)
-   |- 8.  audit_pipeline.py      all_green per-stage audit
-   |        '- report_quality.py -> truly_green quality gate
+   |- 5.  yara_gen_v2.py         YARA + Sigma generation + IOC pack (iocs.json)
+   |- 6.  publish_report_v2.py   REPORT-MASTER-v2 + REPORT-TECHNICAL-v2 (schema-cited)
+   |- 7.  section_publisher.py   section-wise v3 reports (MASTER-v3 + TECHNICAL-v3)
+   |- 8.  audit_pipeline.py      per-stage + claim-entailment audit
+   |        '- report_quality.py -> hollow, verdict-lock & truly_green gates
    '- 8.5 depth_understanding    [REVAI_DEPTH=1|full]
             post-pipeline depth run -> understanding.json
             (full = domain-node substrate, 14400s ceiling)
@@ -127,7 +127,7 @@ Stages 3, 4.5, 4.6, 4.7 and 8.5 are opt-in and skip themselves when their
 variable is unset, so a static-only run executes `intake` -> `quick_scan` ->
 `deep_dive` -> `yara_gen` -> `publish` -> `section` -> `audit`.
 
-When `REVAI_WINRE_RUN=1` is set, Stage 3 executes remote FlareVM detonation before the deep dive. The resulting dynamic pack (`deep_dive/02-dynamic-pack.json`) is ingested directly into Stage 4 (Deep Dive) so the agent reasons over verified runtime execution (sample process tree, hooked API invocations, external network capture). Sections 5, 6, 7, and 10 of the final reports cite this runtime telemetry with complete manifest verification (RC-74), achieving an industry-leading 0.47% violation rate.
+When `REVAI_WINRE_RUN=1` is set, Stage 3 executes remote FlareVM detonation before the deep dive. The resulting dynamic pack (`deep_dive/02-dynamic-pack.json`) is ingested directly into Stage 4 (Deep Dive) so the agent reasons over verified runtime execution (sample process tree, hooked API invocations, external network capture). Sections 5, 6, 7, and 10 of the final reports cite this runtime telemetry with full manifest verification (`RC-74`), proven across both CLI (S1 `0.47%` violation rate; S2 `4/4 ok=True`) and Console UI workflows (`4/4 ok=True`, `92.4%` supported claims on S6) with `enforce`-mode snapshot gating — see [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md).
 
 ---
 
@@ -146,13 +146,14 @@ Distinctive capabilities — the things that set RevAI apart. For the full featu
 | **Published-artifact hygiene** | Published reports mask provider/model names and high-confidence credential formats; cited run evidence retains the original values for authorized review |
 | **Run watchdog** | `scripts/run-watched.sh` streams a run, attributes each anomaly to the stage that emitted it, stops it early on a fatal error, and refuses to quarantine a live case dir |
 | **Depth gate (capability coverage)** | The deep dive must address every capability domain — as evidence or as stated 'not observed' — [`docs/architecture.md`](docs/architecture.md#10-quality-verification-gate-truly_green) |
-| **Publication-quality gates** | Deterministic checks that the reports agree with each other and with the evidence |
+| **Claim-level schema & section reports** | Forced `sections` tool schema across `v2` and section-wise `v3` reports (MASTER + TECHNICAL), enforcing resolvable artifact/row citations and claim-entailment verification — [`docs/architecture.md`](docs/architecture.md#9-report-generation--the-explain-dont-dump-contract) |
+| **Publication-quality gates** | Deterministic checks ensuring cross-report consistency, verdict calibration locks, and measured whole-file entropy sanity |
 | **Agentic function recovery** | Opt-in: recovers readable function names and writes them back, with a confidence floor |
 | **Verifiable analysis scripts** | Opt-in: the LLM writes an extraction script, the pipeline runs it sandboxed and re-derives every claimed value from the sample itself |
 | **Tool Stack (28 tools)** | 28 format-aware manifest tools + 26 agent-callable tools — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Offline API grounding** | A local Windows-API index the agent queries instead of recalling what an API does — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Dynamic runtime corroboration** | FlareVM detonation ingesting sample PID, process tree, attributed API calls, Frida hooks, and network captures into deep dive and reports — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |
-| **Snapshot gate assurance** | Enforce-mode snapshot gate with FlareVM clean marker verification and attestation ensures environment containment across runs — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |
+| **Snapshot gate assurance** | `enforce`-mode snapshot gate with FlareVM clean marker verification and attestation preserves VM containment across runs — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |
 
 ---
 
@@ -199,14 +200,21 @@ sudo nano /opt/revai/config/llm.env
 
 Open `http://localhost:5000` (or the REMnux lab IP).
 
-### 4. Verify & smoke
+### 4. Verify & run
 
 ```bash
 ./install/verify-remnux.sh
 python3 /opt/scripts/v2_validate.py --smoke-only
+./scripts/verify-release.sh
 ```
 
-Expected: verify `Result: PASS` and `V2_SMOKE_OK` (preflight — no malware sample required).
+Expected: `Result: PASS`, `V2_SMOKE_OK`, and `VERIFY-RELEASE: PASS` (preflight & full regression suite — no malware sample required).
+
+To analyse a sample, stage it in the Console (`http://<vm-ip>:5000`) and click **Run orch**, or launch a watched CLI run (reboots to a fresh VM state when needed):
+
+```bash
+./scripts/run-watched.sh /path/to/sample
+```
 
 ### 5. Optional: full Windows-API index
 

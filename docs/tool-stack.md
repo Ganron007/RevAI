@@ -10,7 +10,7 @@ when it applies to the sample's file type.
 
 | Tool | What it does |
 | :--- | :--- |
-| **Ghidra** (SQL-first) | Static analysis via ghidrasql v0.0.7 — functions, imports, strings, decompile. ghidrasql is by Elias Bachaalany (github.com/0xeb/ghidrasql), used under the Human-Origin Source License v1.0 |
+| **Ghidra** (SQL-first) | Static analysis via ghidrasql v0.0.7 — functions, imports, strings, decompile, plus unpacked-payload `ghidrasql --binary` queries (`payload_sql.ghidra`). ghidrasql is by Elias Bachaalany (github.com/0xeb/ghidrasql), used under the Human-Origin Source License v1.0 |
 | **IDA Pro** (optional) | Same SQL-first analysis via idasql v0.0.18.1 (IDA 9.3 build) when installed. idasql is by Elias Bachaalany (github.com/allthingsida/idasql), used under the Human-Origin Source License v1.0 |
 | **Malcat** | Native capa engine + full MCP analysis (triage views, constants, anomalies, decompile). Note: its `entropy` field is not whole-file entropy — `malcat_analyze` replaces it with computed whole-file Shannon bits/byte and preserves the original as `entropy_malcat_raw` |
 | **capa** | Capability detection (Mandiant fallback when Malcat absent) |
@@ -18,7 +18,7 @@ when it applies to the sample's file type.
 | **YARA** | Signature scanning (in-process yara-x engine) |
 | **radare2** | Disassembly / decompile |
 | **Speakeasy** | Windows API emulation |
-| **emulation_oracle** (`emulation_oracle.py`) | PE (all) | Bounded Speakeasy pass: dynamically resolved imports, executed-address mapping to functions, memory regions. Env-gated (`REVAI_ENABLE_EMULATION_ORACLE=1`), runs in deep-dive; evidence persisted `deep_dive/03-oracle.json` and surfaced to the agent. Oracle only — never verdicts |
+| **emulation_oracle** (`emulation_oracle.py`) | PE (all) — Bounded Speakeasy pass: dynamically resolved imports, executed-address mapping to functions, memory regions. Env-gated (`REVAI_ENABLE_EMULATION_ORACLE=1`), runs in deep-dive; evidence persisted `deep_dive/03-oracle.json` and surfaced to the agent. Oracle only — never verdicts |
 | **Frida** | Static probe + runtime trace |
 | **oletools** | Office/VBA macro analysis |
 | **pefile / LIEF** | PE structure, entropy, imports, overlay, TLS |

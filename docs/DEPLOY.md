@@ -19,8 +19,8 @@ RevAI deploys to a single REMnux VM. The `revai/` package is copied to `/opt/scr
    REVAI_LLM_MODEL=<your-model-name>
    REVAI_LLM_API_URL=<provider-base-url>
    REVAI_LLM_API_KEY=<REDACTED_API_KEY>
-   # For the Agnes endpoint, use enabled or disabled.
-   REVAI_LLM_REASONING=<enabled|disabled>
+   # Reasoning control depends on provider (e.g. low/medium/high or enabled/disabled — see docs/CONFIGURE.md).
+   REVAI_LLM_REASONING=<effort-or-toggle>
    # Optional role pins - each falls back to REVAI_LLM_MODEL when blank.
    # The planner drives the agentic tool loop; the verdict pin drives the
    # agentic final judge only.
