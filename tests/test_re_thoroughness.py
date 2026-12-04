@@ -627,3 +627,64 @@ def test_entailment_resolves_doubled_findings_hex_and_tls_sni(tmp_path):
     assert "tls_sni" in res_cap["excerpt"]
 
 
+def test_review_fixes_duplicate_short_hex_appendix_and_winre_dump_paths(tmp_path):
+    import ast
+    from _layout import resolve
+    import report_quality, v2_lib, behavioural_model, entailment as E, deep_dive_agentic
+
+    # 1. No duplicate function definitions for attach_function_recovery in v2_lib.py
+    tree = ast.parse(resolve("revai/v2_lib.py").read_text(encoding="utf-8"))
+    defs = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "attach_function_recovery"]
+    assert len(defs) == 1
+
+    # 2. Short 0x hex tokens (e.g. 0xa) must not match prose letter 'a'
+    case = tmp_path / "case_hex"
+    (case / "deep_dive").mkdir(parents=True)
+    (case / "deep_dive" / "01-tools-raw.json").write_text(
+        json.dumps({"malcat": {"note": "this is a sample string without addresses"}}),
+        encoding="utf-8",
+    )
+    res_short, diag_short = E._ground_citation(
+        {"source": "malcat", "query": "deep_dive/01-tools-raw.json", "row": "0xa"},
+        case,
+    )
+    assert res_short is None and diag_short["checks"]["literal_row_resolves"] is False
+
+    # 3. Master v2/v3 with Coverage & Behavioural Model (and NO ## Appendix:) passes uncited check
+    cov_md = v2_lib.format_capability_coverage({
+        "domains": {"surface": {"status": "understood", "provenance": "observed", "answer": "Imports CreateFileA.", "evidence": 1}},
+        "domains_total": 1, "understood": ["surface"], "partial": [], "unknown": [],
+        "provenance": {"observed": ["surface"], "inferred": [], "unknown": []},
+        "provenance_counts": {"observed": 1, "inferred": 0, "unknown": 0}, "tool_calls_used": 1,
+    })
+    bm_md = behavioural_model.format_behavioural_model({
+        "capabilities": [{"title": "Surface", "provenance": "observed", "determination": "Imports CreateFileA.", "citations": []}],
+        "observations": [{"domain": "surface", "engine": "pefile", "table": "imports", "text": "CreateFileA"}],
+        "objects": {"DLLs": ["kernel32.dll"]}, "provenance_counts": {"observed": 1, "inferred": 0, "unknown": 0}, "unknown": [],
+    })
+    md = (
+        "# Executive Malware Report\n\n## Executive Summary\n\n"
+        "Imports CreateFileA (source: deep_dive/01-tools-raw.json, query_or_table: imports, row_or_rule: 0).\n\n"
+        + cov_md + "\n\n" + bm_md
+    )
+    ev = report_quality.evaluate_report_markdown(md, required_sections=["Executive Summary"], min_total_chars=50)
+    assert ev["style"]["uncited_claim_count"] == 0
+
+    # 4. _extract_winre_pe_dumps finds dumps relative to winre_pack["path"] (dyn) when section_root is parent
+    sec = tmp_path / "winre_sec"
+    dyn = sec / "dynamic"
+    (dyn / "memory").mkdir(parents=True)
+    pe_bytes = bytearray(0x200)
+    pe_bytes[0:2] = b"MZ"
+    pe_bytes[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    pe_bytes[0x80:0x84] = b"PE\x00\x00"
+    dmp = dyn / "memory" / "0x400000.dmp"
+    dmp.write_bytes(bytes(pe_bytes))
+    found = deep_dive_agentic._extract_winre_pe_dumps({
+        "present": True,
+        "path": str(dyn),
+        "section_root": str(sec),
+        "memory_dumps": ["memory/0x400000.dmp"],
+    })
+    assert found == [str(dmp)]
+

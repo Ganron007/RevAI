@@ -2009,11 +2009,21 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
         # where functions/decompilations store zero-padded `00402cc0`).
         hex_m = re.fullmatch(r"0x([0-9a-fA-F]+)", row.strip())
         if hex_m:
-            addr_val = int(hex_m.group(1), 16)
-            padded_re = re.compile(
-                rf"(?<![0-9a-f])0*{re.escape(hex_m.group(1).lower())}(?![0-9a-f])",
-                re.IGNORECASE,
-            )
+            raw_hex = hex_m.group(1).lower()
+            sig_hex = raw_hex.lstrip("0") or "0"
+            addr_val = int(raw_hex, 16)
+            if len(sig_hex) >= 4:
+                padded_re = re.compile(
+                    rf"(?<![0-9a-f])0*{re.escape(sig_hex)}(?![0-9a-f])",
+                    re.IGNORECASE,
+                )
+            else:
+                # Short hex tokens (e.g. 0x0..0xfff) must match with explicit `0x`
+                # so `0xa` never matches ordinary prose letters like "a".
+                padded_re = re.compile(
+                    rf"(?<![0-9a-f])0x0*{re.escape(sig_hex)}(?![0-9a-f])",
+                    re.IGNORECASE,
+                )
             for json_path, value in _walk_json_strings(decoded):
                 m_hex = padded_re.search(value)
                 if m_hex:
@@ -2021,11 +2031,12 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                     end = min(len(value), m_hex.end() + 260)
                     return {"artifact": path.name, "json_path": json_path,
                             "excerpt": value[start:end][:800]}
-            ea_res = _resolve_ea_row(f"EA={addr_val}", decoded)
-            if ea_res is not None:
-                jp, val = ea_res
-                return {"artifact": path.name, "json_path": jp,
-                        "excerpt": json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:800]}
+            if len(sig_hex) >= 4:
+                ea_res = _resolve_ea_row(f"EA={addr_val}", decoded)
+                if ea_res is not None:
+                    jp, val = ea_res
+                    return {"artifact": path.name, "json_path": jp,
+                            "excerpt": json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:800]}
     normalized_raw = re.sub(r"\s+", " ", raw).casefold()
     if not source_filtered and wanted in normalized_raw:
         at = normalized_raw.find(wanted)

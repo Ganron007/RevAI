@@ -1129,10 +1129,18 @@ def _extract_winre_pe_dumps(winre_pack: dict | None) -> list[str]:
     """Return paths to valid PE dumps harvested from WinRE dynamic execution."""
     if not isinstance(winre_pack, dict) or not winre_pack.get("present"):
         return []
-    sec_root_raw = str(winre_pack.get("section_root") or winre_pack.get("path") or "").strip()
-    roots = [Path(sec_root_raw)] if sec_root_raw else []
-    if roots and roots[0].is_file():
-        roots = [roots[0].parent]
+    # `memory_dumps` are relative to `winre_pack["path"]` (dyn dir), whereas
+    # `unpack_artifact` paths are full or relative to `section_root`. Search both.
+    roots: list[Path] = []
+    for key in ("path", "section_root"):
+        raw_r = str(winre_pack.get(key) or "").strip()
+        if not raw_r:
+            continue
+        rp = Path(raw_r)
+        if rp.is_file():
+            rp = rp.parent
+        if rp not in roots:
+            roots.append(rp)
     rel_candidates: list[str] = []
     for rel in (winre_pack.get("memory_dumps") or []):
         if isinstance(rel, str) and rel.strip():

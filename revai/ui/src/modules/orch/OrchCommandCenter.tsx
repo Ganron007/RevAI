@@ -33,6 +33,7 @@ function lightState(
 function toolStageKey(tool?: string | null) {
   const t = (tool || '').replace(/^run_/, '').replace(/_agentic$/, '')
   if (t === 'section_publish' || t === 'section') return 'correlate'
+  if (t === 'winre') return 'winre_dynamic'
   if (t === 'quick') return 'quick_scan'
   if (t === 'yara') return 'yara_gen'
   return t

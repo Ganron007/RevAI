@@ -203,6 +203,8 @@ def _report_narrative_body(markdown: str) -> str:
             "evidence pack",
             "appendix",
             "appendices",
+            "capability coverage",
+            "behavioural model",
         )):
             return text[:offset]
     return text
@@ -812,6 +814,8 @@ _APPENDIX_MARKERS = (
     "# Appendix",
     "## Structured Evidence",
     "# Structured Evidence",
+    "## Capability Coverage",
+    "## Behavioural Model",
     "Evidence Pack",
 )
 
