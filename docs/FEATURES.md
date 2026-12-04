@@ -9,7 +9,7 @@ and historical results.
 ## Current validation state — 2026-12-04
 
 RevAI `v1.0.0-rc` (`RC-116` landed, WinRE `99da294` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`), and its preflight smoke + `verify_pipeline.py` (**12/12 checks**) pass cleanly.
-The maintained local test suite reports **1,607 passed, 14 skipped** (0 failures).
+The maintained test suite on the reference REMnux VM reports **1,614 passed, 7 skipped** (0 failures), and `verify-release.sh` (steps 1–3 + VM endpoint verification) passes cleanly.
 
 Validated live across:
 - **S1 (`331bcdf17104`) 8-sample campaign & 4-mode matrix:** Mode (a) RevAI Agentic + WinRE, Mode (b) RevAI Scripted + WinRE (**0.47% violation rate**, 7 / 1,491 claims), Mode (c) Standalone WinRE Dynamic (**0%**, `all_green: true`), and Mode (d) Standalone WinRE Agentic-DBG (**0%**, `all_green: true`).
