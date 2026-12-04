@@ -486,9 +486,12 @@ class StageRunner:
         if self.sample is None or not self.sample.is_file():
             return {"ok": False, "error": "sample path required for intake"}
         project = self.sample.parent.parent.name if self.sample.parent.parent else "v63"
+        intake_mode = (os.environ.get("CADRE_INTAKE_MODE") or "auto").strip().lower()
+        if intake_mode not in ("auto", "standard", "large"):
+            intake_mode = "auto"
         cmd = [
             sys.executable, str(SCRIPTS / "intake_v2.py"), str(self.sample),
-            "--project-name", project[:64], "--mode", "large",
+            "--project-name", project[:64], "--mode", intake_mode,
         ]
         out = self._run("run_intake", cmd, 7200)
         if out.get("ok"):

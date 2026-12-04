@@ -7114,6 +7114,15 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         if "decompile" in views:
             budget = _decompile_budget()
             fns = out["functions"] or []
+            # Prioritize real subroutines ahead of pure import jump thunks so
+            # capped decompile budgets examine actual sample code first.
+            def _is_thunk(fn_item: object) -> bool:
+                if not isinstance(fn_item, dict):
+                    return False
+                fname = str(fn_item.get("name") or "").strip().lower()
+                return fname.startswith(("jmp_", "j_jmp_", "__imp_"))
+
+            ordered_fns = [f for f in fns if not _is_thunk(f)] + [f for f in fns if _is_thunk(f)]
             cov = {
                 "enumerated": len(fns),
                 "budget_max_funcs": budget["max_funcs"],
@@ -7123,7 +7132,7 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
             }
             decomp_rows: list[dict] = []
             deadline = time.monotonic() + budget["budget_s"]
-            for idx, fn in enumerate(fns):
+            for idx, fn in enumerate(ordered_fns):
                 if idx >= budget["max_funcs"]:
                     cov["skipped_cap"] = len(fns) - idx
                     break
@@ -14541,23 +14550,63 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
             }
         try:
             disc = subprocess.run(
-                ["r2", "-q", "-c", "aa; afl~[0,3]", sample_path],
+                ["r2", "-q", "-c", "aaa; aflj", sample_path],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=120,
             )
             function_addrs = []
-            for line in (disc.stdout or "").splitlines():
-                line = line.strip()
-                # r2 afl output: 0x401000  32  sub.foo
-                parts = line.split()
-                if parts and parts[0].startswith("0x"):
-                    try:
-                        int(parts[0], 16)
-                        function_addrs.append(parts[0])
-                    except ValueError:
-                        pass
-                if len(function_addrs) >= 5:
-                    break
+            try:
+                afl_rows = json.loads((disc.stdout or "").strip() or "[]")
+            except Exception:
+                afl_rows = []
+            if isinstance(afl_rows, list) and afl_rows:
+                # Filter out tiny 1-instruction ret/jmp stubs and pure IAT import thunks,
+                # then pick the largest substantial functions plus entry0.
+                entry_addrs: list[str] = []
+                substantial: list[tuple[int, str]] = []
+                for row in afl_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    off = row.get("offset")
+                    if off is None:
+                        continue
+                    addr_s = hex(int(off))
+                    fname = str(row.get("name") or "")
+                    fsize = int(row.get("size") or 0)
+                    if fname == "entry0":
+                        entry_addrs.append(addr_s)
+                        continue
+                    if fname.startswith(("sym.imp.", "sub.KERNEL32", "sub.ADVAPI32",
+                                         "sub.USER32", "sub.NTDLL", "sub.WS2_32",
+                                         "sub.WININET", "sub.WINHTTP")) or fsize <= 12:
+                        continue
+                    substantial.append((fsize, addr_s))
+                substantial.sort(key=lambda item: item[0], reverse=True)
+                seen_r2: set[str] = set()
+                for addr_s in entry_addrs + [a for _, a in substantial]:
+                    if addr_s not in seen_r2:
+                        seen_r2.add(addr_s)
+                        function_addrs.append(addr_s)
+                    if len(function_addrs) >= 12:
+                        break
+            if not function_addrs:
+                disc = subprocess.run(
+                    ["r2", "-q", "-c", "aa; afl~[0,3]", sample_path],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=120,
+                )
+                for line in (disc.stdout or "").splitlines():
+                    line = line.strip()
+                    # r2 afl output: 0x401000  32  sub.foo
+                    parts = line.split()
+                    if parts and parts[0].startswith("0x"):
+                        try:
+                            int(parts[0], 16)
+                            function_addrs.append(parts[0])
+                        except ValueError:
+                            pass
+                    if len(function_addrs) >= 12:
+                        break
             if not function_addrs:
                 out["error"] = "could not auto-discover function addresses"
                 return out
@@ -14588,9 +14637,11 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
     except Exception:
         pass
     decomp_cmd = "pdg" if pdg_available else "pdf"
+    max_r2_funcs = max(12, len(function_addrs)) if len(function_addrs) <= 15 else 15
+    aa_cmd = "aa" if size >= LARGE_SIZE_BYTES else "aaa"
     try:
-        for addr in function_addrs[:5]:
-            r2_script = f"aa; s {addr}; af; {decomp_cmd} @ {addr}"
+        for addr in function_addrs[:max_r2_funcs]:
+            r2_script = f"{aa_cmd}; s {addr}; af; {decomp_cmd} @ {addr}"
             cmd = ["r2", "-q", "-c", r2_script, sample_path]
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True,
@@ -14600,13 +14651,13 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
                 if body:
                     import re
                     body = re.sub(r"\x1b\[[0-9;]*m", "", body)
-                    out["disassembly"][addr] = body[:3000]
+                    out["disassembly"][addr] = body[:4000]
             except subprocess.TimeoutExpired:
                 out["disassembly"][addr] = f"r2 timeout ({timeout}s) for {addr}"
             except Exception as e:
                 out["disassembly"][addr] = f"r2 error: {e}"
         out["r2_ok"] = bool(out["disassembly"])
-        out["functions_attempted"] = function_addrs[:5]
+        out["functions_attempted"] = function_addrs[:max_r2_funcs]
         return out
     except Exception as e:
         out["error"] = f"r2_decompile failed: {e}"

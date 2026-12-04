@@ -362,7 +362,10 @@ GHIDRA_SCHEMA = """Ghidra SQL tables (ghidrasql v0.0.4):
 - imports: addr, name, module
 - data_items: addr, name, data_type, size, value_repr, segment_name
 - function_metrics: func_addr, func_name, size, instruction_count, block_count, edge_count, cyclomatic_complexity, call_in_count, call_out_count, string_ref_count, token_count
+- call_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site
 - callgraph_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site
+- function_calls: caller_addr, caller_name, callee_addr, callee_name, call_site
+- blocks / loops / switch_tables: basic blocks, detected loops, jump tables
 - xrefs: from_addr, to_addr, kind, is_code, is_data
 - memory_blocks: start_addr, end_addr, name, class, perm, bitness, size, is_read, is_write, is_exec
 - pseudocode: func_addr, func_name, text, is_stale
@@ -405,7 +408,7 @@ TOOL_DESCRIPTIONS = {
     "revai_tools_sec": "Deterministic mitigations-with-consequence from the sample's own headers (ASLR/DEP/CFG/GS/SEH), each with an exploitation consequence note. Args: (none - uses session sample_path). Marker level only; never a verdict input.",
     "revai_tools_sinks": "Dangerous-API call sites (memcpy, recv, system, ...) located inside named functions via radare2. Args: (none - uses session sample_path). Honest 0-site results are recorded; fail-open.",
     "revai_tools_audit": "Sink sites with exploitable argument provenance (constant-length vs subtraction/register-source patterns) plus entry reachability. Args: (none - uses session sample_path). Deeper than revai_tools_sinks; fail-open.",
-    "load_skill": "Load a reverse-engineering PROCEDURE by name: re-methodology, unpack-and-verify, obfuscation-recognition, ghidra-sql-recipes, verdict-calibration. Returns the cited, versioned procedure text. Args: skill (name, required). Load the procedure BEFORE attempting the work it covers -- a procedure recalled from memory is not evidence. An unknown name raises; do not substitute a guess.",
+    "load_skill": "Load a reverse-engineering PROCEDURE by name: re-methodology, unpack-and-verify, obfuscation-recognition, ghidra-sql-recipes, verdict-calibration, report-evidence-methodology. Returns the cited, versioned procedure text. Args: skill (name, required). Load the procedure BEFORE attempting the work it covers -- a procedure recalled from memory is not evidence. An unknown name raises; do not substitute a guess.",
     "signature_match": "Match a function against the crypto/stdlib/winapi signature DBs. Args: func_name, imports (list), strings (list), constants (list), size (int). Use to name an unidentified routine before claiming what it does.",
     "z3_solve": "Verify an MBA / opaque-predicate identity with z3 (e.g. 'x^y + 2*(x&y) == x+y'). Args: claim_text (the identity as written in code), timeout (default 60). Use before asserting an obfuscated expression's meaning.",
     "angr_analyze": "Control-flow-flattening deflatten via angr, when cff_detect flagged candidates. Args: timeout (default 120). CPU-hungry: run only on flagged functions, and treat a timeout as honest not_applicable.",
@@ -1923,6 +1926,7 @@ def _custom_loop_body(sha: str, max_steps: int = MAX_STEPS) -> dict:
         # fallback and then ran the planner loop anyway — doubled LLM cost,
         # no domain structure. setdefault: an operator's explicit value wins.
         os.environ.setdefault("REVAI_DOMAIN_GRAPH", "1")
+        os.environ.setdefault("REVAI_DOMAIN_STEP_BUDGET", "12")
         try:
             from agentic_langgraph import run_langgraph_deep_dive
             _graph_steps = _full_graph_max_steps()
@@ -2491,6 +2495,7 @@ def agentic_deep_dive(sha: str, max_steps: int = MAX_STEPS) -> dict:
         if os.environ.get("REVAI_DEEP_DIVE_GRAPH", "1").strip().lower() in (
                 "1", "true", "yes", "on"):
             os.environ.setdefault("REVAI_DOMAIN_GRAPH", "1")
+            os.environ.setdefault("REVAI_DOMAIN_STEP_BUDGET", "12")
             print("[deep_dive_agentic] RC-53: REVAI_DOMAIN_GRAPH forced on "
                   "(REVAI_DEEP_DIVE_GRAPH=1) — the dive runs the domain-node "
                   "graph", flush=True)

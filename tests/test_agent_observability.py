@@ -181,3 +181,33 @@ def test_orch_trace_endpoint_resolves_mode_when_omitted(tmp_path, monkeypatch):
 
     r_missing = client.get(f"/api/orch/{sha}/trace?mode=scripted")
     assert r_missing.status_code == 404
+
+
+def test_parse_orch_progress_handles_attempt_markers_and_winre_live():
+    try:
+        import app as app_mod
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"app import unavailable: {exc}")
+
+    lines = [
+        "===== 2026-12-04T08:36:13Z run_intake ATTEMPT 1 CMD /usr/bin/python3 /opt/scripts/intake_v2.py s03.exe",
+        "===== rc=0",
+        "===== 2026-12-04T08:37:17Z run_quick_scan ATTEMPT 1 CMD /usr/bin/python3 /opt/scripts/quick_scan_v2.py sha",
+        "===== rc=0",
+        "===== 2026-12-04T08:38:33Z run_deep_dive_agentic ATTEMPT 1 CMD /usr/bin/python3 /opt/scripts/deep_dive_agentic.py sha",
+    ]
+    prog = app_mod._parse_orch_progress(lines)
+    tools = prog["tools"]
+    assert [(t["tool"], t["stage"], t["status"]) for t in tools] == [
+        ("run_intake", "intake", "done"),
+        ("run_quick_scan", "quick_scan", "done"),
+        ("run_deep_dive_agentic", "deep_dive", "running"),
+    ]
+    assert prog["current"]["tool"] == "run_deep_dive_agentic"
+
+    # Also verifies stdout "(attempt N):" marker variant
+    stdout_prog = app_mod._parse_orch_progress([
+        "[orchestrator] TOOL run_winre_dynamic (attempt 1): ...",
+    ])
+    assert stdout_prog["current"]["tool"] == "run_winre_dynamic"
+    assert stdout_prog["current"]["stage"] == "winre_dynamic"

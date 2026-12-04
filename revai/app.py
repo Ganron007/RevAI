@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -2360,10 +2361,13 @@ ORCH_TOOL_TO_STAGE = {
     "run_deep_dive_agentic": "deep_dive",
     "run_function_recovery": "function_recovery",
     "run_artifact_gen": "artifact_gen",
+    "run_behavioural_model": "behavioural_model",
+    "behavioural_model": "behavioural_model",
     "run_yara_gen": "yara_gen",
     "run_publish": "publish",
     "run_section_publish": "correlate",
     "run_audit": "audit",
+    "check_quality": "check_quality",
 }
 
 _orch_procs: dict[str, subprocess.Popen] = {}
@@ -2419,25 +2423,33 @@ def _orch_marker_lines(path: Path) -> list[str]:
 
 
 def _parse_orch_progress(log_lines: list[str]) -> dict:
-    """Derive current/completed tools from orchestrator.log lines.
+    """Derive current/completed tools from orchestrator.log or task stdout lines.
 
-    Supports both formats:
-      stdout: [orchestrator] TOOL run_quick_scan: ...
-               [orchestrator] run_quick_scan rc=0 12s
-      file:   ===== 2026-07-24T04:20:54Z run_intake CMD ...
-               ===== rc=0
+    Supports formats written across stage_orchestrator generations:
+      stdout: [orchestrator] TOOL run_quick_scan (attempt 1): ...
+              [orchestrator] TOOL run_quick_scan: ...
+              [orchestrator] run_quick_scan rc=0 12s
+      file:   ===== 2026-12-04T08:38:33Z run_intake ATTEMPT 1 CMD ...
+              ===== 2026-07-24T04:20:54Z run_intake CMD ...
+              ===== rc=0
     """
     tools: list[dict] = []
     current = None
     for line in log_lines:
         if "[orchestrator] TOOL " in line:
-            m = re.search(r"TOOL\s+(\S+):", line)
+            m = re.search(r"TOOL\s+([^\s:(]+)", line)
             if m:
                 name = m.group(1)
                 current = {"tool": name, "stage": ORCH_TOOL_TO_STAGE.get(name), "status": "running"}
                 tools.append(current)
-        elif re.search(r"=====\s+\S+\s+(run_\w+|check_quality)\s+CMD\b", line):
-            m = re.search(r"=====\s+\S+\s+(run_\w+|check_quality)\s+CMD\b", line)
+        elif re.search(
+            r"=====\s+\S+\s+(run_\w+|check_quality|behavioural_model)(?:\s+ATTEMPT\s+\d+)?\s+CMD\b",
+            line,
+        ):
+            m = re.search(
+                r"=====\s+\S+\s+(run_\w+|check_quality|behavioural_model)(?:\s+ATTEMPT\s+\d+)?\s+CMD\b",
+                line,
+            )
             name = m.group(1)
             current = {"tool": name, "stage": ORCH_TOOL_TO_STAGE.get(name), "status": "running"}
             tools.append(current)
@@ -2636,6 +2648,33 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
                 task_log_tail = list(t.get("log") or [])[-120:]
                 if t.get("status") == "running":
                     break
+    winre_info = _winre_live(sha, mode)
+    # Surface WinRE stage state in tools mid-run (run_winre_dynamic runs
+    # in-process rather than writing ===== ... CMD banners to orchestrator.log)
+    winre_run = winre_info.get("run") if isinstance(winre_info, dict) else None
+    if isinstance(winre_run, dict) and winre_run.get("state"):
+        w_state = str(winre_run.get("state") or "")
+        tools_list = progress.setdefault("tools", [])
+        if not any(t.get("tool") == "run_winre_dynamic" for t in tools_list):
+            if w_state == "running":
+                entry = {"tool": "run_winre_dynamic", "stage": "winre_dynamic", "status": "running"}
+                tools_list.append(entry)
+                if not progress.get("current"):
+                    progress["current"] = entry
+            elif w_state in ("done", "completed", "ok", "skipped", "restore_required", "error", "failed"):
+                ok_winre = w_state in ("done", "completed", "ok", "skipped") and winre_run.get("ok", True) is not False
+                entry = {
+                    "tool": "run_winre_dynamic",
+                    "stage": "winre_dynamic",
+                    "status": "done" if ok_winre else "error",
+                    "rc": winre_run.get("rc", 0 if ok_winre else 1),
+                    "elapsed_s": winre_run.get("elapsed_s"),
+                }
+                dd_idx = next(
+                    (i for i, t in enumerate(tools_list) if t.get("tool") == "run_deep_dive_agentic"),
+                    len(tools_list),
+                )
+                tools_list.insert(dd_idx, entry)
     cur = progress.get("current")
     current_tool = None
     current_stage = None
@@ -2665,7 +2704,7 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
         # WinRE dynamic corroboration status (optional companion): pack presence
         # and what it contributes, plus the last detonation run and whether the
         # trigger is currently able to start one.
-        "winre": _winre_live(sha, mode),
+        "winre": winre_info,
         "truly_green": trace.get("truly_green"),
         "quality_green": trace.get("quality_green") if trace else quality.get("quality_green"),
         "all_green": audit.get("all_green"),
@@ -2751,6 +2790,7 @@ def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:
         proc = None
         resolved_sha = sha
         try:
+            popen_kw = {"start_new_session": True} if os.name == "posix" else {}
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -2758,6 +2798,7 @@ def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:
                 text=False,
                 cwd="/opt/scripts",
                 env=env,
+                **popen_kw,
             )
             with _orch_procs_lock:
                 _orch_procs[track_sha] = proc
@@ -2841,21 +2882,38 @@ def api_orch_stop(sha):
         proc = _orch_procs.get(sha)
         if proc and proc.poll() is None:
             try:
-                proc.kill()
-                killed.append("flask_child")
+                killed_pg = False
+                if os.name == "posix":
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        if pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGKILL)
+                            killed_pg = True
+                            killed.append(f"pgid:{pgid}")
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                if not killed_pg:
+                    proc.kill()
+                    killed.append("flask_child")
             except Exception as e:
                 return jsonify({"ok": False, "error": str(e)}), 500
-    # Best-effort CLI kill — only exact --sha match
+    # Best-effort sweep for any remaining stage / SQL / WinRE descendant
+    # holding the exact sample SHA (e.g. tools launched in their own session).
     try:
-        ps = subprocess.run(["pgrep", "-af", "stage_orchestrator"], capture_output=True, text=True, timeout=5)
-        needle = f"--sha {sha}"
+        self_pid = os.getpid()
+        ps = subprocess.run(["pgrep", "-af", sha], capture_output=True, text=True, timeout=5)
         for line in (ps.stdout or "").splitlines():
-            if needle not in line and f"--sha\t{sha}" not in line:
+            parts = line.strip().split(None, 1)
+            if not parts or not parts[0].isdigit():
                 continue
-            pid = line.strip().split()[0]
-            if pid.isdigit():
-                subprocess.run(["kill", pid], timeout=5)
-                killed.append(pid)
+            pid = int(parts[0])
+            if pid == self_pid or pid == 1 or "pgrep" in (parts[1] if len(parts) > 1 else ""):
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.append(str(pid))
+            except OSError:
+                pass
     except Exception:
         pass
     return jsonify({"ok": True, "killed": killed, "sha": sha})

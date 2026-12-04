@@ -196,7 +196,8 @@ class LoadSkillArgs(BaseModel):
         ...,
         description=(
             "Procedure to load, by name: re-methodology, unpack-and-verify, "
-            "obfuscation-recognition, ghidra-sql-recipes, verdict-calibration. "
+            "obfuscation-recognition, ghidra-sql-recipes, verdict-calibration, "
+            "report-evidence-methodology. "
             "An unknown name is an error -- do not substitute a guess."
         ),
     )
@@ -232,7 +233,8 @@ _TOOL_DOC = {
     "load_skill": (
         "Load a reverse-engineering PROCEDURE by name and follow it: re-methodology, "
         "unpack-and-verify, obfuscation-recognition, ghidra-sql-recipes, "
-        "verdict-calibration. Returns the cited, versioned procedure text in full. "
+        "verdict-calibration, report-evidence-methodology. Returns the cited, "
+        "versioned procedure text in full. "
         "Load the procedure BEFORE attempting the work it covers -- a procedure "
         "recalled from memory is not evidence. Load verdict-calibration before "
         "rendering any judgment. Args: skill (name, required). An unknown name is an "
@@ -245,6 +247,146 @@ def _truncate(s: str, n: int) -> str:
     if len(s) <= n:
         return s
     return s[:n] + f"... (truncated {len(s) - n} chars)"
+
+
+def _checklist_digest(findings: dict, max_chars: int = 8000) -> str:
+    """Build a dense, balanced summary of ALL deterministic checklist & seed outputs.
+
+    Raw `json.dumps(findings)` truncated at 3,500 chars was 100% consumed by
+    YARA match metadata, hiding capa, pe_imports, floss, malcat, sinks, and
+    function seeds from every domain node and the final verdict judge.
+    """
+    if not isinstance(findings, dict) or not findings:
+        return "(none)"
+    parts: list[str] = []
+
+    yr = findings.get("checklist_yara_scan")
+    if isinstance(yr, dict):
+        matches = [str(m.get("rule") or "") for m in (yr.get("matches") or []) if isinstance(m, dict)]
+        parts.append(f"yara: rule_count={yr.get('rule_count')} rules={matches[:20]}")
+
+    ca = findings.get("checklist_capa_analyze")
+    if isinstance(ca, dict):
+        rules = []
+        for r in (ca.get("top_rules") or [])[:25]:
+            if isinstance(r, dict):
+                att = [a.get("id") for a in (r.get("attack") or []) if isinstance(a, dict) and a.get("id")]
+                rules.append(f"{r.get('name')}{'[' + ','.join(att) + ']' if att else ''}")
+        parts.append(f"capa: rule_count={ca.get('rule_count')} top_rules={rules}")
+
+    pe = findings.get("checklist_pe_import_signals")
+    if isinstance(pe, dict):
+        sigs = [f"{s.get('label')}({s.get('api_match')})" for s in (pe.get("signals") or []) if isinstance(s, dict)]
+        parts.append(f"pe_imports: import_count={pe.get('import_count')} signals={sigs[:15]}")
+
+    fl = findings.get("checklist_floss_extract")
+    if isinstance(fl, dict):
+        slist = [str(s) for s in (fl.get("strings") or [])[:30]]
+        parts.append(f"floss: total={fl.get('string_count')} top_strings={slist}")
+
+    mc = findings.get("checklist_malcat_analyze")
+    if isinstance(mc, dict):
+        fs = mc.get("file_summary") if isinstance(mc.get("file_summary"), dict) else {}
+        fns = [f for f in (mc.get("functions") or []) if isinstance(f, dict)]
+        real_fns = [f"{f.get('name')}@{hex(int(f['ea'])) if isinstance(f.get('ea'), int) else f.get('ea')}"
+                    for f in fns if not str(f.get("name") or "").lower().startswith(("jmp_", "__imp_"))][:20]
+        anoms = [str(a.get("name") or a) for a in (mc.get("anomalies") or [])[:12]]
+        cov = mc.get("decompile_coverage") or {}
+        consts = (mc.get("constants") or [])[:15]
+        parts.append(
+            f"malcat: type={fs.get('type')} arch={fs.get('architecture')} size={fs.get('file_size')} "
+            f"entropy={fs.get('entropy')} decomp={cov.get('decompiled')}/{cov.get('enumerated')} "
+            f"real_funcs={real_fns} anomalies={anoms} constants={consts}"
+        )
+
+    pk = findings.get("checklist_packer")
+    if isinstance(pk, dict):
+        parts.append(f"packer: label={pk.get('label')} score={pk.get('score')} hint={pk.get('embedded_payload_hint')}")
+    up = findings.get("checklist_upx_unpack")
+    if isinstance(up, dict) and (up.get("is_packed") or up.get("upx_ok")):
+        parts.append(f"upx: is_packed={up.get('is_packed')} upx_ok={up.get('upx_ok')}")
+    up_pass = findings.get("unpack_pass")
+    if isinstance(up_pass, dict) and up_pass:
+        parts.append(f"unpack_pass: ok={up_pass.get('ok')} out={up_pass.get('payload_path') or up_pass.get('error')}")
+    if isinstance(findings.get("unpacked_payload"), dict):
+        parts.append(f"unpacked_payload: {findings['unpacked_payload']}")
+
+    r2 = findings.get("checklist_r2_decompile")
+    if isinstance(r2, dict):
+        parts.append(f"r2_decomp: ok={r2.get('r2_ok')} engine={r2.get('engine')} funcs={r2.get('functions_attempted')}")
+
+    sk = findings.get("checklist_revai_tools_sinks")
+    if isinstance(sk, dict):
+        sinks = [f"{s.get('api')}@{s.get('address')}({s.get('function')})" for s in (sk.get("sinks") or [])[:15] if isinstance(s, dict)]
+        parts.append(f"sinks: count={sk.get('sink_count')} sites={sinks}")
+
+    sc = findings.get("checklist_revai_tools_sec")
+    if isinstance(sc, dict):
+        sec_flags = [f"{f.get('name')}={f.get('present')}" for f in (sc.get("findings") or []) if isinstance(f, dict)]
+        parts.append(f"mitigations: {sec_flags}")
+
+    for k in ("anti_analysis_signals", "dynamic_resolve_sites", "emulation_oracle"):
+        v = findings.get(k)
+        if isinstance(v, dict) and v:
+            parts.append(f"{k}: {_truncate(json.dumps(v, default=str), 450)}")
+
+    sp = findings.get("checklist_speakeasy_emulate")
+    if isinstance(sp, dict):
+        parts.append(f"speakeasy: ok={sp.get('speakeasy_ok')} apis={len(sp.get('api_calls') or [])} events={len(sp.get('key_events') or [])}")
+
+    for seed_k, label in (("auto_ghidra_query_0", "ghidra_top_funcs"),
+                          ("auto_ida_query_0", "ida_top_funcs")):
+        sd = findings.get(seed_k)
+        if isinstance(sd, dict) and sd.get("rows"):
+            rows = sd.get("rows") or []
+            fpreview = [f"{r.get('name') or r.get('func_name')}@{r.get('addr') or r.get('func_addr')}(sz={r.get('size')})"
+                        for r in rows[:20] if isinstance(r, dict)]
+            parts.append(f"{label}: total_shown={len(rows)} top={fpreview}")
+
+    return _truncate("\n".join(parts), max_chars)
+
+
+def _domain_guidance(key: str, unpack_present: bool) -> str:
+    """Domain-specific RE procedure + skill guidance before investigating."""
+    lines: list[str] = []
+    if key == "surface":
+        lines.append(
+            "- Call `load_skill` for `re-methodology` and `ghidra-sql-recipes` BEFORE writing SQL or decompiling"
+            + ("; also load `unpack-and-verify` since packer/unpack indicators exist." if unpack_present else ".")
+        )
+        lines.append(
+            "- Locate entry point + top non-thunk functions, then DECOMPILE the entry point and top 2-3 substantial functions (`ghidra_decompile`, `ghidra_query SELECT text FROM pseudocode WHERE func_addr=...`, or `ida_query` / `r2_decompile`)."
+        )
+    elif key in ("evasion", "crypto"):
+        lines.append(
+            "- If anti-analysis, packing, high entropy, encoded strings/blobs, or obfuscation appear, call `load_skill('obfuscation-recognition')` first, then inspect the flagged functions' decompilation/instructions and run `z3_solve`/`angr_analyze` if MBA or CFF is present."
+        )
+    else:
+        lines.append(
+            "- Imports and strings alone are LEADS, not proof. Trace matching strings/imports through `xrefs` / `string_refs` / `call_edges` to their calling functions, then DECOMPILE/DISASSEMBLE those callers (`ghidra_decompile`, `ghidrasql` `pseudocode`, `ida_query` `instructions`, or `r2_decompile`) and verify API semantics with `api_lookup`."
+        )
+    lines.append(
+        "- Do NOT call `load_skill('verdict-calibration')` inside a domain node — verdict calibration runs during final synthesis after all domains finish."
+    )
+    return "\n".join(lines)
+
+
+def _domain_prior_context(prior: dict[str, dict], max_chars: int = 2400) -> str:
+    """Share concise earlier-domain discoveries (e.g. surface entry/functions) forward."""
+    if not prior:
+        return ""
+    rows = []
+    for k, v in prior.items():
+        if not isinstance(v, dict):
+            continue
+        ans = str(v.get("answer") or "").strip()
+        if not ans:
+            continue
+        ev = ", ".join(str(x) for x in (v.get("evidence") or [])[:4])
+        rows.append(f"- {k} [{v.get('status')}]: {ans[:350]}" + (f" | ev: {ev[:160]}" if ev else ""))
+    if not rows:
+        return ""
+    return "## Earlier domain discoveries (for cross-reference)\n" + _truncate("\n".join(rows), max_chars) + "\n\n"
 
 
 def _build_lc_tools(registry: Any, session: dict, history: list, findings: dict,
@@ -626,25 +768,56 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
     per_domain: dict[str, dict] = {}
     domain_history: list[dict] = []
 
+    # Extract discipline helpers so each domain node receives its own clean
+    # per-node budget & `seen` state (sharing one `seen` set across isolated
+    # domain graphs caused Node 2..9 to receive `[REDUNDANT]` skips referencing
+    # outputs in Node 1's private message history!).
+    _loop_flag = helpers.get("_loop_flag") or (lambda name: True)
+    _call_signature = helpers.get("_call_signature")
+    _call_with_tool_retry = helpers.get("_call_with_tool_retry")
+    max_chars = int(helpers.get("MAX_TOOL_RESULT_CHARS") or 2000)
+    unpack_present = bool(_unpack_ctx or isinstance(findings.get("unpacked_payload"), dict))
+
+    domain_sys_prompt = system_prompt.replace(
+        "- Load `verdict-calibration` before rendering ANY judgment about the sample.",
+        "- Do NOT load `verdict-calibration` inside a domain node; it runs during final synthesis.",
+    )
+
     def _node(state: dict, domain: dict) -> dict:
         key = domain["key"]
+        prior_ctx = _domain_prior_context(state.get("domains") or {})
+        node_tools = (
+            _build_lc_tools(
+                registry, session, history, findings, max_chars,
+                {
+                    "_loop_flag": _loop_flag,
+                    "_call_signature": _call_signature,
+                    "_call_with_tool_retry": _call_with_tool_retry,
+                    "budget": budget,
+                    "state": {"calls": 0, "redundant": 0, "seen": set()},
+                },
+            )
+            if (registry is not None and getattr(registry, "tools", None))
+            else lc_tools
+        )
         _prompt = (
-            f"{system_prompt}\n\n"
+            f"{domain_sys_prompt}\n\n"
             f"{_unpack_ctx}"
             f"{_steer_ctx}"
+            f"{prior_ctx}"
             f"## Domain under investigation: {domain['title']}\n\n"
             f"{domain['question']}\n\n"
             f"Domain-specific instructions:\n"
+            f"{_domain_guidance(key, unpack_present)}\n"
             f"- You have a budget of {budget} tool calls on THIS domain and a "
-            f"hard ceiling of {limit} steps. The runtime stops you at the "
-            f"ceiling and a truncated node returns nothing useful, so stop "
-            f"investigating and answer with what you have.\n"
+            f"hard ceiling of {limit} steps. Use your budget to inspect code and "
+            f"cross-references thoroughly rather than stopping after a single surface query.\n"
             f"- Answer for THIS domain only. Other domains are handled by their "
             f"own nodes -- do not pre-empt them.\n"
-            f"- Cite the concrete evidence you used (tool, SQL, or offset).\n"
+            f"- Cite exact function addresses/names, SQL queries, offsets, and tool names.\n"
             f"- If the evidence does not establish the behaviour, say so as "
-            f"\"not observed\" with what you checked. 'not observed' is a valid, "
-            f"useful answer; a guess is not.\n"
+            f"\"not observed\" with what you checked (and which functions/xrefs you read). "
+            f"'not observed' after checking code is an honest `understood` finding; unverified absence because budget ran out is `partial`.\n"
             f"- 'not-explored' asserts nothing beyond not having looked. "
             f"Anything else needs evidence.\n"
             f"- Your ENTIRE reply must be one JSON object and nothing else: no "
@@ -655,7 +828,7 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             f"{{\"status\": \"understood|partial|not-reconstructed|not-explored\","
             f" \"answer\": \"...\", \"evidence\": [\"...\"], \"reason\": \"...\"}}\n"
         )
-        agent = create_react_agent(llm, tools=lc_tools, prompt=_prompt)
+        agent = create_react_agent(llm, tools=node_tools, prompt=_prompt)
         try:
             msgs = agent.invoke(
                 {"messages": [("user", f"Investigate {key} for "
@@ -728,8 +901,8 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             status = model_status or dg.STATUS_PARTIAL
         entry = {
             "status": status,
-            "answer": answer[:1200],
-            "evidence": [str(e)[:120] for e in (parsed.get("evidence") or [])[:8]],
+            "answer": answer[:2400],
+            "evidence": [str(e)[:220] for e in (parsed.get("evidence") or [])[:12]],
             "reason": str(parsed.get("reason") or "")[:400],
             "format": fmt,
             "tool_calls_used": used,
@@ -804,11 +977,16 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
                         "error": reason, "engine": "domain-graph"})
         return {}
 
-    return _domain_final_answer(per_domain, helpers, verdict_model, coerce)
+    return _domain_final_answer(
+        per_domain, helpers, verdict_model, coerce,
+        digest=_checklist_digest(findings),
+        unpack_ctx=_unpack_ctx,
+    )
 
 
 def _domain_final_answer(per_domain: dict, helpers: dict,
-                         verdict_model: str | None, coerce=None) -> dict:
+                         verdict_model: str | None, coerce=None,
+                         digest: str = "", unpack_ctx: str = "") -> dict:
     """One verdict from the per-domain picture.
 
     The domains are evidence, not votes: each contributes what it found, and the
@@ -817,18 +995,34 @@ def _domain_final_answer(per_domain: dict, helpers: dict,
     coerce = coerce or _need(helpers, "_coerce_final_answer")
     import domain_graph as dg
     cov = dg.domain_coverage(per_domain)
-    text = "\n".join(
-        f"- **{k}** [{v.get('status')}]: {v.get('answer', '')}"
-        for k, v in per_domain.items())
+    lines = []
+    for k, v in per_domain.items():
+        evs = "; ".join(str(e) for e in (v.get("evidence") or [])[:6])
+        lines.append(
+            f"- **{k}** [{v.get('status')}, calls={v.get('tool_calls_used', '?')}]: "
+            f"{v.get('answer', '')}" + (f"\n  evidence: {evs}" if evs else "")
+        )
+    text = "\n".join(lines)
+    verdict_skill_body = ""
+    try:
+        import skills as _skills_mod
+        verdict_skill_body = _skills_mod.load_skill("verdict-calibration").get("body") or ""
+    except Exception:
+        verdict_skill_body = ""
     prompt = (
         "A deep dive examined these capability domains, one node each:\n\n"
         f"{text}\n\n"
-        "Render the final judgment as a JSON object with keys verdict, "
+        + (f"## Deterministic static checklist & function digest\n{digest}\n\n" if digest else "")
+        + (f"{unpack_ctx}\n" if unpack_ctx else "")
+        + (f"## Calibration skill (verdict-calibration)\n{verdict_skill_body}\n\n" if verdict_skill_body else "")
+        + "Render the final judgment as a JSON object with keys verdict, "
         "confidence (0-100), summary, key_evidence (list of strings).\n"
         "Coverage matters: name every domain the evidence supports AND the "
-        "domains that came back 'not observed'. A domain you never mention is a "
-        "coverage failure. The verdict follows the evidence, not the count of "
-        "domains.\n"
+        "domains that came back 'not observed'. Synthesize findings from BOTH the "
+        "capability domains and the deterministic tools (YARA, capa, FLOSS, Malcat, "
+        "sinks, Ghidra/IDA). Never claim a deterministic tool did not run if its "
+        "output appears in the digest above. The verdict follows the evidence, not "
+        "the count of domains.\n"
         + VERDICT_CALIBRATION_CONTRACT
     )
     if cov["unusable"]:
@@ -883,10 +1077,10 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
     planner_model = get_planner_model()
     verdict_model = get_verdict_model()
 
-    # SQL seed (same as custom loop)
-    if checklist_ok and not _history_has_sql_deep(history):
+    # SQL seed (Ghidra + IDA top functions so both bridges are populated before exploration)
+    if checklist_ok:
         ghidra_sid = session.get("ghidra_session_id") or session.get("session_id")
-        if ghidra_sid:
+        if ghidra_sid and not _history_has_sql_deep(history):
             print("[agentic_langgraph] SQL seed: ghidra_query", flush=True)
             args = {
                 "sql": "SELECT name, addr, size FROM funcs ORDER BY size DESC LIMIT 25",
@@ -904,6 +1098,22 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
             }
             history.append(entry)
             findings["auto_ghidra_query_0"] = result
+        if session.get("ida_session_id"):
+            print("[agentic_langgraph] SQL seed: ida_query", flush=True)
+            ida_args = {
+                "sql": "SELECT name, addr, size FROM funcs ORDER BY size DESC LIMIT 25",
+            }
+            ida_res = registry.call("ida_query", ida_args, session)
+            history.append({
+                "step": 0,
+                "tool": "ida_query",
+                "args": ida_args,
+                "reason": "Auto IDA SQL seed for function table visibility",
+                "result": ida_res,
+                "error": ida_res.get("error") if isinstance(ida_res, dict) else None,
+                "auto_sql": True,
+            })
+            findings["auto_ida_query_0"] = ida_res
 
     sql_ok = _history_has_sql_deep(history)
     # Tool-call budget for discipline warnings (Feature 1/2). Scaled from max_steps.
@@ -911,6 +1121,7 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
     discipline = {
         "_loop_flag": _loop_flag,
         "_call_signature": _call_signature,
+        "_call_with_tool_retry": helpers.get("_call_with_tool_retry"),
         "budget": tool_budget,
         "state": {"calls": 0, "redundant": 0, "seen": set()},
     }
@@ -947,7 +1158,7 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
     # engine's build_messages. Two copies is how the LangGraph engine came
     # to have load_skill bound but never told the model about it.
     skill_block = _skill_grounding_block()
-    findings_preview = _truncate(json.dumps(findings, default=str), 3500)
+    findings_preview = _checklist_digest(findings)
     system_prompt = f"""You are an agentic malware reverse-engineering assistant using tool calling.
 
 Sample: {session.get('sample_path')}
