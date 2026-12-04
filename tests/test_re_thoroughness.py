@@ -6,8 +6,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "revai"))
-sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _layout import resolve  # noqa: E402
+
+_CODE_DIR = resolve("revai/v2_lib.py").parent
+if str(_CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(_CODE_DIR))
+if str(ROOT / "revai") not in sys.path and (ROOT / "revai").is_dir():
+    sys.path.insert(0, str(ROOT / "revai"))
 
 
 def test_stage_orchestrator_uses_auto_intake_mode_by_default(monkeypatch, tmp_path):
