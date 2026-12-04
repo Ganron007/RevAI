@@ -97,6 +97,7 @@ WINRE_SETTINGS_KEYS = (
 STAGES = [
     ("intake",     "intake",     str(SCRIPTS_DIR / "intake_v2.py"),        []),
     ("quick_scan", "quick_scan", str(SCRIPTS_DIR / "quick_scan_v2.py"),   []),
+    ("winre_dynamic", "winre_dynamic", str(SCRIPTS_DIR / "winre_runner.py"), []),
     ("deep_dive",  "deep_dive",  str(SCRIPTS_DIR / "deep_dive_agentic.py"), []),
     ("function_recovery", "function_recovery", str(SCRIPTS_DIR / "agentic_recover_v4.py"), []),
     ("artifact_gen", "artifact_gen", str(SCRIPTS_DIR / "artifact_gen.py"), []),
@@ -122,6 +123,7 @@ STAGE_ORDER = [s[0] for s in STAGES]
 STAGE_DEPS = {
     "intake": [],
     "quick_scan": ["intake"],
+    "winre_dynamic": ["quick_scan"],
     "deep_dive": ["quick_scan"],
     "function_recovery": ["deep_dive"],
     "artifact_gen": ["deep_dive"],
@@ -164,6 +166,13 @@ STAGE_DETAILS = {
         "long_desc": "Executes capa, YARA, FLOSS, r2, upx, xorsearch, and more in parallel. Assembles signal-prioritized evidence cards and asks the LLM for a triage verdict.",
         "artifacts": ["00-tools-raw.json", "01-sql-evidence.json", "02-prompt.txt", "03-llm-raw.json", "04-verdict.json"],
         "dir": "quick_scan",
+    },
+    "winre_dynamic": {
+        "num": 2.5, "title": "WinRE Dynamic (optional)",
+        "desc": "FlareVM dynamic detonation + PCAP/Frida/Procmon pack",
+        "long_desc": "Optional FlareVM dynamic detonation stage (REVAI_WINRE_RUN=1); captures runtime network/procmon/Frida/memory dumps before deep dive.",
+        "artifacts": ["winre-run.json"],
+        "dir": None,
     },
     "deep_dive": {
         "num": 3, "title": "Deep Dive (agentic)",
@@ -996,6 +1005,12 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
         env["REVAI_DEPTH_FULL_MAX_STEPS"] = "16"
     if rc.get("winre_logs"):
         env["REVAI_WINRE_LOGS"] = str(rc["winre_logs"])
+    # Optional WinRE agentic debugger toggle (Settings / per-run override)
+    _agentic_dbg = rc.get("winre_agentic_dbg") if "winre_agentic_dbg" in rc else cfg.get("winre_agentic_dbg")
+    if _agentic_dbg:
+        env["REVAI_WINRE_AGENTIC_DBG"] = "1"
+    elif "winre_agentic_dbg" in rc:
+        env["REVAI_WINRE_AGENTIC_DBG"] = "0"
     # Optional WinRE detonation stage (opt-in per run): when set, the orchestrator
     # (or pipeline_single) calls winre_runner before publish; it skips itself when
     # WinRE is not installed/configured.
@@ -1028,7 +1043,7 @@ def build_stage_command(stage: str, sha: str, sample_path: str,
         override = (os.environ.get("CADRE_PIPELINE_MODE") or "single").strip().lower()
         cmd = ["python3", script] + list(extra_args) + [sample_path]
         if override == "single":
-            cmd.extend(["--mode", "large"])  # agentic-friendly bootstrap
+            cmd.extend(["--mode", (os.environ.get("CADRE_INTAKE_MODE") or "auto").strip() or "auto"])
         elif override in ("standard", "large"):
             cmd.extend(["--mode", override])
         return cmd

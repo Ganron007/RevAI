@@ -325,10 +325,15 @@ def _checklist_digest(findings: dict, max_chars: int = 8000) -> str:
         sec_flags = [f"{f.get('name')}={f.get('present')}" for f in (sc.get("findings") or []) if isinstance(f, dict)]
         parts.append(f"mitigations: {sec_flags}")
 
-    for k in ("anti_analysis_signals", "dynamic_resolve_sites", "emulation_oracle"):
+    for k in ("anti_analysis_signals", "dynamic_resolve_sites", "emulation_oracle", "cff_candidates"):
         v = findings.get(k)
-        if isinstance(v, dict) and v:
+        if v:
             parts.append(f"{k}: {_truncate(json.dumps(v, default=str), 450)}")
+
+    for k in ("checklist_diec", "checklist_lief", "checklist_findcrypt", "checklist_ilspy", "checklist_pycdc"):
+        v = findings.get(k)
+        if isinstance(v, dict) and v and not v.get("skipped") and not v.get("unavailable"):
+            parts.append(f"{k[len('checklist_'):]}: {_truncate(json.dumps(v, default=str), 450)}")
 
     sp = findings.get("checklist_speakeasy_emulate")
     if isinstance(sp, dict):

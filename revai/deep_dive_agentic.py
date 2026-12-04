@@ -1091,9 +1091,80 @@ def _seed_signal_extractors(history: list, findings: dict, session: dict, sha: s
         print(f"[deep_dive_agentic] signal extractors skipped: {e}", file=sys.stderr)
 
 
+def _load_cff_detector_candidates(session_id: str, sha: str) -> list[dict]:
+    """Read cff_detect candidates for this session/sample from cff_detector.log."""
+    log_path = Path(os.environ.get("CFF_DETECTOR_LOG") or "/opt/samples/logs/cff-detector/cff_detector.log")
+    if not log_path.is_file():
+        return []
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    try:
+        for line in log_path.read_text(errors="replace").splitlines():
+            if line.startswith("ts=") and cur:
+                blocks.append(cur)
+                cur = []
+            cur.append(line)
+        if cur:
+            blocks.append(cur)
+    except Exception:
+        return []
+    matched: list[dict] = []
+    for blk in blocks:
+        hdr = "\n".join(blk[:4])
+        if (session_id and f"session_id={session_id}" in hdr) or (sha and sha in hdr):
+            cands: list[dict] = []
+            for ln in blk:
+                if ln.startswith("function="):
+                    kv = {}
+                    for tok in ln.split():
+                        k, _, v = tok.partition("=")
+                        if k:
+                            kv[k] = v
+                    cands.append(kv)
+            matched = cands
+    return matched
+
+
+def _extract_winre_pe_dumps(winre_pack: dict | None) -> list[str]:
+    """Return paths to valid PE dumps harvested from WinRE dynamic execution."""
+    if not isinstance(winre_pack, dict) or not winre_pack.get("present"):
+        return []
+    sec_root_raw = str(winre_pack.get("section_root") or winre_pack.get("path") or "").strip()
+    roots = [Path(sec_root_raw)] if sec_root_raw else []
+    if roots and roots[0].is_file():
+        roots = [roots[0].parent]
+    rel_candidates: list[str] = []
+    for rel in (winre_pack.get("memory_dumps") or []):
+        if isinstance(rel, str) and rel.strip():
+            rel_candidates.append(rel.strip())
+    ua = winre_pack.get("unpack_artifact")
+    if isinstance(ua, dict) and isinstance(ua.get("path"), str):
+        rel_candidates.append(ua["path"].strip())
+    out: list[str] = []
+    seen: set[str] = set()
+    for rel in rel_candidates:
+        p = Path(rel)
+        cand_paths = [p] if p.is_absolute() else [r / rel for r in roots]
+        for cp in cand_paths:
+            sp = str(cp)
+            if sp in seen or not cp.is_file():
+                continue
+            try:
+                head = cp.read_bytes()[:4096]
+                if head[:2] == b"MZ":
+                    lfanew = int.from_bytes(head[0x3C:0x40], "little")
+                    if 0x40 <= lfanew <= 0x1000 and head[lfanew:lfanew + 4] == b"PE\x00\x00":
+                        seen.add(sp)
+                        out.append(sp)
+                        break
+            except Exception:
+                pass
+    return out
+
+
 def _run_payload_feedback_pass(
     *, upx_r: dict, findings: dict, tools_raw: dict, history: list,
-    sha: str = "") -> None:
+    sha: str = "", winre_pack: dict | None = None) -> None:
     r"""Feed EVERY successfully unpacked payload back through the tool chain.
 
     RC-90. The post-UPX second pass (V5.16.5) existed but was gated on the
@@ -1132,6 +1203,8 @@ def _run_payload_feedback_pass(
         oracle_path = str(payload.get("path") or "").strip()
         if oracle_path:
             candidates.append(("unpack_oracle (emulation dump)", oracle_path))
+    for w_dump in _extract_winre_pe_dumps(winre_pack):
+        candidates.append(("winre_memory_dump", w_dump))
 
     if not candidates:
         return
@@ -1427,6 +1500,75 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
         if agent_tool == "yara_scan":
             yara_res = res if isinstance(res, dict) else {}
 
+    # Run remaining format-applicable TOOL_MANIFEST analyzers (fail-open, non-gating)
+    # so deployed tools (lief, diec, findcrypt, ilspy, pycdc, pdfid, elf, goresym,
+    # rift) are actually utilized instead of orphaned on the agentic path.
+    sample_path = str(session.get("sample_path") or "")
+    extra_manifest_tools = (
+        ("lief", "lief_analyze"),
+        ("diec", "diec_analyze"),
+        ("findcrypt", "findcrypt_headless"),
+        ("ilspy", "ilspy_decompile"),
+        ("pycdc", "pycdc_decompile"),
+        ("pdfid", "pdfid_analyze"),
+        ("elf", "elf_analyze"),
+        ("goresym", "goresym_analyze"),
+        ("rift", "rift_analyze"),
+    )
+    if sample_path and os.path.isfile(sample_path):
+        import v2_lib as _v2m
+        qs_cache = _v2m.load_quick_tools_cache(sha) if sha else {}
+        for mkey, fn_name in extra_manifest_tools:
+            if mkey in tools_raw or not tool_applies_to_format(mkey, fmt):
+                continue
+            cached_m = qs_cache.get(mkey)
+            if isinstance(cached_m, dict) and not cached_m.get("error") and not cached_m.get("skipped"):
+                res_m = dict(cached_m)
+                res_m["_cached_from"] = "quick_scan"
+            else:
+                fn = getattr(_v2m, fn_name, None)
+                if fn is None:
+                    continue
+                try:
+                    if mkey in ("lief",):
+                        res_m = fn(sample_path)
+                    else:
+                        wall = int((_v2m.TOOL_MANIFEST.get(mkey) or {}).get("timeout") or 60)
+                        res_m = fn(sample_path, timeout=min(wall, 120))
+                except Exception as exc:
+                    res_m = {"skipped": True, "fail_open": True, "error": f"{type(exc).__name__}: {exc}"}
+            if isinstance(res_m, dict):
+                tools_raw[mkey] = res_m
+                findings[f"checklist_{mkey}"] = res_m
+                history.append({
+                    "step": 0,
+                    "tool": fn_name,
+                    "args": {},
+                    "reason": f"Manifest analyzer ({mkey})",
+                    "result": res_m,
+                    "error": None if not res_m.get("error") else res_m.get("error"),
+                    "checklist": False,
+                    "bootstrap": True,
+                })
+
+    # Seed CFF candidates from intake's cff_detect output so domain nodes &
+    # deobfuscation see flagged flattened functions proactively.
+    sid = str(session.get("session_id") or session.get("ghidra_session_id") or "")
+    cff_cands = _load_cff_detector_candidates(sid, sha)
+    if cff_cands:
+        findings["cff_candidates"] = cff_cands
+        tools_raw["cff_detect"] = {"ok": True, "count": len(cff_cands), "candidates": cff_cands}
+        history.append({
+            "step": 0,
+            "tool": "cff_detect",
+            "args": {"session_id": sid},
+            "reason": "CFF dispatcher candidates detected during intake",
+            "result": {"count": len(cff_cands), "candidates": cff_cands[:12]},
+            "error": None,
+            "checklist": False,
+            "bootstrap": True,
+        })
+
     # R1: ingest the WinRE detonation pack as deep-dive EVIDENCE.
     #
     # The stage order is now triage -> dynamic -> deep_dive (operator-approved
@@ -1452,6 +1594,7 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
     # still shifting the truncation boundary and silently cutting 98 chars out of
     # some other finding. That is the bug class "presence-gated: no pack, no
     # change" is meant to prevent -- the prompt must be identical with no pack.
+    winre_pack_ref = None
     try:
         from v2_lib import (
             dynamic_corroboration_enabled,
@@ -1467,6 +1610,7 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
                     sha, stage="deep_dive_agentic")
                 pack = load_dynamic_pack(
                     sha, expected_run_id=context.get("run_id"))
+                winre_pack_ref = pack
                 block = format_flare_dynamic_evidence(pack) if pack else ""
                 if block:
                     # The authoritative copy lives in history/tools_raw; findings
@@ -1537,7 +1681,8 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
     # from ANY engine, is now a first-class analysis target.
     _run_payload_feedback_pass(
         upx_r=tools_raw.get("upx") if isinstance(tools_raw.get("upx"), dict) else {},
-        findings=findings, tools_raw=tools_raw, history=history, sha=sha)
+        findings=findings, tools_raw=tools_raw, history=history, sha=sha,
+        winre_pack=winre_pack_ref)
 
     # Deterministic signal extractors (anti-analysis + dynamic-import-resolve).
     # Grounded evidence for the evasion/anti-analysis depth domain; never breaks
@@ -2254,7 +2399,19 @@ def _finalize_agentic_result(
             _analysis_text = json.dumps(final_answer, default=str).lower()
             _cff_results = None
             _z3_results = None
-            if "dispatcher" in _analysis_text or "control flow flat" in _analysis_text or "cff" in _analysis_text:
+            _prior_angr = any(
+                isinstance(h, dict) and h.get("tool") == "angr_analyze" and not h.get("error")
+                for h in history
+            )
+            if (
+                not _prior_angr
+                and (
+                    findings.get("cff_candidates")
+                    or "dispatcher" in _analysis_text
+                    or "control flow flat" in _analysis_text
+                    or "cff" in _analysis_text
+                )
+            ):
                 _cff_results = _iza.invoke_z3_or_angr("cff_dispatcher", session["sample_path"], timeout=120)
                 final_answer["cff_results"] = _cff_results
                 print(f"[deep_dive_agentic] cff_deflatten: {_cff_results.get('result')} ({_cff_results.get('duration_s', 0):.1f}s)", flush=True)

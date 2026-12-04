@@ -67,6 +67,7 @@ from v2_lib import (
     attach_dynamic_corroboration,
     attach_capability_coverage,
     attach_dynamic_analysis_section,
+    attach_function_recovery,
     attach_ioc_confidence,
     attach_what_we_dont_know,
     build_technical_evidence_block,
@@ -1948,6 +1949,10 @@ def run_section_based_publish(sha: str, tools_results: dict,
     # master_quality evaluates the assembled v3 master (previously these only
     # ran inside `if m_unverified:`, leaving clean-IoC runs with unseparated
     # adjacent tables from deterministic sections).
+    report_markdown = attach_function_recovery(report_markdown, sha)
+    report_markdown = attach_analysis_scripts(report_markdown, sha)
+    report_markdown = attach_capability_coverage(report_markdown, sha)
+    report_markdown = attach_behavioural_model(report_markdown, sha)
     report_markdown = _fix_orphan_tables(report_markdown)
     report_markdown = _strip_unverified_indicators(report_markdown, sha)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
@@ -2509,6 +2514,8 @@ def _finalize_technical(sha: str, technical_report: dict,
     # as the LLM wrote it, so it cannot quote our own caveats.
     _report_scan_text = tech_md
     tech_md = attach_ioc_confidence(tech_md, sha)
+    tech_md = attach_function_recovery(tech_md, sha)
+    tech_md = attach_analysis_scripts(tech_md, sha)
     tech_md = attach_capability_coverage(tech_md, sha)
     tech_md = attach_behavioural_model(tech_md, sha)
     tech_md = attach_dynamic_analysis_section(
@@ -2694,6 +2701,9 @@ if __name__ == "__main__":
     tools_results["yara_meta"] = _input("rule.yara.json", required=True)
     tools_results["iocs"] = _input("iocs.json", required=True)
     tools_results["ti_enrich"] = _input("quick_scan/ti-enrich.json")
+    _fr = _input("function_recovery.json")
+    if _fr is not None:
+        tools_results["function_recovery"] = _fr
     tools_results["_dynamic_status"] = _input(
         "dynamic-analysis-status.json", required=True)
     tools_results["dynamic_pack"] = _input(

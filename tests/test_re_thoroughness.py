@@ -472,3 +472,158 @@ def test_orch_live_payload_surfaces_winre_in_ui_even_with_agentic_driver_mode(mo
     tools = [t.get("tool") for t in payload.get("tools", [])]
     assert "run_winre_dynamic" in tools
 
+
+def test_check_quality_writes_to_mode_case_dir(monkeypatch, tmp_path):
+    import stage_orchestrator as so
+    import v2_lib
+
+    sha = "a" * 64
+    ui_dir = tmp_path / sha / "ui"
+    (ui_dir / "deep_dive").mkdir(parents=True)
+    (ui_dir / "deep_dive" / "agentic_deep_dive.json").write_text(
+        json.dumps({"checklist_ok": True, "sql_deep_ok": True, "sql_deep_attempted": True})
+    )
+    monkeypatch.setenv("REVAI_RUN_MODE", "ui")
+    monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(so, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(so, "case_dir", lambda s, mode=None: v2_lib.case_dir(s, mode))
+    monkeypatch.setattr(so, "evaluate_sha_publish_quality", lambda ldir, s, case_root=None: {
+        "ok": True, "issues": [], "checks": {"case_root": str(case_root)}, "models": {}
+    })
+
+    runner = so.StageRunner(sha, None, [])
+    out = runner.check_quality()
+    assert out["ok"] is True
+    assert (ui_dir / "quality-gate.json").is_file()
+    assert not (tmp_path / sha / "quality-gate.json").exists()
+
+
+def test_app_intake_mode_winre_agentic_dbg_and_stage_order(monkeypatch):
+    import app as app_mod
+
+    assert "winre_dynamic" in app_mod.STAGE_ORDER
+    assert app_mod.STAGE_ORDER.index("quick_scan") < app_mod.STAGE_ORDER.index("winre_dynamic") < app_mod.STAGE_ORDER.index("deep_dive")
+    cmd = app_mod.build_stage_command("intake", "a" * 64, "/tmp/sample.exe")
+    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "auto"
+    env = app_mod.get_stage_env({"winre_agentic_dbg": True})
+    assert env.get("REVAI_WINRE_AGENTIC_DBG") == "1"
+
+
+def test_cff_loader_winre_dumps_and_manifest_digest(monkeypatch, tmp_path):
+    import agentic_langgraph as AL
+    import deep_dive_agentic as DDA
+
+    sha = "b" * 64
+    sid = f"ghidra-pe-{sha}"
+    cff_log = tmp_path / "cff_detector.log"
+    cff_log.write_text(
+        f"ts=123\nsession_id={sid}\ncff_candidates=1\n---\nfunction=FUN_0040b43a entry=0x40b43a size=1156 cff_score=33\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CFF_DETECTOR_LOG", str(cff_log))
+    cands = DDA._load_cff_detector_candidates(sid, sha)
+    assert len(cands) == 1 and cands[0]["entry"] == "0x40b43a"
+
+    digest = AL._checklist_digest({
+        "cff_candidates": cands,
+        "checklist_diec": {"ok": True, "compiler": "Borland C++"},
+    })
+    assert "0x40b43a" in digest
+    assert "Borland C++" in digest
+
+    # WinRE PE dump detection
+    sec_root = tmp_path / "winre_pack"
+    (sec_root / "memory").mkdir(parents=True)
+    valid_pe = bytearray(0x200)
+    valid_pe[0:2] = b"MZ"
+    valid_pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    valid_pe[0x80:0x84] = b"PE\x00\x00"
+    (sec_root / "memory" / "good.dmp").write_bytes(bytes(valid_pe))
+    (sec_root / "memory" / "junk.dmp").write_bytes(b"not a PE blob")
+    dumps = DDA._extract_winre_pe_dumps({
+        "present": True,
+        "section_root": str(sec_root),
+        "memory_dumps": ["memory/good.dmp", "memory/junk.dmp"],
+    })
+    assert len(dumps) == 1 and dumps[0].endswith("good.dmp")
+
+
+def test_attach_function_recovery_and_report_artifacts(tmp_path):
+    import v2_lib
+
+    sha = "c" * 64
+    case = tmp_path / sha / "ui"
+    case.mkdir(parents=True)
+    (case / "function_recovery.json").write_text(json.dumps({
+        "sha256": sha,
+        "triage": {"total_functions": 100, "analyzed_in_pipeline": 20},
+        "coverage": {"tier_cap": 20, "max_funcs": 200},
+        "function_results": [
+            {"function_address": "4205760", "function_name": "install_lcss_service", "confidence": 0.95, "notes": "Creates Windows service"},
+            {"function_address": "4200000", "function_name": "unknown_4200000", "confidence": 0.1},
+        ],
+    }), encoding="utf-8")
+    md = "## 16. Author + Sign-off\n\n**[Note]** Signed.\n"
+    out = v2_lib.attach_function_recovery(md, sha, logs_dir=case)
+    assert "## Appendix: Recovered Functions (agentic_recover_v4)" in out
+    assert "install_lcss_service" in out
+    assert "unknown_4200000" not in out
+    assert "$.function_results[0].function_name" in out
+
+    for art in ("agentic_recovery/recovered-symbols.json", "artifact_gen/artifact-gen.json", "behavioural_model.json"):
+        assert art in v2_lib.REPORT_INPUT_ARTIFACTS
+    assert ("function_recovery.json", "function_results", "recovered functions") in v2_lib.SECTION_ROW_SOURCES["4. Static Code Analysis"]
+
+
+def test_entailment_resolves_doubled_findings_hex_and_tls_sni(tmp_path):
+    import entailment as E
+
+    case = tmp_path / "case"
+    (case / "deep_dive").mkdir(parents=True)
+    # 1. Doubled findings.findings.correlation collapses cleanly
+    dyn = {
+        "dynamic_stage": {
+            "findings": {
+                "correlation": {"counts": {"unverifiable": 2}},
+                "findings": {"network": {"lead_note": "ok"}},
+            }
+        },
+        "network_intel": {
+            "captures": [{
+                "pcap": "packets.pcap",
+                "padding": "A" * 4200,
+                "filter_results": {"tls_sni": {"ok": True, "values": ["g.live.com"]}},
+            }]
+        },
+    }
+    (case / "deep_dive" / "02-dynamic-pack.json").write_text(json.dumps(dyn), encoding="utf-8")
+    (case / "deep_dive" / "01-tools-raw.json").write_text(
+        json.dumps({"malcat": {"functions": [{"ea": 4205760, "name": "fcn.00402cc0"}]}}),
+        encoding="utf-8",
+    )
+
+    res_corr, diag_corr = E._ground_citation(
+        {"source": "winre", "query": "deep_dive/02-dynamic-pack.json",
+         "row": "$.dynamic_stage.findings.findings.correlation.counts.unverifiable"},
+        case,
+    )
+    assert res_corr is not None and diag_corr["checks"]["literal_row_resolves"] is True
+    assert "2" in res_corr["excerpt"]
+
+    res_hex, diag_hex = E._ground_citation(
+        {"source": "malcat", "query": "deep_dive/01-tools-raw.json", "row": "0x402cc0"},
+        case,
+    )
+    assert res_hex is not None and diag_hex["checks"]["literal_row_resolves"] is True
+    assert "00402cc0" in res_hex["excerpt"]
+
+    res_cap, diag_cap = E._ground_citation(
+        {"source": "winre", "query": "deep_dive/02-dynamic-pack.json",
+         "row": "$.network_intel.captures[0]"},
+        case,
+    )
+    assert res_cap is not None and diag_cap["checks"]["literal_row_resolves"] is True
+    assert "g.live.com" in res_cap["excerpt"]
+    assert "tls_sni" in res_cap["excerpt"]
+
+

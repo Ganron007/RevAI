@@ -927,7 +927,8 @@ class StageRunner:
 
     def check_quality(self) -> dict:
         """Hard quality gate — NOT the same as subprocess rc==0."""
-        q = evaluate_sha_publish_quality(LOGS_DIR, self.sha)
+        root = case_dir(self.sha)
+        q = evaluate_sha_publish_quality(LOGS_DIR, self.sha, case_root=root)
         # Latest attempt per tool wins (retries must clear earlier failures)
         latest_by_tool: dict[str, dict] = {}
         for e in self.events:
@@ -936,7 +937,7 @@ class StageRunner:
         failed_tools = [e for e in latest_by_tool.values() if not e.get("ok")]
         deep = {}
         try:
-            p = LOGS_DIR / self.sha / "deep_dive" / "agentic_deep_dive.json"
+            p = root / "deep_dive" / "agentic_deep_dive.json"
             if p.exists():
                 deep = json.loads(p.read_text())
         except Exception:
@@ -988,7 +989,8 @@ class StageRunner:
         self.events.append({"type": "quality_gate", "data": {
             "ok": out["ok"], "issues": out["issues"][:20], "ts": _utc(),
         }, "ts": _utc()})
-        (LOGS_DIR / self.sha / "quality-gate.json").write_text(
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "quality-gate.json").write_text(
             json.dumps(out, indent=2, default=str)
         )
         print(

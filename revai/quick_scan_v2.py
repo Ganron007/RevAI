@@ -31,6 +31,7 @@ from v2_lib import (  # noqa: E402
     audit_write,
     cap_rows_for_prompt,
     capa_analyze,
+    diec_analyze,
     ensure_pipeline_runtime_env,
     evaluate_tool_checklist,
     floss_extract,
@@ -38,6 +39,7 @@ from v2_lib import (  # noqa: E402
     get_llm_model,
     get_verdict_model,
     ida_query_remote,
+    lief_analyze,
     llm_judge,
     load_session,
     malcat_analyze,
@@ -547,6 +549,16 @@ def main():
             if tool_applies_to_format("revai_tools_sinks", fmt)
             else None
         )
+        flief = (
+            pool.submit(_timed_retry, lief_analyze, sample)
+            if tool_applies_to_format("lief", fmt)
+            else None
+        )
+        fdiec = (
+            pool.submit(_timed_retry, diec_analyze, sample, 20)
+            if tool_applies_to_format("diec", fmt)
+            else None
+        )
         if fc:
             capa, capa_dt = fc.result()
         else:
@@ -602,6 +614,8 @@ def main():
                 "reason": f"not_applicable:{fmt}",
                 "engine": "revai_tools_sinks",
             }, 0.0
+        lief_res, lief_dt = flief.result() if flief else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
+        diec_res, diec_dt = fdiec.result() if fdiec else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
 
     print("[quick_scan_v2] phase_B ghidra/ida after triage tools", flush=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -628,6 +642,8 @@ def main():
         "packer": packer,
         "revai_tools_sec": rts_sec,
         "revai_tools_sinks": rts_sinks,
+        "lief": lief_res,
+        "diec": diec_res,
         "_format": fmt,
         "_timings": {
             "capa": capa_dt,
@@ -638,6 +654,8 @@ def main():
             "packer": packer_dt,
             "revai_tools_sec": rts_sec_dt,
             "revai_tools_sinks": rts_sinks_dt,
+            "lief": lief_dt,
+            "diec": diec_dt,
         },
         "_stage": "quick_scan",
     }

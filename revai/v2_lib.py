@@ -67,6 +67,9 @@ REPORT_INPUT_ARTIFACTS = (
     "rule.yara.json",
     "iocs.json",
     "function_recovery.json",
+    "agentic_recovery/recovered-symbols.json",
+    "artifact_gen/artifact-gen.json",
+    "behavioural_model.json",
     "intake-validation.json",
     "malcat-triage.json",
 )
@@ -86,6 +89,9 @@ REPORT_SOURCE_EVIDENCE_ARTIFACTS = (
     "rule.yara.json",
     "iocs.json",
     "function_recovery.json",
+    "agentic_recovery/recovered-symbols.json",
+    "artifact_gen/artifact-gen.json",
+    "behavioural_model.json",
     "intake-validation.json",
     "malcat-triage.json",
 )
@@ -9735,6 +9741,99 @@ def attach_dynamic_corroboration(technical_evidence: str, sha: str, *,
         return technical_evidence
 
 
+def load_function_recovery_summary(sha: str, *, logs_dir: Path | None = None) -> dict:
+    """Read function_recovery.json (or recovered-symbols.json), or {} if absent."""
+    try:
+        base = Path(logs_dir) if logs_dir else case_dir(sha)
+        p = base / "function_recovery.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and not data.get("not_applicable"):
+                return data
+        sp = base / "agentic_recovery" / "recovered-symbols.json"
+        if sp.is_file():
+            sdata = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sdata, dict) and sdata.get("symbols"):
+                return {
+                    "sha256": sha,
+                    "function_results": [
+                        {
+                            "function_address": it.get("address"),
+                            "function_name": it.get("name"),
+                            "confidence": it.get("confidence"),
+                            "notes": it.get("notes"),
+                        }
+                        for it in (sdata.get("symbols") or [])
+                        if isinstance(it, dict)
+                    ],
+                }
+        return {}
+    except Exception:
+        return {}
+
+
+def format_function_recovery_block(fr: dict, *, limit: int = 40) -> str:
+    """Render deterministic Recovered Functions appendix from function_recovery.json."""
+    if not isinstance(fr, dict) or fr.get("not_applicable"):
+        return ""
+    rows_raw = fr.get("function_results") or []
+    usable: list[tuple[int, dict]] = []
+    for idx, r in enumerate(rows_raw):
+        if not isinstance(r, dict):
+            continue
+        fname = str(r.get("function_name") or "").strip()
+        if not fname or fname.startswith(("unknown_", "FUN_")):
+            continue
+        usable.append((idx, r))
+    if not usable:
+        return ""
+    triage = fr.get("triage") or {}
+    cov = fr.get("coverage") or {}
+    total_funcs = triage.get("total_functions") or len(rows_raw)
+    analyzed = triage.get("analyzed_in_pipeline") or len(rows_raw)
+    lines = [
+        "## Appendix: Recovered Functions (agentic_recover_v4)",
+        "",
+        f"**[Note]** Recovered {len(usable)} meaningful symbol(s) across "
+        f"{analyzed}/{total_funcs} catalogued function(s)"
+        + (f" (tier_cap={cov.get('tier_cap')}, max_funcs={cov.get('max_funcs')})"
+           if cov else "")
+        + ".",
+        "",
+        "| Address | Recovered Name | Confidence | Notes | Citation |",
+        "|---|---|---|---|---|",
+    ]
+    for idx, r in usable[:limit]:
+        addr = str(r.get("function_address") or "").strip()
+        addr_disp = hex(int(addr)) if addr.isdigit() else addr
+        fname = str(r.get("function_name") or "").replace("|", "\\|")
+        conf = r.get("confidence")
+        conf_s = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else str(conf or "-")
+        notes = str(r.get("notes") or "-").replace("\n", " ").replace("|", "\\|")[:120]
+        lines.append(
+            f"| `{addr_disp}` | `{fname}` | {conf_s} | {notes} | "
+            f"(source: function_recovery, query_or_table: function_recovery.json, "
+            f"row_or_rule: $.function_results[{idx}].function_name) |"
+        )
+    if len(usable) > limit:
+        lines += ["", f"**[Note]** Showing {limit} of {len(usable)} recovered symbols (see `function_recovery.json`)."]
+    return "\n".join(lines)
+
+
+def attach_function_recovery(md: str, sha: str, *, logs_dir: Path | None = None) -> str:
+    """Append recovered function symbols appendix when function_recovery.json has results."""
+    try:
+        fr = load_function_recovery_summary(sha, logs_dir=logs_dir)
+        if not fr:
+            return md
+        block = format_function_recovery_block(fr)
+        if not block:
+            return md
+        return (md or "").rstrip() + "\n\n" + block
+    except Exception:
+        return md
+
+
 #: Artifact-generation summary file written by the optional `artifact_gen` stage
 #: (plan #11). Presence-gated: a run without the stage has no file, so reports are
 #: byte-identical for users who do not enable it.
@@ -9850,6 +9949,99 @@ def attach_analysis_scripts(technical_evidence: str, sha: str, *,
         return (technical_evidence or "").rstrip() + "\n\n" + block
     except Exception:
         return technical_evidence
+
+
+def load_function_recovery_summary(sha: str, *, logs_dir: Path | None = None) -> dict:
+    """Read function_recovery.json (or recovered-symbols.json), or {} if absent."""
+    try:
+        base = Path(logs_dir) if logs_dir else case_dir(sha)
+        p = base / "function_recovery.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and not data.get("not_applicable"):
+                return data
+        sp = base / "agentic_recovery" / "recovered-symbols.json"
+        if sp.is_file():
+            sdata = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sdata, dict) and sdata.get("symbols"):
+                return {
+                    "sha256": sha,
+                    "function_results": [
+                        {
+                            "function_address": it.get("address"),
+                            "function_name": it.get("name"),
+                            "confidence": it.get("confidence"),
+                            "notes": it.get("notes"),
+                        }
+                        for it in (sdata.get("symbols") or [])
+                        if isinstance(it, dict)
+                    ],
+                }
+        return {}
+    except Exception:
+        return {}
+
+
+def format_function_recovery_block(fr: dict, *, limit: int = 40) -> str:
+    """Render deterministic Recovered Functions appendix from function_recovery.json."""
+    if not isinstance(fr, dict) or fr.get("not_applicable"):
+        return ""
+    rows_raw = fr.get("function_results") or []
+    usable: list[tuple[int, dict]] = []
+    for idx, r in enumerate(rows_raw):
+        if not isinstance(r, dict):
+            continue
+        fname = str(r.get("function_name") or "").strip()
+        if not fname or fname.startswith(("unknown_", "FUN_")):
+            continue
+        usable.append((idx, r))
+    if not usable:
+        return ""
+    triage = fr.get("triage") or {}
+    cov = fr.get("coverage") or {}
+    total_funcs = triage.get("total_functions") or len(rows_raw)
+    analyzed = triage.get("analyzed_in_pipeline") or len(rows_raw)
+    lines = [
+        "## Appendix: Recovered Functions (agentic_recover_v4)",
+        "",
+        f"**[Note]** Recovered {len(usable)} meaningful symbol(s) across "
+        f"{analyzed}/{total_funcs} catalogued function(s)"
+        + (f" (tier_cap={cov.get('tier_cap')}, max_funcs={cov.get('max_funcs')})"
+           if cov else "")
+        + ".",
+        "",
+        "| Address | Recovered Name | Confidence | Notes | Citation |",
+        "|---|---|---|---|---|",
+    ]
+    for idx, r in usable[:limit]:
+        addr = str(r.get("function_address") or "").strip()
+        addr_disp = hex(int(addr)) if addr.isdigit() else addr
+        fname = str(r.get("function_name") or "").replace("|", "\\|")
+        conf = r.get("confidence")
+        conf_s = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else str(conf or "-")
+        notes = str(r.get("notes") or "-").replace("\n", " ").replace("|", "\\|")[:120]
+        lines.append(
+            f"| `{addr_disp}` | `{fname}` | {conf_s} | {notes} | "
+            f"(source: function_recovery, query_or_table: function_recovery.json, "
+            f"row_or_rule: $.function_results[{idx}].function_name) |"
+        )
+    if len(usable) > limit:
+        lines += ["", f"**[Note]** Showing {limit} of {len(usable)} recovered symbols (see `function_recovery.json`)."]
+    return "\n".join(lines)
+
+
+def attach_function_recovery(md: str, sha: str, *, logs_dir: Path | None = None) -> str:
+    """Append recovered function symbols appendix when function_recovery.json has results."""
+    try:
+        fr = load_function_recovery_summary(sha, logs_dir=logs_dir)
+        if not fr:
+            return md
+        block = format_function_recovery_block(fr)
+        if not block:
+            return md
+        return (md or "").rstrip() + "\n\n" + block
+    except Exception:
+        return md
 
 
 #: Pyramid-of-Pain grouping for the confidence table, so the tiers an analyst
@@ -10624,6 +10816,7 @@ SECTION_ROW_SOURCES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("deep_dive/01-tools-raw.json", "malcat.views.strings", "strings"),
         ("deep_dive/01-tools-raw.json", "malcat.views.anomalies", "anomalies"),
         ("deep_dive/01-tools-raw.json", "malcat.decompilation_rows", "sample decompilations"),
+        ("function_recovery.json", "function_results", "recovered functions"),
     ),
     "6. Network Indicators & C2": (
         ("iocs.json", "domains", "domains"),
@@ -14341,7 +14534,7 @@ def findcrypt_headless(sample_path: str, timeout: int = 300) -> dict:
     Runs Ghidra headless with FindCrypt.java as a postScript. Parses output for
     detected crypto algorithms and addresses.
     """
-    import os, subprocess, re
+    import os, subprocess, re, tempfile
     out: dict = {"findcrypt_ok": False, "sample": sample_path, "crypto_found": []}
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
@@ -14351,18 +14544,17 @@ def findcrypt_headless(sample_path: str, timeout: int = 300) -> dict:
     if not os.path.isfile(script_path):
         out["error"] = "FindCrypt.java not found in Ghidra scripts dir"
         return out
-    project_dir = "/tmp/findcrypt_headless"
-    os.makedirs(project_dir, exist_ok=True)
     try:
-        cmd = [
-            f"{ghidra_home}/support/analyzeHeadless",
-            project_dir, "findcrypt_run",
-            "-import", sample_path,
-            "-postScript", "FindCrypt.java",
-            "-scriptPath", "/opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts",
-            "-deleteProject",
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        with tempfile.TemporaryDirectory(prefix="findcrypt_") as project_dir:
+            cmd = [
+                f"{ghidra_home}/support/analyzeHeadless",
+                project_dir, "findcrypt_run",
+                "-import", sample_path,
+                "-postScript", "FindCrypt.java",
+                "-scriptPath", "/opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts",
+                "-deleteProject",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         stdout = r.stdout or ""
         stderr = r.stderr or ""
         out["findcrypt_stdout"] = stdout[-8000:]

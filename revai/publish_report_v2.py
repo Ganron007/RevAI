@@ -30,6 +30,7 @@ from v2_lib import (  # noqa: E402
     attach_analysis_scripts,
     attach_dynamic_corroboration,
     attach_dynamic_analysis_section,
+    attach_function_recovery,
     attach_capability_coverage,
     attach_ioc_confidence,
     attach_what_we_dont_know,
@@ -3148,6 +3149,11 @@ def main():
     report["final_verdict"] = final_v
     report["verdict"] = final_v  # backward-compat machine field = final locked
     report["verdict_lock"] = lock
+    if args.template == "full":
+        md = attach_function_recovery(md, args.sha256)
+        md = attach_analysis_scripts(md, args.sha256)
+        md = attach_capability_coverage(md, args.sha256)
+        md = attach_behavioural_model(md, args.sha256)
     # RC-101: the master's FINAL pre-passes (same rationale as the
     # technical's; idempotent).
     md = _fix_orphan_tables(md)
@@ -3597,6 +3603,8 @@ def main():
         # as the LLM wrote it, so the gap scan cannot quote our own caveats.
         _report_scan_text = tech_md
         tech_md = attach_ioc_confidence(tech_md, args.sha256)
+        tech_md = attach_function_recovery(tech_md, args.sha256)
+        tech_md = attach_analysis_scripts(tech_md, args.sha256)
         tech_md = attach_capability_coverage(tech_md, args.sha256)
         tech_md = attach_behavioural_model(tech_md, args.sha256)
         tech_md = attach_dynamic_analysis_section(

@@ -1134,11 +1134,17 @@ def _resolve_json_path(value: Any, expression: str,
         elif first == "dynamic_stage" and len(tokens) > 2 and tokens[1] == "findings":
             # RC-76: data-driven first -- if the nested findings map really
             # carries this key, the missing segment is the alias's to add.
-            # The hardcoded set below stays as the fallback for a pack whose
-            # findings map is absent or non-dict.
+            # Conversely, if the writer already wrote `findings.findings.<k>` for
+            # a key that lives at `dynamic_stage.findings.<k>` (like
+            # `correlation`), collapse the doubled segment.
             nested = (value.get("dynamic_stage") or {}).get("findings") or {}
             nested_findings = nested.get("findings") if isinstance(nested, dict) else None
-            if isinstance(nested_findings, dict) and tokens[2] in nested_findings:
+            if (tokens[2] == "findings" and len(tokens) > 3
+                    and isinstance(nested, dict)
+                    and tokens[3] in nested
+                    and not (isinstance(nested_findings, dict) and tokens[3] in nested_findings)):
+                tokens = ["dynamic_stage", "findings"] + tokens[3:]
+            elif isinstance(nested_findings, dict) and tokens[2] in nested_findings:
                 tokens = ["dynamic_stage", "findings", "findings"] + tokens[2:]
             elif tokens[2] in {
                 "network", "frida_coverage", "file_provenance", "memory",
@@ -1883,7 +1889,7 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                 return {
                     "artifact": path.name,
                     "json_path": json_path,
-                    "excerpt": excerpt[:4000],
+                    "excerpt": excerpt[:8000],
                     "value": value,
                 }
             if not is_normalized_jsonpath:
@@ -1999,6 +2005,27 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                 excerpt = value[:600]
             return {"artifact": path.name, "json_path": json_path,
                     "excerpt": excerpt[:800]}
+        # Bare 0x-prefixed address fallback (e.g. `0x402cc0` cited from malcat/r2
+        # where functions/decompilations store zero-padded `00402cc0`).
+        hex_m = re.fullmatch(r"0x([0-9a-fA-F]+)", row.strip())
+        if hex_m:
+            addr_val = int(hex_m.group(1), 16)
+            padded_re = re.compile(
+                rf"(?<![0-9a-f])0*{re.escape(hex_m.group(1).lower())}(?![0-9a-f])",
+                re.IGNORECASE,
+            )
+            for json_path, value in _walk_json_strings(decoded):
+                m_hex = padded_re.search(value)
+                if m_hex:
+                    start = max(0, m_hex.start() - 180)
+                    end = min(len(value), m_hex.end() + 260)
+                    return {"artifact": path.name, "json_path": json_path,
+                            "excerpt": value[start:end][:800]}
+            ea_res = _resolve_ea_row(f"EA={addr_val}", decoded)
+            if ea_res is not None:
+                jp, val = ea_res
+                return {"artifact": path.name, "json_path": jp,
+                        "excerpt": json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:800]}
     normalized_raw = re.sub(r"\s+", " ", raw).casefold()
     if not source_filtered and wanted in normalized_raw:
         at = normalized_raw.find(wanted)
@@ -2968,7 +2995,7 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                 clean = _undefang(clean)
                 if len(clean) <= 2 or clean.isdigit():
                     continue
-                if clean not in excerpts:
+                if clean not in excerpts and clean.replace(" ", "_") not in excerpts:
                     all_match = False
                     break
             if not all_match:
