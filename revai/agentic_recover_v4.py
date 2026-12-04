@@ -669,6 +669,8 @@ def main():
                   f"{deob_status.get('reason')} -- recorded, not silent",
                   file=sys.stderr, flush=True)
         deob_report["status"] = deob_status
+        if not deob_report.get("cff_candidates") and deob.cff_candidates:
+            deob_report["cff_detector_candidates"] = list(deob.cff_candidates)
         (ev_dir / "01-deobfuscation.json").write_text(json.dumps(deob_report, indent=2, default=str))
 
         # ---- Bottom-up call-graph-ordered LLM analysis ----

@@ -3077,11 +3077,12 @@ def main():
     # Calibrate the narrative claim for transparency, then require exact
     # agreement with the pipeline-selected verdict. Any remaining change in
     # either direction stays visible and makes the report gate red.
+    from v2_lib import format_tools_evidence_for_calibration
     _pcal = calibrate_publish_claim(
         pub_claimed,
         quick_verdict=verdict if isinstance(verdict, dict) else None,
         deep_verdict=deep if isinstance(deep, dict) else None,
-        evidence_text=json.dumps(tools_results, default=str)[:200000],
+        evidence_text=format_tools_evidence_for_calibration(tools_results),
     )
     if _pcal.get("changed"):
         print(

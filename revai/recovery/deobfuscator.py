@@ -124,7 +124,8 @@ class DeobfuscatorPass:
         self.cff_candidates = cff_candidates or self._load_cff_candidates()
         self.cff_addrs: set[str] = set()
         for cand in self.cff_candidates:
-            entry = cand.get("function_entry") or ""
+            # cff_detect writes `entry=0x...`; older callers used `function_entry`.
+            entry = cand.get("function_entry") or cand.get("entry") or ""
             if entry:
                 try:
                     self.cff_addrs.add(str(int(entry, 0)))

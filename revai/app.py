@@ -2604,10 +2604,28 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
         if rebuilt:
             progress["tools"] = rebuilt
     deep = _load_json_safe(root / "deep_dive" / "agentic_deep_dive.json")
+    def _pid_run_mode(pid: int | None) -> str:
+        if not pid or os.name != "posix":
+            return ""
+        try:
+            raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+            for item in raw.split(b"\x00"):
+                if item.startswith(b"REVAI_RUN_MODE="):
+                    return item.split(b"=", 1)[1].decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        return ""
+
     with _orch_procs_lock:
         proc = _orch_procs.get(sha)
-        running_flask = bool(proc and proc.poll() is None)
-    # Detect CLI-started orch — require explicit --sha <full>
+        proc_alive = bool(proc and proc.poll() is None)
+    running_flask = False
+    if proc_alive and proc is not None:
+        p_mode = _pid_run_mode(getattr(proc, "pid", None))
+        if not mode or not p_mode or p_mode == mode:
+            running_flask = True
+
+    # Detect CLI-started orch — require explicit --sha <full> and matching mode
     cli_running = False
     try:
         ps = subprocess.run(
@@ -2619,6 +2637,11 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
             if "python" not in line or "stage_orchestrator" not in line:
                 continue
             if needle in line or f"--sha\t{sha}" in line:
+                parts = line.split(None, 1)
+                pid_val = int(parts[0]) if parts and parts[0].isdigit() else None
+                p_mode = _pid_run_mode(pid_val)
+                if mode and p_mode and p_mode != mode:
+                    continue
                 cli_running = True
                 break
     except Exception:
@@ -2651,15 +2674,21 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
     winre_info = _winre_live(sha, mode)
     # Surface WinRE stage state in tools mid-run (run_winre_dynamic runs
     # in-process rather than writing ===== ... CMD banners to orchestrator.log).
-    # Only inject into this mode's timeline if this mode itself wrote winre-run.json,
-    # so an older run in another mode (e.g. `agentic/`) does not bleed into `ui/`.
+    # `winre-run.json` carries the WinRE driver's own mode (`agentic` even during
+    # a `ui` run), so scope by mode-directory file presence + run_id match rather
+    # than comparing `winre_run["mode"]` against the outer `ui` mode.
     winre_run = winre_info.get("run") if isinstance(winre_info, dict) else None
     mode_winre_file = (root / "winre-run.json").is_file() if mode else True
+    from v2_lib import read_execution_context
+    ctx_info = read_execution_context(sha, mode=mode) if mode else {}
+    ctx_run_id = (ctx_info or {}).get("run_id") if isinstance(ctx_info, dict) else None
+    winre_run_id = winre_run.get("run_id") if isinstance(winre_run, dict) else None
+    run_id_matches = (not ctx_run_id or not winre_run_id or str(ctx_run_id) == str(winre_run_id))
     if (
         isinstance(winre_run, dict)
         and winre_run.get("state")
         and mode_winre_file
-        and (not mode or str(winre_run.get("mode") or mode) == str(mode))
+        and run_id_matches
     ):
         w_state = str(winre_run.get("state") or "")
         tools_list = progress.setdefault("tools", [])

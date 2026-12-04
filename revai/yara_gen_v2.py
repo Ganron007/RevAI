@@ -299,7 +299,13 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
     joined = "\n".join(text_pool)
 
     _FILE_EXTS = (".exe", ".dll", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js",
-                  ".tmp", ".dat", ".sys", ".bin", ".doc", ".docx", ".pdf", ".zip")
+                  ".tmp", ".dat", ".sys", ".bin", ".doc", ".docx", ".pdf", ".zip",
+                  ".txt", ".cpl", ".cpp", ".cxx", ".hpp", ".pdb", ".obj", ".lib",
+                  ".ini", ".cfg", ".conf", ".log", ".xml", ".json", ".yaml", ".yml",
+                  ".csv", ".htm", ".html", ".css", ".png", ".jpg", ".jpeg", ".gif",
+                  ".bmp", ".ico", ".svg", ".reg", ".lnk", ".inf", ".ocx", ".drv",
+                  ".mui", ".tlb", ".msi", ".cab", ".rar", ".7z", ".asp", ".aspx",
+                  ".php", ".jsp")
 
     #: C0 control characters (except \t) and DEL never belong in an indicator;
     #: belt-and-braces across every IoC type (RC-47).
@@ -318,8 +324,14 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                 continue
             if _loopback_re.match(m):
                 continue
-            if exclude_ext and m.lower().endswith(_FILE_EXTS):
-                continue
+            if exclude_ext:
+                if m.lower().endswith(_FILE_EXTS):
+                    continue
+                # CamelCase TLD segments (e.g. tpClass.tpcFlags, struct.fieldName)
+                # are C++/RTTI/code identifiers, never valid DNS TLDs.
+                tld = m.rsplit(".", 1)[-1]
+                if re.search(r"[a-z][A-Z]", tld):
+                    continue
             if m.lower() in seen:
                 continue
             seen.add(m.lower())

@@ -270,3 +270,205 @@ def test_get_stage_env_does_not_force_max_reasoning(monkeypatch):
     assert len(bodies) == 1
     assert "reasoning_effort" not in bodies[0]
     assert "thinking" not in bodies[0]
+
+
+def test_ghidra_decompile_falls_back_to_ghidrasql_pseudocode(monkeypatch):
+    import v2_lib
+
+    class _FakeClient:
+        def ghidra_query(self, session_id, sql, max_rows=200, timeout=None):
+            assert "FROM pseudocode" in sql
+            assert "4211728" in sql
+            return {
+                "rows": [{
+                    "func_addr": 4211728,
+                    "func_name": "FUN_00404410",
+                    "prototype": "void FUN_00404410(void)",
+                    "text": "void FUN_00404410(void) { return; }",
+                    "is_stale": 0,
+                }]
+            }
+
+    monkeypatch.setattr(v2_lib, "GHIDRA_RPC_MCP", "/nonexistent/ghidra_rpc_mcp.py")
+    monkeypatch.setattr(v2_lib, "load_session_for_id", lambda sid: {"sha256": "c" * 64, "sample_path": "/tmp/s03.exe"})
+    monkeypatch.setattr(v2_lib, "McpGhidraClient", _FakeClient)
+
+    res = v2_lib.ghidra_decompile("ghidra-pe-" + "c" * 64, "FUN_00404410")
+    assert res["decompilation"]["source"] == "ghidrasql.pseudocode"
+    assert "FUN_00404410" in res["decompilation"]["pseudocode"]
+
+
+def test_ghidra_schema_and_domain_max_tokens():
+    import agentic_langgraph as AL
+    import deep_dive_agentic as DDA
+
+    assert "end_addr" in DDA.GHIDRA_SCHEMA
+    assert "prototype" in DDA.GHIDRA_SCHEMA
+    assert "arg_count" in DDA.GHIDRA_SCHEMA
+    assert "function_calls" not in DDA.GHIDRA_SCHEMA
+    assert "end_ea" not in DDA.GHIDRA_SCHEMA
+    assert "param_count" not in DDA.GHIDRA_SCHEMA
+    src = Path(AL.__file__).read_text(encoding="utf-8")
+    assert "get_llm_chat_options(8192" in src
+
+
+def test_calibrate_publish_claim_preserves_malicious_on_large_tools_results():
+    import v2_lib
+
+    tools = {
+        "malcat": {"blob": "entropy " + ("x" * 210000)},
+        "capa": {"rules": [{"name": "persist via Windows service", "namespace": "persistence"}]},
+        "dynamic_pack": {"dns": ["evil-c2.example"]},
+    }
+    digest = v2_lib.format_tools_evidence_for_calibration(tools)
+    pcal = v2_lib.calibrate_publish_claim(
+        "malicious",
+        quick_verdict={"verdict": "malicious"},
+        deep_verdict={"verdict": "malicious"},
+        evidence_text=digest,
+    )
+    assert pcal["verdict"] == "malicious", pcal
+    assert pcal["changed"] is False
+
+    # Protection-only tools output still caps to suspicious
+    prot_digest = v2_lib.format_tools_evidence_for_calibration({
+        "malcat": {"summary": "high entropy packed binary with xor loop"},
+    })
+    pcal_prot = v2_lib.calibrate_publish_claim(
+        "malicious",
+        quick_verdict={"verdict": "suspicious"},
+        deep_verdict={"verdict": "suspicious"},
+        evidence_text=prot_digest,
+    )
+    assert pcal_prot["verdict"] == "suspicious", pcal_prot
+    assert pcal_prot["changed"] is True
+
+
+def test_yara_gen_extract_iocs_filters_filenames_and_camelcase_symbols(tmp_path):
+    import yara_gen_v2 as YG
+
+    sample = tmp_path / "s.bin"
+    sample.write_bytes(b"MZ" + b"\x00" * 64)
+    strings = [
+        "unm0ve.txt",
+        "net.cpl",
+        "xx.cpp",
+        "xxtype.cpp",
+        "tpClass.tpcFlags",
+        "evil-c2.com",
+        "c2.beacon-host.ORG",
+    ]
+    out = YG.extract_iocs("d" * 64, sample, None, strings)
+    domains = set(out["domains"])
+    assert "evil-c2.com" in domains
+    assert "c2.beacon-host.ORG" in domains
+    for bad in ("unm0ve.txt", "net.cpl", "xx.cpp", "xxtype.cpp", "tpClass.tpcFlags"):
+        assert bad not in domains, f"non-domain leaked: {bad}"
+
+
+def test_ghidra_writeback_readonly_writes_sidecar(monkeypatch, tmp_path):
+    from ghidra_sql_client import GhidraSqlClient
+    from recovery.ghidra_writeback import GhidraWriteback
+    import v2_lib
+
+    sha = "e" * 64
+    case = tmp_path / "logs" / sha / "agentic"
+    case.mkdir(parents=True)
+    monkeypatch.setattr(v2_lib, "case_dir", lambda s: case)
+
+    class _ReadOnlyWrapper:
+        def __init__(self):
+            self._client = GhidraSqlClient()
+
+    wb = GhidraWriteback(_ReadOnlyWrapper(), f"ghidra-pe-{sha}", sha)
+    summary = wb.apply([
+        {"function_address": 4205760, "function_name": "install_lcss_service", "confidence": 0.9, "notes": "Service install"},
+        {"function_address": 4200936, "function_name": "low_conf_helper", "confidence": 0.5},
+    ])
+    assert summary["error_count"] == 0, summary
+    assert summary["applied_count"] == 1
+    assert summary["mode"] == "sidecar_symbol_map"
+    sidecar = Path(summary["sidecar_path"])
+    assert sidecar.is_file()
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert data["symbols"][0]["name"] == "install_lcss_service"
+
+
+def test_deobfuscator_reads_entry_from_cff_log(tmp_path):
+    from recovery.deobfuscator import DeobfuscatorPass
+
+    pass_obj = DeobfuscatorPass(
+        str(tmp_path / "s03.exe"),
+        cff_candidates=[{"function": "FUN_0040b43a", "entry": "0x40b43a", "cff_score": "33"}],
+    )
+    flags = pass_obj.analyze({"address": 0x40b43a}, "")
+    assert flags["is_cff_dispatcher"] is True
+    assert flags["needs_deobfuscation"] is True
+
+
+def test_unpack_oracle_detects_xor_pe_overlay(tmp_path):
+    import struct
+    import unpack_oracle as UO
+
+    # Minimal valid-enough outer PE (headers + one .text raw section, no memory-only sections)
+    def _mini_pe(code: bytes = b"\xC3" * 0x200) -> bytes:
+        buf = bytearray(0x400)
+        buf[0:2] = b"MZ"
+        pe_off = 0x80
+        buf[0x3C:0x40] = struct.pack("<I", pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+        buf[pe_off + 4:pe_off + 6] = struct.pack("<H", 0x014C)
+        buf[pe_off + 6:pe_off + 8] = struct.pack("<H", 1)
+        buf[pe_off + 20:pe_off + 22] = struct.pack("<H", 0xE0)
+        buf[pe_off + 22:pe_off + 24] = struct.pack("<H", 0x0102)
+        opt = pe_off + 24
+        buf[opt:opt + 2] = struct.pack("<H", 0x010B)
+        buf[opt + 16:opt + 20] = struct.pack("<I", 0x1000)
+        buf[opt + 28:opt + 32] = struct.pack("<I", 0x400000)
+        buf[opt + 32:opt + 36] = struct.pack("<I", 0x1000)
+        buf[opt + 36:opt + 40] = struct.pack("<I", 0x200)
+        buf[opt + 56:opt + 60] = struct.pack("<I", 0x2000)
+        buf[opt + 60:opt + 64] = struct.pack("<I", 0x200)
+        sec = opt + 0xE0
+        buf[sec:sec + 8] = b".text\x00\x00\x00"
+        buf[sec + 8:sec + 12] = struct.pack("<I", len(code))
+        buf[sec + 12:sec + 16] = struct.pack("<I", 0x1000)
+        buf[sec + 16:sec + 20] = struct.pack("<I", len(code))
+        buf[sec + 20:sec + 24] = struct.pack("<I", 0x200)
+        buf[sec + 36:sec + 40] = struct.pack("<I", 0x60000020)
+        buf[0x200:0x200 + len(code)] = code
+        return bytes(buf)
+
+    outer = _mini_pe()
+    inner = _mini_pe(b"\x90" * 0x1000)  # >= 4096 bytes after headers
+    xor_key = 0x5A
+    sample = tmp_path / "overlay_xor.exe"
+    sample.write_bytes(outer + bytes(b ^ xor_key for b in inner))
+
+    res = UO._collect(str(sample), 5, 5)
+    assert res["ok"] is True
+    assert res["unpacked"] is True
+    assert res["source"] == "pe_overlay"
+    assert res["overlay"]["xor_key"] == "0x5a"
+
+
+def test_orch_live_payload_surfaces_winre_in_ui_even_with_agentic_driver_mode(monkeypatch, tmp_path):
+    import app as app_mod
+    import v2_lib
+
+    sha = "f" * 64
+    ui_dir = tmp_path / sha / "ui"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "winre-run.json").write_text(json.dumps({"mode": "agentic", "state": "done", "rc": 0, "elapsed_s": 120.5}))
+    monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(app_mod, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(app_mod, "case_dir", lambda s, mode=None: v2_lib.case_dir(s, mode))
+    monkeypatch.setattr(
+        app_mod,
+        "_winre_live",
+        lambda s, mode=None: {"run": {"mode": "agentic", "state": "done", "rc": 0, "elapsed_s": 120.5}},
+    )
+    payload = app_mod.orch_live_payload(sha, mode="ui")
+    tools = [t.get("tool") for t in payload.get("tools", [])]
+    assert "run_winre_dynamic" in tools
+

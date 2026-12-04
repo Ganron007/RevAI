@@ -1150,7 +1150,7 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
         # REVAI_LLM_TEMPERATURE, honoured here too: this site hardcoded 0.0,
         # so the setting only ever applied to the urllib request path.
         temperature=get_llm_temperature(),
-        **get_llm_chat_options(4096, api_url=api_url),
+        **get_llm_chat_options(8192, api_url=api_url),
         callbacks=[_UsageCallback(planner_model, progress_path)],
     )
 

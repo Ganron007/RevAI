@@ -7205,11 +7205,64 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         cli.close()
 
 
+def _ghidra_decompile_via_sql(session_id: str, sha: str, function: str) -> dict:
+    """Decompile/fetch pseudocode for one function directly from ghidrasql."""
+    fn = str(function or "").strip()
+    if not fn:
+        return {"session_id": session_id, "sha256": sha, "function": function, "error": "empty function"}
+    dec_addr: int | None = None
+    m_fun = re.match(r"^(?:FUN_|func_|sub_)([0-9a-fA-F]+)$", fn)
+    try:
+        if fn.lower().startswith("0x") or fn.isdigit():
+            dec_addr = int(fn, 0)
+        elif m_fun:
+            dec_addr = int(m_fun.group(1), 16)
+    except ValueError:
+        dec_addr = None
+
+    esc_name = fn.replace("'", "''")
+    clauses = [f"LOWER(func_name) = LOWER('{esc_name}')"]
+    if dec_addr is not None:
+        clauses.insert(0, f"CAST(func_addr AS TEXT) = '{dec_addr}'")
+    sql = (
+        "SELECT func_addr, func_name, prototype, text, is_stale "
+        f"FROM pseudocode WHERE {' OR '.join(clauses)} "
+        "ORDER BY CASE WHEN COALESCE(CAST(is_stale AS INTEGER), 0) = 0 THEN 0 ELSE 1 END "
+        "LIMIT 1"
+    )
+    client = McpGhidraClient()
+    res = client.ghidra_query(session_id, sql, max_rows=1)
+    rows = res.get("rows") or []
+    if not rows:
+        return {
+            "session_id": session_id,
+            "sha256": sha,
+            "function": function,
+            "error": f"function {fn!r} not found in ghidrasql pseudocode",
+        }
+    row = rows[0]
+    return {
+        "session_id": session_id,
+        "sha256": sha,
+        "function": function,
+        "decompilation": {
+            "function": row.get("func_name") or fn,
+            "func_addr": row.get("func_addr"),
+            "prototype": row.get("prototype"),
+            "pseudocode": row.get("text") or "",
+            "source": "ghidrasql.pseudocode",
+        },
+    }
+
+
 def ghidra_decompile(session_id: str, function: str) -> dict:
-    """Decompile one function via ghidra-rpc MCP (v2 thin tool)."""
+    """Decompile one function via ghidra-rpc MCP with ghidrasql.pseudocode fallback."""
     session = load_session_for_id(session_id)
     sha = session["sha256"]
     binary = Path(session["sample_path"]).name
+
+    if not Path(GHIDRA_RPC_MCP).is_file():
+        return _ghidra_decompile_via_sql(session_id, sha, function)
 
     cli = McpJsonClient(
         GHIDRA_RPC_MCP,
@@ -7230,6 +7283,8 @@ def ghidra_decompile(session_id: str, function: str) -> dict:
             "function": function,
             "decompilation": result,
         }
+    except Exception:
+        return _ghidra_decompile_via_sql(session_id, sha, function)
     finally:
         try:
             cli.call_tool("save_project", {"binary": binary})
@@ -7599,13 +7654,13 @@ def calibrate_publish_claim(
     # C2/persistence vocabulary defeat the cap (rehearsal 2026-09-22: the agentic
     # quick verdict argued "RC4 ... used by C2 beacons" -> the publish claim
     # stayed malicious while quick/deep were suspicious).
-    payload = json.dumps({
-        "quick_label": (quick_verdict or {}).get("verdict")
-        if isinstance(quick_verdict, dict) else None,
-        "deep_label": (deep_verdict or {}).get("verdict")
-        if isinstance(deep_verdict, dict) else None,
-        "evidence": evidence_text,
-    }, default=str)
+    ql = (quick_verdict or {}).get("verdict") if isinstance(quick_verdict, dict) else None
+    dl = (deep_verdict or {}).get("verdict") if isinstance(deep_verdict, dict) else None
+    # Keep evidence_text unescaped so JSON quotes inside deterministic tool
+    # payloads are not turned into `\"` fragments (which tripped _FRAGMENT_CHARS
+    # on backslash and silenced genuine behavioral intent signals). Triage
+    # prose still stays excluded: only labels + deterministic evidence are scanned.
+    payload = f"quick_label={ql or ''} deep_label={dl or ''}\n{evidence_text or ''}"
     out = calibrate_verdict({"verdict": raw, "score": 0}, payload)
     new = str(out.get("verdict") or raw)
     return {
@@ -7615,6 +7670,72 @@ def calibrate_publish_claim(
         "raw": raw,
         "signals": out.get("verdict_intent_signals"),
     }
+
+
+def format_tools_evidence_for_calibration(
+    tools_results: dict | None, *, budget: int = 200000
+) -> str:
+    """Serialize deterministic tool outputs for publish verdict calibration.
+
+    Prioritizes high-signal behavioral tools (`capa`, `yara`, `pe_imports`,
+    `dynamic_pack`, `behavioural_model`, etc.) before large structural dumps
+    (`malcat`, `r2_decomp`, `floss`) so verbose static dumps never truncate
+    behavioral evidence past the budget, and avoids escaping quotes over raw
+    JSON strings.
+    """
+    if not isinstance(tools_results, dict) or not tools_results:
+        return ""
+    priority_keys = (
+        "capa",
+        "yara",
+        "pe_imports",
+        "behavioural_model",
+        "dynamic_pack",
+        "olevba",
+        "peepdf",
+        "dotnet",
+        "frida_probe",
+        "shellcode",
+        "iocs",
+        "ti_enrich",
+        "upx",
+        "xor",
+        "packer",
+        "floss",
+        "malcat",
+        "r2_decomp",
+        "r2_ai_decompile",
+        "r2_ai",
+    )
+    skip_keys = {
+        "_report_source_artifacts",
+        "_cadre_provenance",
+        "_timings",
+        "verdict",
+        "deep",
+    }
+    ordered_keys = [k for k in priority_keys if k in tools_results] + [
+        k for k in tools_results if k not in priority_keys and k not in skip_keys
+    ]
+    parts: list[str] = []
+    used = 0
+    for key in ordered_keys:
+        if used >= budget:
+            break
+        val = tools_results.get(key)
+        if not val:
+            continue
+        per_key_cap = 60000 if key in ("capa", "yara", "dynamic_pack", "pe_imports", "behavioural_model") else 30000
+        if isinstance(val, str):
+            text = val
+        else:
+            text = json.dumps(val, ensure_ascii=False, default=str)
+        chunk = f"[{key}] {text[:per_key_cap]}"
+        take = min(len(chunk), budget - used)
+        if take > 0:
+            parts.append(chunk[:take])
+            used += take + 1
+    return "\n".join(parts)
 
 
 # --- T4 helpers: emulation, HITL, sandbox, goodware, report template ---

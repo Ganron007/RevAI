@@ -357,19 +357,18 @@ def _normalize_actions(data: dict) -> list:
 
 # SQL schema hints for the LLM
 GHIDRA_SCHEMA = """Ghidra SQL tables (ghidrasql v0.0.4):
-- funcs: addr, name, size, end_ea, flags, namespace_name, signature, param_count
-- strings: addr, content, length, type, encoding
+- funcs: addr, name, size, end_addr, flags, namespace, prototype, return_type, arg_count, calling_conv
+- strings: addr, content, length, type, type_name, encoding
 - imports: addr, name, module
-- data_items: addr, name, data_type, size, value_repr, segment_name
+- data_items: addr, name, data_type, size, value_repr, segment_name, is_string, is_initialized
 - function_metrics: func_addr, func_name, size, instruction_count, block_count, edge_count, cyclomatic_complexity, call_in_count, call_out_count, string_ref_count, token_count
-- call_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site
-- callgraph_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site
-- function_calls: caller_addr, caller_name, callee_addr, callee_name, call_site
-- blocks / loops / switch_tables: basic blocks, detected loops, jump tables
+- call_edges: src_func_addr, src_func_name, call_site, dst_addr, dst_func_addr, dst_func_name, kind
+- callgraph_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site, dst_addr
+- blocks / loops / switch_tables / cfg_edges: basic blocks, detected loops, jump tables, CFG edges
 - xrefs: from_addr, to_addr, kind, is_code, is_data
 - memory_blocks: start_addr, end_addr, name, class, perm, bitness, size, is_read, is_write, is_exec
-- pseudocode: func_addr, func_name, text, is_stale
-- string_refs: func_addr, func_name, ref_addr, string_value, string_addr, string_length
+- pseudocode: func_addr, func_name, text, is_stale, prototype, completed
+- string_refs: string_addr, string_value, string_length, ref_addr, func_addr, func_name
 - instructions: addr, mnemonic, operands, disasm, size, bytes, func_addr"""
 
 IDA_SCHEMA = """IDA SQL tables (idasql v0.0.18.1):

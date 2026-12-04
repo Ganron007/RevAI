@@ -46,36 +46,158 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
     MAX_EXECUTED_ADDRS = 4000
     out: dict[str, Any] = {"engine": "unpack_oracle", "ok": False}
     try:
-        import speakeasy  # noqa: F401
-        import lief
         import base64
         import hashlib
         import math
         from pathlib import Path
         from typing import Any
 
-        binary = lief.parse(sample_path)
-        if binary is None or not isinstance(binary, lief.PE.Binary):
-            out["error"] = "not a PE (unpack pass is PE-only)"
-            return out
-        base = int(binary.imagebase or 0)
         sections = []
         memory_only = []
-        for s in binary.sections:
-            sec = {
-                "name": s.name,
-                "rva": int(s.virtual_address),
-                "virtual_size": int(s.virtual_size),
-                "raw_size": int(s.size),
-                "exec": bool(int(s.characteristics) & 0x20000000),
-                "writable": bool(int(s.characteristics) & 0x80000000),
-            }
-            sections.append(sec)
-            if sec["raw_size"] == 0 and sec["virtual_size"] > 0 and sec["exec"]:
-                memory_only.append(sec)
+        try:
+            import lief
+            binary = lief.parse(sample_path)
+            if binary is None or not isinstance(binary, lief.PE.Binary):
+                out["error"] = "not a PE (unpack pass is PE-only)"
+                return out
+            base = int(binary.imagebase or 0)
+            for s in binary.sections:
+                sec = {
+                    "name": s.name,
+                    "rva": int(s.virtual_address),
+                    "virtual_size": int(s.virtual_size),
+                    "raw_size": int(s.size),
+                    "exec": bool(int(s.characteristics) & 0x20000000),
+                    "writable": bool(int(s.characteristics) & 0x80000000),
+                }
+                sections.append(sec)
+                if sec["raw_size"] == 0 and sec["virtual_size"] > 0 and sec["exec"]:
+                    memory_only.append(sec)
+        except ModuleNotFoundError:
+            import pefile as _pe_fallback
+            try:
+                pe_bin = _pe_fallback.PE(sample_path, fast_load=True)
+            except Exception:
+                out["error"] = "not a PE (unpack pass is PE-only)"
+                return out
+            base = int(pe_bin.OPTIONAL_HEADER.ImageBase or 0)
+            for s in pe_bin.sections:
+                sec = {
+                    "name": s.Name.rstrip(b"\x00").decode(errors="replace"),
+                    "rva": int(s.VirtualAddress),
+                    "virtual_size": int(s.Misc_VirtualSize),
+                    "raw_size": int(s.SizeOfRawData),
+                    "exec": bool(int(s.Characteristics) & 0x20000000),
+                    "writable": bool(int(s.Characteristics) & 0x80000000),
+                }
+                sections.append(sec)
+                if sec["raw_size"] == 0 and sec["virtual_size"] > 0 and sec["exec"]:
+                    memory_only.append(sec)
         out["sections"] = sections
         out["memory_only_exec_sections"] = [s["name"] for s in memory_only]
         if not memory_only:
+            # Check for a significant appended PE overlay (>= 4096 bytes) that
+            # may hold an encrypted, XOR-masked, or raw second-stage payload.
+            try:
+                import pefile as _pefile
+                _pe_hdr = _pefile.PE(sample_path, fast_load=True)
+                ov_off = _pe_hdr.get_overlay_data_start_offset()
+                raw_file = Path(sample_path).read_bytes()
+            except Exception:
+                ov_off = None
+                raw_file = b""
+            overlay = raw_file[ov_off:] if ov_off and 0 < ov_off < len(raw_file) else b""
+            if len(overlay) >= 4096:
+                import hashlib as _hl
+                import math as _math
+                ov_counts = [0] * 256
+                for _b in overlay:
+                    ov_counts[_b] += 1
+                ov_len = len(overlay)
+                ov_ent = -sum((c / ov_len) * _math.log2(c / ov_len) for c in ov_counts if c)
+                ov_info: dict[str, Any] = {
+                    "offset": ov_off,
+                    "size": ov_len,
+                    "sha256": _hl.sha256(overlay).hexdigest(),
+                    "entropy": round(ov_ent, 3),
+                }
+                carved_pe: bytes | None = None
+                for probe_off in range(0, min(4096, ov_len - 64)):
+                    if overlay[probe_off:probe_off + 2] == b"MZ":
+                        try:
+                            lfanew = int.from_bytes(overlay[probe_off + 0x3C:probe_off + 0x40], "little")
+                            if 0x40 <= lfanew <= 0x1000 and overlay[probe_off + lfanew:probe_off + lfanew + 4] == b"PE\x00\x00":
+                                import pefile as _pefile
+                                cpe = _pefile.PE(data=overlay[probe_off:], fast_load=False)
+                                carved_pe = overlay[probe_off:]
+                                ov_info["mz_offset"] = probe_off
+                                break
+                        except Exception:
+                            pass
+                if carved_pe is None:
+                    # Single-byte XOR probe at offset 0 for masked PE payloads.
+                    k_cand = overlay[0] ^ ord("M")
+                    if k_cand and (overlay[1] ^ k_cand) == ord("Z"):
+                        lfanew = (
+                            (overlay[0x3C] ^ k_cand)
+                            | ((overlay[0x3D] ^ k_cand) << 8)
+                            | ((overlay[0x3E] ^ k_cand) << 16)
+                            | ((overlay[0x3F] ^ k_cand) << 24)
+                        )
+                        if 0x40 <= lfanew <= 0x1000 and lfanew + 4 <= ov_len:
+                            sig = bytes(b ^ k_cand for b in overlay[lfanew:lfanew + 4])
+                            if sig == b"PE\x00\x00":
+                                decoded = bytes(b ^ k_cand for b in overlay)
+                                try:
+                                    import pefile as _pefile
+                                    _pefile.PE(data=decoded, fast_load=False)
+                                    carved_pe = decoded
+                                    ov_info["xor_key"] = hex(k_cand)
+                                except Exception:
+                                    pass
+                out["overlay"] = ov_info
+                if carved_pe is not None:
+                    import base64 as _b64
+                    import pefile as _pefile
+                    cpe = _pefile.PE(data=carved_pe, fast_load=False)
+                    ov_imports = []
+                    if hasattr(cpe, "DIRECTORY_ENTRY_IMPORT"):
+                        for imp in cpe.DIRECTORY_ENTRY_IMPORT:
+                            ov_imports.append({
+                                "dll": imp.dll.decode(errors="replace"),
+                                "apis": [e.name.decode(errors="replace") for e in imp.imports[:40]],
+                            })
+                    out.update({
+                        "ok": True,
+                        "unpacked": True,
+                        "source": "pe_overlay",
+                        "oep": None,
+                        "oep_reached": False,
+                        "content_written": True,
+                        "payload": {
+                            "size": len(carved_pe),
+                            "sha256": _hl.sha256(carved_pe).hexdigest(),
+                            "entropy": ov_info["entropy"],
+                        },
+                        "payload_b64": _b64.b64encode(carved_pe).decode("ascii") if len(carved_pe) <= 128 * 1024 * 1024 else None,
+                        "parsed": {
+                            "sections": len(cpe.sections),
+                            "imphash": cpe.get_imphash(),
+                            "import_dlls": len(ov_imports),
+                            "imports": ov_imports[:20],
+                        },
+                        "reason": f"carved embedded PE from {ov_len}-byte overlay (offset={ov_off})",
+                    })
+                    return out
+                out.update({
+                    "ok": True,
+                    "unpacked": False,
+                    "reason": (
+                        f"no memory-only executable sections; recorded {ov_len}-byte "
+                        f"PE overlay (entropy={ov_info['entropy']})"
+                    ),
+                })
+                return out
             out.update({
                 "ok": True,
                 "unpacked": False,
@@ -83,6 +205,8 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
             })
             return out
 
+        # Import speakeasy only when memory-only sections require emulation.
+        import speakeasy  # noqa: F401
         # OEP detection via PC polling: a per-instruction code hook slows the
         # emulator ~10x (large decompression loops never finish in budget).
         # Polling get_pc() every 200ms adds no per-instruction cost; the first
