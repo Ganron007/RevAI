@@ -385,8 +385,11 @@ def build_stages(sha: str, intake_cmd: list[str] | None) -> list[tuple[str, list
           if os.environ.get("REVAI_ENABLE_BEHAVIOURAL_MODEL", "").strip().lower()
           in ("1", "true", "yes", "on") else []),
         ("yara_gen", [sys.executable, str(SCRIPTS / "yara_gen_v2.py"), sha], 1800),
-        ("publish_v2", [sys.executable, str(SCRIPTS / "publish_report_v2.py"), sha, "--template", "full"],
-         _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400)),
+        *([("publish_v2",
+            [sys.executable, str(SCRIPTS / "publish_report_v2.py"), sha, "--template", "full"],
+            _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400))]
+          if os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower()
+          in ("1", "true", "yes", "on") else []),
         ("publish_v3", [sys.executable, str(SCRIPTS / "section_publisher.py"), sha],
          _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400)),
         ("audit", [sys.executable, str(SCRIPTS / "audit_pipeline.py"), sha, "--mode", "single"],
@@ -430,8 +433,21 @@ def build_stages(sha: str, intake_cmd: list[str] | None) -> list[tuple[str, list
     return stages
 
 
+def _revai_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from revai import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_revai_version()}")
     ap.add_argument("sample", nargs="?", help="path to sample")
     ap.add_argument("--sha", default=None)
     ap.add_argument("--mode", default="standard",

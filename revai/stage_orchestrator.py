@@ -707,6 +707,28 @@ class StageRunner:
                 "rc": out.get("rc", 1), "tool": "run_winre_dynamic"}
 
     def run_publish(self) -> dict:
+        if os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() not in (
+            "1", "true", "yes", "on"
+        ):
+            skipped = {
+                "ok": True,
+                "rc": 0,
+                "skipped": True,
+                "tool": "run_publish",
+                "elapsed_s": 0.0,
+                "sha256": self.sha,
+                "reason": "REVAI_LEGACY_PUBLISH_V2 disabled (v3-only default)",
+            }
+            self.events.append({
+                "type": "tool_result",
+                "tool": "run_publish",
+                "rc": 0,
+                "ok": True,
+                "skipped": True,
+                "elapsed_s": 0.0,
+                "ts": _utc(),
+            })
+            return skipped
         guard = self._report_failure_guard("run_publish")
         if guard is not None:
             return guard
@@ -1639,6 +1661,33 @@ Use tools. Do not claim success without check_quality.ok=true.
     # GREEN only when audit + quality + no tool failures
     truly_green = bool(audit.get("all_green")) and quality_green
 
+    _re_stages = {
+        "run_intake",
+        "run_quick_scan",
+        "run_winre_dynamic",
+        "run_deep_dive_agentic",
+        "run_function_recovery",
+    }
+    _publish_stages = {"run_publish", "run_section_publish"}
+    re_seconds = round(
+        sum(
+            float(e.get("elapsed_s") or 0.0)
+            for e in events
+            if e.get("type") == "tool_result" and e.get("tool") in _re_stages
+        ),
+        2,
+    )
+    publish_seconds = round(
+        sum(
+            float(e.get("elapsed_s") or 0.0)
+            for e in events
+            if e.get("type") == "tool_result" and e.get("tool") in _publish_stages
+        ),
+        2,
+    )
+    _total_re_pub = re_seconds + publish_seconds
+    re_share_pct = round((re_seconds / _total_re_pub) * 100.0, 2) if _total_re_pub > 0 else 0.0
+
     trace = {
         "schema": "v6.3.orchestrator.langgraph_react",
         "sha256": sha,
@@ -1659,6 +1708,9 @@ Use tools. Do not claim success without check_quality.ok=true.
         "started_at": started_at,
         "finished_at": _utc(),
         "elapsed_s": round(time.monotonic() - t0, 1),
+        "re_seconds": re_seconds,
+        "publish_seconds": publish_seconds,
+        "re_share_pct": re_share_pct,
         "stages_run": stages_run,
         "events": events,
         "final_status": final_status,
@@ -1681,8 +1733,21 @@ Use tools. Do not claim success without check_quality.ok=true.
     return trace
 
 
+def _revai_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from revai import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="RevAI LangGraph ReAct stage orchestrator")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_revai_version()}")
     ap.add_argument("sample", nargs="?", help="path to sample (new intake)")
     ap.add_argument("--sha", default=None, help="resume from existing session")
     args = ap.parse_args()

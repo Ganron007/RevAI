@@ -96,14 +96,23 @@ MAX_STEPS = int(os.environ.get("REVAI_DEEP_MAX_STEPS") or "120")
 #: top N are the substantial ones. 30 covers everything Malcat enumerates.
 PAYLOAD_DECOMPILE_TOP_N = int(
     os.environ.get("REVAI_PAYLOAD_DECOMPILE_TOP_N") or "30")
-MAX_TOOL_RESULT_CHARS = 2000
+MAX_TOOL_RESULT_CHARS = 4000
+MAX_CODE_TOOL_RESULT_CHARS = 12000
+CODE_INSPECTION_TOOLS = frozenset({
+    "ghidra_decompile",
+    "r2_decompile",
+    "ida_query",
+    "ghidra_query",
+    "malcat_analyze",
+    "dotnet_analyze",
+})
 
 #: Bound the pre-dive WinRE evidence block while keeping room for the full
 #: sample-attributed trace in ordinary runs. Any larger block is explicitly
 #: marked as truncated by `_truncate`; its complete run-attested source remains
 #: in the dynamic-pack artifact consumed by report quality review.
 DYNAMIC_EVIDENCE_CHARS = 180000
-MAX_FINDINGS_CHARS = 4000
+MAX_FINDINGS_CHARS = 12000
 
 # Agent tool name → TOOL_MANIFEST key (same checklist as standard deep_dive_v2).
 CHECKLIST_PE = [
@@ -783,7 +792,14 @@ class ToolRegistry:
         function_addr = args.get("function_addr")
         if not function_addr:
             return {"error": "function_addr required"}
-        return ghidra_decompile(session_id, function_addr)
+        line_offset = int(args.get("line_offset") or 0)
+        max_lines = int(args.get("max_lines") or 250)
+        return ghidra_decompile(
+            session_id,
+            function_addr,
+            line_offset=line_offset,
+            max_lines=max_lines,
+        )
 
     def _capa_analyze(self, args, session):
         # Size-aware timeout inside capa_analyze; optional override
@@ -2633,6 +2649,8 @@ def langgraph_helpers() -> dict:
         "IDA_SCHEMA": IDA_SCHEMA,
         "load_intake_validation": load_intake_validation,
         "MAX_TOOL_RESULT_CHARS": MAX_TOOL_RESULT_CHARS,
+        "MAX_CODE_TOOL_RESULT_CHARS": MAX_CODE_TOOL_RESULT_CHARS,
+        "CODE_INSPECTION_TOOLS": CODE_INSPECTION_TOOLS,
     }
 
 

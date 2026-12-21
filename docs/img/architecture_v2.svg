@@ -208,7 +208,7 @@
 
     <!-- Sub-bullets -->
     <g transform="translate(24, 52)">
-      <text x="0" y="16" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#dcfce7">• <strong>LangGraph ReAct Loop:</strong> Cognitive LLM executes `Plan ➔ Act ➔ Observe` with 26 agent-callable tools</text>
+      <text x="0" y="16" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#dcfce7">• <strong>9-Domain LangGraph Deep Dive:</strong> 26 agent-callable tools, 12k decompile slices, paginated Ghidra</text>
       <text x="0" y="39" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#dcfce7">• <strong>Evidence-Pack Grounding:</strong> Direct SQL queries on disassembled functions, call trees &amp; cross-refs</text>
       <text x="0" y="62" font-family="sans-serif" font-size="13.5" font-weight="800" fill="#4ade80">• <strong>Deobfuscation &amp; Protocol Extraction:</strong> Decodes C2 endpoints, crypto keys, and persistence logic</text>
       <text x="0" y="85" font-family="sans-serif" font-size="13" font-weight="600" fill="#86efac">• Bounded agentic recovery loops resolve decompilation gaps without open-ended recursion</text>
@@ -269,7 +269,7 @@
     <!-- Sub-bullets -->
     <g transform="translate(24, 52)">
       <text x="0" y="16" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>Honest Quality Gate (`report_quality.py`):</strong> `truly_green` = `all_green` + 0 stubs + 0 failed tools</text>
-      <text x="0" y="39" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>Comprehensive Deliverables:</strong> `REPORT-MASTER-v3.md`, `REPORT-TECHNICAL-v3.md`, `iocs.json`, `stage_trace.json`</text>
+      <text x="0" y="39" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>Single-Pass v3 Publisher:</strong> Parallel evidence-bound `MASTER/TECHNICAL-v3.md` + closed citations</text>
       <text x="0" y="62" font-family="sans-serif" font-size="13.5" font-weight="700" fill="#34d399">• <strong>Audit Trail &amp; Provenance:</strong> Tracks LLM model token usage, tool latency, and fallback states</text>
       <text x="0" y="85" font-family="sans-serif" font-size="13" font-weight="700" fill="#38bdf8">• Interactive Flask + React Console (`:5000`) for visual triage, disassembly, and case-study publishing</text>
     </g>

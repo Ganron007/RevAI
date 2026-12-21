@@ -1051,6 +1051,14 @@ def _dynamic_absence_claim(md: str, dyn_status: dict) -> str | None:
     for sentence, previous_sentence in sentences:
         lower = sentence.lower()
         previous_lower = previous_sentence.lower()
+        # A meta-statement explicitly refuting a denial ("Any statement that no
+        # dynamic analysis was performed ... would be wrong.") affirms execution.
+        if re.search(
+            r"\b(?:any\s+(?:statement|claim)|saying|claiming)\s+that\b"
+            r".*\bwould\s+be\s+(?:wrong|false|incorrect|inaccurate)\b",
+            lower,
+        ):
+            continue
         # A missing runtime stream attributed only to the RevAI static-only
         # probe is true even when WinRE separately generated runtime events.
         # Exempt that component-level Frida statement only; the broader dynamic,
@@ -1332,6 +1340,64 @@ def _cross_report_consistency(
     return {"ok": not violations, "violations": violations, "checks": checks}
 
 
+def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
+    """RC-38: verify every IoC entry in iocs.json maps to raw evidence on disk.
+
+    Fails closed when iocs.json carries indicators that cannot be grounded in
+    the case's raw tool/evidence corpus (excluding report outputs).
+    """
+    iocs_path = Path(case_root) / "iocs.json"
+    if not iocs_path.is_file():
+        return {"ok": True, "checked": 0, "ungrounded": [], "present": False}
+    try:
+        data = json.loads(iocs_path.read_text(encoding="utf-8", errors="replace")) or {}
+    except Exception as exc:
+        return {"ok": False, "checked": 0, "ungrounded": [], "error": f"{type(exc).__name__}: {exc}"}
+    corpus_parts: list[str] = []
+    evidence_files: list[str] = []
+    for rel in (
+        "quick_scan/00-tools-raw.json",
+        "deep_dive/01-tools-raw.json",
+        "deep_dive/00-sql-evidence.json",
+        "deep_dive/02-dynamic-pack.json",
+        "deep_dive/05-deep-dive.json",
+        "deep_dive/agentic_deep_dive.json",
+        "verdict.json",
+    ):
+        p = Path(case_root) / rel
+        if p.is_file():
+            evidence_files.append(rel)
+            corpus_parts.append(p.read_text(encoding="utf-8", errors="replace"))
+    corpus_low = "\n".join(corpus_parts).lower()
+    ungrounded: list[dict[str, str]] = []
+    checked = 0
+    for key in ("ips", "domains", "urls", "emails", "registry_keys", "file_paths", "mutexes"):
+        vals = data.get(key) or []
+        if not isinstance(vals, list):
+            continue
+        for item in vals:
+            raw_val = item.get("value") if isinstance(item, dict) else item
+            val = str(raw_val or "").strip()
+            if not val:
+                continue
+            checked += 1
+            loc = item.get("locator") or item.get("row_or_rule") if isinstance(item, dict) else None
+            if not evidence_files:
+                ungrounded.append({"kind": key, "value": val, "reason": "no_raw_evidence"})
+                continue
+            if loc and str(loc).strip():
+                continue
+            if val.lower() not in corpus_low and val.replace("[.]", ".").lower() not in corpus_low:
+                ungrounded.append({"kind": key, "value": val, "reason": "not_in_raw_corpus"})
+    return {
+        "ok": not ungrounded,
+        "present": True,
+        "checked": checked,
+        "ungrounded": ungrounded,
+        "evidence_files": evidence_files,
+    }
+
+
 def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
                                  case_root: Path | None = None) -> dict[str, Any]:
     """Disk-level quality gate used by audit + orchestrator.
@@ -1353,7 +1419,15 @@ def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
             mode_root = case_dir(sha)
             if mode_root != root and any(
                 (mode_root / n).exists()
-                for n in ("REPORT-MASTER-v2.md", "REPORT-TECHNICAL-v2.md", "report-v2.json")
+                for n in (
+                    "REPORT-MASTER-v2.md",
+                    "REPORT-TECHNICAL-v2.md",
+                    "report-v2.json",
+                    "REPORT-MASTER-v3.md",
+                    "REPORT-TECHNICAL-v3.md",
+                    "section-results-v3.json",
+                    "report-technical-v3.json",
+                )
             ):
                 root = mode_root
         except Exception:
@@ -1399,15 +1473,37 @@ def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
         ]
         REPORT_MASTER_SECTIONS = []
 
-    r_master = evaluate_report_markdown(
-        master_md,
-        required_sections=REPORT_MASTER_SECTIONS or [],
-        source=master_j.get("source"),
-        min_total_chars=2000,
-        label="master_v2",
-        evidence_root=root,
-        verdict_lock=master_j.get("verdict_lock"),
+    legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
+        "1", "true", "yes", "on"
     )
+    v2_present = any(
+        (root / n).is_file()
+        for n in ("REPORT-MASTER-v2.md", "REPORT-TECHNICAL-v2.md", "report-v2.json", "report-technical-v2.json")
+    )
+    if v2_present or legacy_v2_on:
+        r_master = evaluate_report_markdown(
+            master_md,
+            required_sections=REPORT_MASTER_SECTIONS or [],
+            source=master_j.get("source"),
+            min_total_chars=2000,
+            label="master_v2",
+            evidence_root=root,
+            verdict_lock=master_j.get("verdict_lock"),
+        )
+    else:
+        r_master = {
+            "ok": True,
+            "skipped": True,
+            "reason": "legacy_v2_disabled",
+            "label": "master_v2",
+            "source": None,
+            "chars": 0,
+            "missing_sections": [],
+            "stub_sections": [],
+            "style": {},
+            "claimed_ioc_verification": None,
+            "issues": [],
+        }
     r_master_v3 = evaluate_report_markdown(
         master_v3,
         required_sections=REPORT_MASTER_SECTIONS or [],
@@ -1417,15 +1513,30 @@ def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
         evidence_root=root,
         verdict_lock=master_v3_j.get("master_v3_verdict_lock"),
     )
-    r_tech2 = evaluate_report_markdown(
-        tech2_md,
-        required_sections=TECHNICAL_REPORT_SECTIONS,
-        source=tech2_j.get("source"),
-        min_total_chars=8000,
-        label="technical_v2",
-        evidence_root=root,
-        verdict_lock=tech2_j.get("verdict_lock"),
-    )
+    if v2_present or legacy_v2_on:
+        r_tech2 = evaluate_report_markdown(
+            tech2_md,
+            required_sections=TECHNICAL_REPORT_SECTIONS,
+            source=tech2_j.get("source"),
+            min_total_chars=8000,
+            label="technical_v2",
+            evidence_root=root,
+            verdict_lock=tech2_j.get("verdict_lock"),
+        )
+    else:
+        r_tech2 = {
+            "ok": True,
+            "skipped": True,
+            "reason": "legacy_v2_disabled",
+            "label": "technical_v2",
+            "source": None,
+            "chars": 0,
+            "missing_sections": [],
+            "stub_sections": [],
+            "style": {},
+            "claimed_ioc_verification": None,
+            "issues": [],
+        }
     r_tech3 = evaluate_report_markdown(
         tech3_md,
         required_sections=TECHNICAL_REPORT_SECTIONS,
@@ -1551,6 +1662,10 @@ def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
             ("technical_v3", r_tech3),
         )
     }
+    _ioc_prov = verify_iocs_provenance(root)
+    checks["iocs_provenance"] = _ioc_prov
+    if _ioc_prov.get("present") and not _ioc_prov.get("ok"):
+        issues.append(f"iocs_provenance:ungrounded:{len(_ioc_prov.get('ungrounded') or [])}")
 
     # Plan #14d, calibrated 2026-09-27 on the 56-case published corpus: behaviour
     # statements are cross-checked against the deterministic pe_imports high-signal

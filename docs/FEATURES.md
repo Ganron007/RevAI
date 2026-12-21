@@ -6,10 +6,11 @@ presence describes the implementation; it does not certify the current source
 revision or every sample path. The case studies retain run-specific evidence
 and historical results.
 
-## Current validation state — 2026-12-04
+## Current validation state — 2026-12-22
 
-RevAI `v1.0.0-rc` (`RC-116` landed, WinRE `99da294` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`), and its preflight smoke + `verify_pipeline.py` (**12/12 checks**) pass cleanly.
-The maintained test suite on the reference REMnux VM reports **1,614 passed, 7 skipped** (0 failures), and `verify-release.sh` (steps 1–3 + VM endpoint verification) passes cleanly.
+RevAI `v1.0.0` (WinRE `v1.0.0` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`), and its preflight smoke + `verify_pipeline.py` (**12/12 checks**) pass cleanly.
+The authoritative test suite on the reference REMnux VM reports **1,656 passed, 8 skipped** (0 failures; `/opt/scripts` flat layout: **1,654 passed, 10 skipped**), and `verify-release.sh` passes cleanly.
+Live Stage 3 E2E (`ba3d4650fb4a…`, PE32 MinGW/libcurl): full RE spine (`re_seconds=2,520.1s`, `9/9` `REVAI_DOMAIN_GRAPH=1` domains `understood`, `16` paginated `ghidra_decompile` calls, `143` agentic tool calls), fast single-pass v3 publish (`publish_seconds=198s`, **`re_share_pct=92.7%`**, `17/17` Master v3 + `13/13` Technical v3 sections `ok=True`), `rule.yar` compiles and matches in both `yara` and `yara-x`, and React Console passes Desktop + Mobile Playwright E2E with `0` console/page errors.
 
 Validated live across:
 - **S1 (`331bcdf17104`) 8-sample campaign & 4-mode matrix:** Mode (a) RevAI Agentic + WinRE, Mode (b) RevAI Scripted + WinRE (**0.47% violation rate**, 7 / 1,491 claims), Mode (c) Standalone WinRE Dynamic (**0%**, `all_green: true`), and Mode (d) Standalone WinRE Agentic-DBG (**0%**, `all_green: true`).

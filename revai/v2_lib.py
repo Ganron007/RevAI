@@ -843,8 +843,13 @@ def format_report_source_evidence(case_root: Path, manifest: dict,
                       if len(block) <= fixed_allow)
     big_total = sum(len(block) for _r, block in rendered
                     if len(block) > fixed_allow)
+    # Reserve room for each elided block's heading, digest line, and elision
+    # marker (~450 chars) so the bounded render stays strictly under the cap.
+    _marker_overhead = 450
+    big_count = sum(1 for _r, block in rendered if len(block) > fixed_allow)
     big_budget = max(1_000, REPORT_SOURCE_EVIDENCE_MAX_CHARS - header_chars
-                     - small_total - len(rendered) * 100)
+                     - small_total - big_count * _marker_overhead
+                     - len(rendered) * 40)
     blocks: list[str] = []
     for rel, block in rendered:
         if len(block) <= fixed_allow or big_total <= 0:
@@ -859,6 +864,9 @@ def format_report_source_evidence(case_root: Path, manifest: dict,
         head_keep = keep // 2
         tail_keep = keep - head_keep
         elided = len(body) - head_keep - tail_keep
+        if elided <= 0:
+            blocks.append(block)
+            continue
         marker = (f"\n... [{elided} characters elided from the middle of this "
                   "artifact to fit the context-safe budget; the complete "
                   "attested file is bound in the report input manifest and "
@@ -1561,17 +1569,16 @@ def cross_stage_verdict_lock(
     quick_verdict: str | None = None,
     deep_verdict: str | None = None,
     published_verdict: str | None = None,
+    calibrated_verdict: str | None = None,
 ) -> dict:
     """Fail unless the published label matches the verdict authority.
 
-    RC-04b (operator decision 2026-10-25, option b): when `published_verdict`
-    is supplied — the label re-derived from the published markdown — the
-    PUBLISHED REPORT is the authority and the lock requires the publish claim
-    to match it. Calibration may legitimately downgrade the label relative to
-    the raw pipeline verdict; that disagreement is recorded advisorially in
-    `calibration_disagreement` and does not fail the lock. Without
-    `published_verdict` the legacy contract applies: the published label must
-    exactly match the strongest raw pipeline label.
+    RC-04b (operator decision 2026-10-25, option b): when `calibrated_verdict`
+    or `published_verdict` is supplied, that calibrated/published label is the
+    single verdict authority and the lock compares against it rather than raw
+    upstream labels (raw disagreement is recorded advisorially in
+    `calibration_disagreement`). Without either, the legacy contract applies:
+    the published label must match the strongest raw pipeline label.
 
     Both downgrades and upgrades are contradictions in the legacy mode. A
     report must not clear a pipeline-selected malicious result, nor promote a
@@ -1584,6 +1591,7 @@ def cross_stage_verdict_lock(
     """
     pub = normalize_verdict_label(publish_verdict)
     published = normalize_verdict_label(published_verdict)
+    calibrated = normalize_verdict_label(calibrated_verdict)
     upstream_labels = [
         normalize_verdict_label(quick_verdict),
         normalize_verdict_label(deep_verdict),
@@ -1600,14 +1608,20 @@ def cross_stage_verdict_lock(
     conflict = False
     reason = ""
     calibration_disagreement = None
-    if published and published != "unknown":
-        # Published-report authority (option b). The publish claim must say
-        # what the report says; the raw upstream comparison is advisory.
-        conflict = pub != published
-        reason = (
-            f"publish={pub} does not match the published report's "
-            f"verdict={published}"
-        ) if conflict else ""
+    authority = (
+        calibrated if (calibrated and calibrated != "unknown")
+        else (published if (published and published != "unknown") else None)
+    )
+    if authority:
+        # Calibrated / published-report authority (RC-04b). The publish claim
+        # must match the single authoritative label; raw upstream drift is advisory.
+        conflict = pub != authority
+        if conflict:
+            reason = (
+                f"publish={pub} does not match authoritative verdict={authority}"
+                if (calibrated and calibrated != "unknown")
+                else f"publish={pub} does not match the published report's verdict={published}"
+            )
         if upstream != "unknown" and pub != upstream:
             calibration_disagreement = {
                 "upstream": upstream,
@@ -7211,7 +7225,38 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         cli.close()
 
 
-def _ghidra_decompile_via_sql(session_id: str, sha: str, function: str) -> dict:
+def paginate_decompilation_text(
+    text: str,
+    line_offset: int = 0,
+    max_lines: int = 250,
+) -> tuple[str, dict]:
+    """Slice decompiled pseudocode by line range and return pagination metadata."""
+    lines = (text or "").splitlines()
+    total = len(lines)
+    start = max(0, int(line_offset or 0))
+    limit = max(1, int(max_lines or 250))
+    end = min(total, start + limit)
+    sliced = "\n".join(lines[start:end])
+    has_more = end < total
+    meta = {
+        "line_offset": start,
+        "max_lines": limit,
+        "total_lines": total,
+        "returned_lines": max(0, end - start),
+        "has_more": has_more,
+        "next_line_offset": end if has_more else None,
+    }
+    return sliced, meta
+
+
+def _ghidra_decompile_via_sql(
+    session_id: str,
+    sha: str,
+    function: str,
+    *,
+    line_offset: int = 0,
+    max_lines: int = 250,
+) -> dict:
     """Decompile/fetch pseudocode for one function directly from ghidrasql."""
     fn = str(function or "").strip()
     if not fn:
@@ -7247,6 +7292,10 @@ def _ghidra_decompile_via_sql(session_id: str, sha: str, function: str) -> dict:
             "error": f"function {fn!r} not found in ghidrasql pseudocode",
         }
     row = rows[0]
+    raw_text = row.get("text") or ""
+    sliced_text, page_meta = paginate_decompilation_text(
+        raw_text, line_offset=line_offset, max_lines=max_lines
+    )
     return {
         "session_id": session_id,
         "sha256": sha,
@@ -7255,20 +7304,29 @@ def _ghidra_decompile_via_sql(session_id: str, sha: str, function: str) -> dict:
             "function": row.get("func_name") or fn,
             "func_addr": row.get("func_addr"),
             "prototype": row.get("prototype"),
-            "pseudocode": row.get("text") or "",
+            "pseudocode": sliced_text,
             "source": "ghidrasql.pseudocode",
+            **page_meta,
         },
     }
 
 
-def ghidra_decompile(session_id: str, function: str) -> dict:
+def ghidra_decompile(
+    session_id: str,
+    function: str,
+    *,
+    line_offset: int = 0,
+    max_lines: int = 250,
+) -> dict:
     """Decompile one function via ghidra-rpc MCP with ghidrasql.pseudocode fallback."""
     session = load_session_for_id(session_id)
     sha = session["sha256"]
     binary = Path(session["sample_path"]).name
 
     if not Path(GHIDRA_RPC_MCP).is_file():
-        return _ghidra_decompile_via_sql(session_id, sha, function)
+        return _ghidra_decompile_via_sql(
+            session_id, sha, function, line_offset=line_offset, max_lines=max_lines
+        )
 
     cli = McpJsonClient(
         GHIDRA_RPC_MCP,
@@ -7283,6 +7341,14 @@ def ghidra_decompile(session_id: str, function: str) -> dict:
             "decompile_function",
             {"binary": binary, "function": function},
         )
+        if isinstance(result, dict):
+            code = result.get("pseudocode") or result.get("decompiled") or result.get("text")
+            if isinstance(code, str):
+                sliced_code, page_meta = paginate_decompilation_text(
+                    code, line_offset=line_offset, max_lines=max_lines
+                )
+                key = "pseudocode" if "pseudocode" in result else ("decompiled" if "decompiled" in result else "text")
+                result = {**result, key: sliced_code, **page_meta}
         return {
             "session_id": session_id,
             "sha256": sha,
@@ -7290,7 +7356,9 @@ def ghidra_decompile(session_id: str, function: str) -> dict:
             "decompilation": result,
         }
     except Exception:
-        return _ghidra_decompile_via_sql(session_id, sha, function)
+        return _ghidra_decompile_via_sql(
+            session_id, sha, function, line_offset=line_offset, max_lines=max_lines
+        )
     finally:
         try:
             cli.call_tool("save_project", {"binary": binary})

@@ -417,22 +417,37 @@ def test_depth_stage_runs_last_after_the_audit():
         os.environ.pop("REVAI_DEPTH", None)
     assert names.index("depth_understanding") == len(names) - 1, (
         f"depth_understanding must be the LAST stage, got order: {names}")
-    for must_precede in ("yara_gen", "publish_v2", "publish_v3", "audit"):
+    for must_precede in ("yara_gen", "publish_v3", "audit"):
         assert names.index(must_precede) < names.index("depth_understanding"), (
             f"{must_precede} runs after depth_understanding -- depth mode must "
             f"follow the pipeline it claims to understand: {names}")
+    os.environ["REVAI_DEPTH"] = "1"
+    os.environ["REVAI_LEGACY_PUBLISH_V2"] = "1"
+    try:
+        names_legacy = [s[0] for s in build_stages("a" * 64, None)]
+    finally:
+        os.environ.pop("REVAI_DEPTH", None)
+        os.environ.pop("REVAI_LEGACY_PUBLISH_V2", None)
+    assert names_legacy.index("publish_v2") < names_legacy.index("depth_understanding")
 
 
 def test_the_default_spine_is_the_static_only_order():
-    """With no flags the pipeline is byte-for-byte the historical order."""
+    """With no flags the pipeline runs the v3-only default spine (RE-1)."""
     from pipeline_single import build_stages
     for var in ("REVAI_WINRE_RUN", "REVAI_DEPTH",
                "REVAI_ENABLE_AGENTIC_RECOVERY", "ENABLE_AGENTIC_RECOVERY",
-               "REVAI_ENABLE_ARTIFACT_GEN"):
+               "REVAI_ENABLE_ARTIFACT_GEN", "REVAI_LEGACY_PUBLISH_V2"):
         os.environ.pop(var, None)
     names = [s[0] for s in build_stages("a" * 64, None)]
     assert names == ["quick_scan", "deep_dive", "yara_gen",
-                     "publish_v2", "publish_v3", "audit"], names
+                     "publish_v3", "audit"], names
+    os.environ["REVAI_LEGACY_PUBLISH_V2"] = "1"
+    try:
+        legacy_names = [s[0] for s in build_stages("a" * 64, None)]
+    finally:
+        os.environ.pop("REVAI_LEGACY_PUBLISH_V2", None)
+    assert legacy_names == ["quick_scan", "deep_dive", "yara_gen",
+                            "publish_v2", "publish_v3", "audit"], legacy_names
 
 
 def test_the_winre_reorder_puts_detonation_before_the_deep_dive():

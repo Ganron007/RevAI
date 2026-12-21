@@ -1549,8 +1549,8 @@ def generate_technical_chunked(
                 prompt = build_prompt_technical(
                     session, verdict, deep, yara_meta, audit, technical_evidence,
                     recovery_evidence, final_verdict,
-                    source_evidence=_sliced_source_evidence([section]),
-                sections=[section],
+                    source_evidence=(source_evidence_for([section]) if source_evidence_for else source_evidence),
+                    sections=[section],
                     retry_instruction=instruction,
                 )
                 return _call(prompt, f"ioc-retry-{section[:24]}",

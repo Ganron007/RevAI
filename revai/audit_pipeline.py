@@ -823,15 +823,28 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
     ]
     heads2 = {h: h.lower() in text2.lower() for h in required_heads}
     heads3 = {h: h.lower() in text3.lower() for h in required_heads}
+    legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    v2_present = any(p.exists() for p in (r2, rv2, tech2))
     j = _load(report_json) or {}
+    section_v3_j = _load(log / "section-results-v3.json") or {}
     verdict = _load(log / "verdict.json") or {}
     deep = (
         _load(log / "deep_dive" / "05-deep-dive.json")
         or _load(log / "deep_dive" / "agentic_deep_dive.json")
         or {}
     )
+    active_text = text2 if (v2_present or legacy_v2_on) else text3
+    active_j = j if (v2_present or legacy_v2_on) else section_v3_j
     # Live recompute lock — never scrape ACCURACY HOLD banner (contains "malicious")
-    persisted = j.get("verdict_lock") if isinstance(j.get("verdict_lock"), dict) else None
+    persisted = (
+        j.get("verdict_lock")
+        if (v2_present or legacy_v2_on) and isinstance(j.get("verdict_lock"), dict)
+        else (section_v3_j.get("master_v3_verdict_lock")
+              if isinstance(section_v3_j.get("master_v3_verdict_lock"), dict)
+              else None)
+    )
     lock = persisted
     try:
         sys.path.insert(0, "/opt/scripts")
@@ -841,11 +854,12 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
         )
         # Prefer explicit multi-source fields (V5.12.13); claimed ≠ final.
         pub_claimed = (
-            j.get("publish_llm_verdict")
-            or j.get("publish_claimed_verdict")
-            or infer_publish_verdict_from_markdown(text2)
+            active_j.get("publish_llm_verdict")
+            or active_j.get("publish_claimed_verdict")
+            or active_j.get("final_verdict")
+            or infer_publish_verdict_from_markdown(active_text)
         )
-        final_v = j.get("final_verdict") or j.get("verdict")
+        final_v = active_j.get("final_verdict") or active_j.get("verdict")
         # RC-04b (option b): the audit compares publish-to-published; a
         # calibration-driven disagreement with the raw triage label is
         # advisory (calibration_disagreement), not a lock failure.
@@ -853,7 +867,7 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
             pub_claimed,
             quick_verdict=j.get("quick_verdict") or verdict.get("verdict"),
             deep_verdict=j.get("deep_verdict") or deep.get("verdict"),
-            published_verdict=infer_publish_verdict_from_markdown(text2),
+            published_verdict=infer_publish_verdict_from_markdown(active_text),
         )
         # Persisted conflict wins only if not already hard-aligned to upstream
         hold = j.get("accuracy_hold")
@@ -879,7 +893,7 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
                     final_v or (persisted or {}).get("upstream") or "malicious",
                     quick_verdict=j.get("quick_verdict") or verdict.get("verdict"),
                     deep_verdict=j.get("deep_verdict") or deep.get("verdict"),
-                    published_verdict=infer_publish_verdict_from_markdown(text2),
+                    published_verdict=infer_publish_verdict_from_markdown(active_text),
                 )
     except Exception as e:
         lock = lock or {"ok": True, "conflict": False, "reason": f"lock_check_error:{e}"}
@@ -900,6 +914,7 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
         "not_llm_env_failure_v3": "REVAI_LLM_MODEL is not set" not in text3,
         "v2_no_missing_sections": not (j.get("sections_missing") or []),
         "verdict_lock_ok": bool(lock.get("ok", True)),
+        "legacy_v2_required": bool(v2_present or legacy_v2_on),
     }
     # Hard quality: LLM narrative required — fallback/stub reports are NOT green
     qpack: dict = {}
@@ -932,7 +947,6 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
         # Claim-level schema provenance. Absent means a pre-schema report and
         # stays backward-compatible; an explicit False means the publisher
         # knowingly fell back to free-form Markdown or lost a section call.
-        section_v3_j = _load(log / "section-results-v3.json") or {}
         checks.update(_schema_provenance_checks(
             j, section_v3_j, tech2_j, tech3_j))
         checks["quality_issues"] = list(qpack.get("issues") or [])
@@ -947,40 +961,33 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
     )
     sql_ev = _load(log / "deep_dive" / "00-sql-evidence.json") or {}
     engine_src = deep if (deep.get("key_evidence") or []) else verdict
+    _eng_rep = tech2 if tech2.exists() else tech3
     engine_cit = _verify_engine_citations(
         engine_src,
         {"tools": tools_raw, "sql": sql_ev},
-        report_md=(tech2.read_text(encoding="utf-8", errors="replace") if tech2.exists() else None),
+        report_md=(_eng_rep.read_text(encoding="utf-8", errors="replace") if _eng_rep.exists() else None),
     )
     # V5.16.8: live auto-correct + re-check wins over stale deep/publish fails
     checks["engine_citation_ok"] = bool(engine_cit.get("ok", True))
-    ok = all(
-        checks[k] for k in (
-            "REPORT_MASTER_v2", "REPORT_MASTER_v3", "REPORT_v2",
-            "REPORT_TECHNICAL_v2", "REPORT_TECHNICAL_v3",
-            "v2_min_chars", "v3_min_chars", "v2_heads", "v3_heads",
-            "v2_fresh_vs_deep", "v3_fresh_vs_deep",
-            "not_llm_env_failure_v2", "not_llm_env_failure_v3",
-            "verdict_lock_ok",
-            "engine_citation_ok",
-            # Quality truth — rc/files alone are never enough
-            "v2_no_missing_sections",
-            "quality_pack_ok",
-            "master_source_llm",
-            "master_schema_ok",
-            "master_v3_schema_ok",
-            "tech2_schema_ok",
-            "tech3_schema_ok",
-            "tech2_source_llm",
-            "tech3_source_ok",
-            "tech3_fresh_vs_deep",
-            "tech3_no_missing_sections",
-            "tech3_no_stubs",
-            "tech2_no_stubs",
-            "no_tech2_fallback",
-        )
-        if k in checks
-    )
+    _required_keys = [
+        "REPORT_MASTER_v3", "REPORT_TECHNICAL_v3",
+        "v3_min_chars", "v3_heads", "v3_fresh_vs_deep",
+        "not_llm_env_failure_v3",
+        "verdict_lock_ok", "engine_citation_ok",
+        "quality_pack_ok",
+        "master_v3_schema_ok", "tech3_schema_ok",
+        "tech3_source_ok", "tech3_fresh_vs_deep",
+        "tech3_no_missing_sections", "tech3_no_stubs",
+    ]
+    if v2_present or legacy_v2_on:
+        _required_keys.extend((
+            "REPORT_MASTER_v2", "REPORT_v2", "REPORT_TECHNICAL_v2",
+            "v2_min_chars", "v2_heads", "v2_fresh_vs_deep",
+            "not_llm_env_failure_v2", "v2_no_missing_sections",
+            "master_source_llm", "master_schema_ok", "tech2_schema_ok",
+            "tech2_source_llm", "tech2_no_stubs", "no_tech2_fallback",
+        ))
+    ok = all(checks[k] for k in _required_keys if k in checks)
     return {
         "ok": ok,
         "checks": checks,
@@ -1020,12 +1027,21 @@ def audit_execution_identity(log: Path, expected_run_id: str | None, *,
         return {"ok": True, "skipped": True,
                 "execution_status_ok": True,
                 "reason": "no execution context (legacy standalone audit)"}
+    legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
     artifacts = {
-        "report-v2.json": log / "report-v2.json",
-        "report-technical-v2.json": log / "report-technical-v2.json",
         "section-results-v3.json": log / "section-results-v3.json",
         "report-technical-v3.json": log / "report-technical-v3.json",
     }
+    if (legacy_v2_on
+            or (log / "report-v2.json").exists()
+            or (log / "report-technical-v2.json").exists()):
+        artifacts = {
+            "report-v2.json": log / "report-v2.json",
+            "report-technical-v2.json": log / "report-technical-v2.json",
+            **artifacts,
+        }
     observed: dict[str, str | None] = {}
     checks: dict[str, bool] = {}
     errors: dict[str, str] = {}

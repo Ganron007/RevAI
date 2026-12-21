@@ -208,9 +208,22 @@ def _add_json(parser) -> None:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
 
 
+def _revai_version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from revai import __version__
+            return __version__
+        except ImportError:
+            return "1.0.0"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="revai-tools",
                                  description="RevAI internal binary-analysis toolchain")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {_revai_version()}")
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("triage", help="full static triage")

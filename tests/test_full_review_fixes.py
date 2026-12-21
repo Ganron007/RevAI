@@ -537,7 +537,7 @@ def test_rc67_defanged_email_in_evidence_matches_plain_claim():
     # Plain email in report
     md_plain = "Attribution note: contact was armada.collective@gmail.com for ransom."
     res = rq.verify_claimed_iocs(md_plain, evidence)
-    assert res["unverified"] == 0, f"Expected 0 unverified, got: {res["unverified_items"]}"
+    assert res["unverified"] == 0, f"Expected 0 unverified, got: {res['unverified_items']}"
     assert res["unverified"] == 0
     assert any(x.get("value") == "armada.collective@gmail.com" or "armada" in str(x) for x in res.get("verified_items", [])) or res["verified"] >= 1
     # Invented email

@@ -92,6 +92,11 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if (path.name == SUMMARY_NAME and isinstance(payload, dict)
+            and os.environ.get("REVAI_RUN_ID") and payload.get("sha256")):
+        from v2_lib import stamp_case_artifact
+        payload = stamp_case_artifact(
+            payload, str(payload["sha256"]), f"{STAGE_DIRNAME}/{SUMMARY_NAME}")
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 

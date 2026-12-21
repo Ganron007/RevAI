@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 from _layout import resolve  # noqa: E402
@@ -14,6 +16,12 @@ sys.path.insert(0, str(resolve("revai/stage_orchestrator.py").parent))
 import stage_orchestrator as so  # noqa: E402
 
 SHA = "a" * 64
+
+
+@pytest.fixture(autouse=True)
+def _enable_legacy_v2_for_contract_tests(monkeypatch):
+    """RE-1 defaults legacy v2 publishing OFF; opt in to verify v2 contract."""
+    monkeypatch.setenv("REVAI_LEGACY_PUBLISH_V2", "1")
 
 
 def test_enabled_optional_stages_appear_in_policy_order():

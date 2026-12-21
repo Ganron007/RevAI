@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Locate a module that lives in two different layouts.
+"""Locate a module that lives in two different layouts and gate platform skips.
 
 The repository keeps its Python modules under `revai/`; the VM deploys the same
 files FLAT into `/opt/scripts` (see AGENTS.md section 2, the deploy contract).
@@ -12,6 +12,14 @@ raised FileNotFoundError at COLLECTION time on the VM, so the two tripwires
 guarding the mode-keyed-path and deobfuscation defects could not run in the one
 environment where those defects actually bite. A test that only runs in half the
 supported layouts is not a tripwire.
+
+Platform-dependent skip ledger (explicitly gated rather than silently ignored):
+- ``bash_is_usable()``: skips shell-script syntax/behavior tests on Windows hosts
+  where ``bash`` resolves to the WSL launcher with no usable distribution.
+- ``loopback_is_usable()``: skips local HTTP/TCP loopback tests in restricted
+  sandboxes that block ``127.0.0.1`` socket binds or connects.
+- Live-VM / Linux-only tool tests (Ghidra headless, IDA Pro, r2, UPX, ``bash``)
+  remain skipped when the external binary/service is absent offline.
 
 Used at module import time, so it must not import anything from `revai`.
 """

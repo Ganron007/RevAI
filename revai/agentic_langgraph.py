@@ -137,16 +137,17 @@ AGENT_TOOL_NAMES = [
     "load_skill",
 ]
 
-#: Per-tool result caps. The agentic loop truncates tool results to a shared
-#: budget (MAX_TOOL_RESULT_CHARS, 2000) so one noisy tool cannot eat the context.
-#: A skill is a procedure document: truncating it at 2000 chars cuts the "Stop
-#: conditions" and "What this skill does NOT cover" sections and -- for
-#: verdict-calibration -- the calibration contract itself, which is the part the
-#: skill exists to deliver. Re-calling does not help (the redundant-call detector
-#: flags it), so the procedure must arrive whole. Skills are bounded by
-#: MAX_SKILL_CHARS in skills.py, so this stays a fixed, predictable cost.
+#: Per-tool result caps. Code-inspection tools receive 12,000 chars so
+#: decompilations and SQL rows are not prematurely cut; skills receive 6,000
+#: chars; other tools use `max_chars` (default 4,000).
 TOOL_RESULT_CHARS = {
     "load_skill": 6000,
+    "ghidra_decompile": 12000,
+    "r2_decompile": 12000,
+    "ida_query": 12000,
+    "ghidra_query": 12000,
+    "malcat_analyze": 12000,
+    "dotnet_analyze": 12000,
 }
 
 
@@ -161,6 +162,8 @@ class IdaQueryArgs(BaseModel):
 
 class GhidraDecompileArgs(BaseModel):
     function_addr: str = Field(..., description="Function address, e.g. 0x401000")
+    line_offset: int = Field(0, description="Starting line index for paginated pseudocode")
+    max_lines: int = Field(250, description="Maximum pseudocode lines to return per call")
 
 
 class EmptyArgs(BaseModel):
@@ -691,6 +694,137 @@ def _unpacked_image_context(findings: dict) -> str:
     return "\n".join(lines)
 
 
+def _decompiled_functions_from_history(records: list[dict]) -> list[str]:
+    """Extract unique decompiled function identifiers from history entries."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for rec in records:
+        if not isinstance(rec, dict) or rec.get("error"):
+            continue
+        tool = str(rec.get("tool") or "")
+        args = rec.get("args") if isinstance(rec.get("args"), dict) else {}
+        res = rec.get("result")
+        target = ""
+        if tool == "ghidra_decompile":
+            dec = res.get("decompilation") if isinstance(res, dict) else None
+            if isinstance(dec, dict) and (dec.get("pseudocode") or dec.get("decompiled") or dec.get("text")):
+                target = str(dec.get("function") or args.get("function_addr") or dec.get("func_addr") or "").strip()
+        elif tool == "r2_decompile":
+            if isinstance(res, dict) and not res.get("error"):
+                target = str(args.get("function_addr") or args.get("function") or "r2_decompile").strip()
+        elif tool in ("ghidra_query", "ida_query"):
+            sql = str(args.get("sql") or "").lower()
+            if ("pseudocode" in sql or "decompile" in sql) and isinstance(res, dict):
+                rows = res.get("rows") or []
+                for row in rows[:8]:
+                    if isinstance(row, dict) and (row.get("text") or row.get("pseudocode")):
+                        fn = str(row.get("func_name") or row.get("func_addr") or "").strip()
+                        if fn and fn not in seen:
+                            seen.add(fn)
+                            out.append(fn)
+                continue
+        if target and target not in seen:
+            seen.add(target)
+            out.append(target)
+    return out
+
+
+def _pick_surface_followup_targets(findings: dict, max_targets: int = 3) -> list[str]:
+    """Pick entry point + top non-thunk functions from seeded SQL rows."""
+    targets: list[str] = []
+    seen: set[str] = set()
+    for key in ("auto_ghidra_query_0", "auto_ida_query_0"):
+        sd = findings.get(key)
+        rows = sd.get("rows") if isinstance(sd, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or row.get("func_name") or "").strip()
+            addr = str(row.get("addr") or row.get("func_addr") or "").strip()
+            low = name.lower()
+            if low.startswith("thunk") or low.startswith("__imp_"):
+                continue
+            if "entry" in low or low in ("main", "winmain", "dllmain", "_start"):
+                cand = addr or name
+                if cand and cand not in seen:
+                    seen.add(cand)
+                    targets.insert(0, cand)
+                    continue
+            cand = addr or name
+            if cand and cand not in seen:
+                seen.add(cand)
+                targets.append(cand)
+    return targets[:max_targets]
+
+
+def _apply_surface_decompile_floor(
+    entry: dict,
+    *,
+    decompiler_available: bool,
+    node_records: list[dict],
+    registry: Any,
+    session: dict,
+    findings: dict,
+    history: list[dict],
+) -> dict:
+    """Enforce that `surface` cannot report `understood` with 0 decompiles."""
+    import domain_graph as dg
+
+    decompiled = _decompiled_functions_from_history(node_records)
+    entry["decompiled_functions"] = list(decompiled)
+    if not decompiler_available or decompiled:
+        return entry
+
+    entry["surface_decompile_floor_triggered"] = True
+    if entry.get("status") == dg.STATUS_UNDERSTOOD:
+        entry["status"] = dg.STATUS_PARTIAL
+        note = "surface decompilation floor: 0 functions decompiled while decompiler available"
+        entry["reason"] = f"{entry.get('reason')}; {note}".strip("; ")
+
+    targets = _pick_surface_followup_targets(findings, max_targets=3)
+    followup: list[str] = []
+    if registry is not None and targets:
+        use_ghidra = bool(
+            (session.get("ghidra_session_id") or session.get("session_id"))
+            and "ghidra_decompile" in getattr(registry, "tools", {})
+        )
+        use_ida = bool(session.get("ida_session_id") and "ida_query" in getattr(registry, "tools", {}))
+        for addr in targets:
+            try:
+                if use_ghidra:
+                    res = registry.call("ghidra_decompile", {"function_addr": addr}, session)
+                    rec = {"step": len(history) + 1, "tool": "ghidra_decompile",
+                           "args": {"function_addr": addr}, "result": res,
+                           "error": res.get("error") if isinstance(res, dict) else None,
+                           "reason": "surface decompilation floor follow-up",
+                           "engine": "domain-graph"}
+                elif use_ida:
+                    esc = str(addr).replace("'", "''")
+                    sql = f"SELECT func_name, func_addr, text FROM pseudocode WHERE func_addr = '{esc}' OR func_name = '{esc}' LIMIT 1"
+                    res = registry.call("ida_query", {"sql": sql}, session)
+                    rec = {"step": len(history) + 1, "tool": "ida_query",
+                           "args": {"sql": sql}, "result": res,
+                           "error": res.get("error") if isinstance(res, dict) else None,
+                           "reason": "surface decompilation floor follow-up",
+                           "engine": "domain-graph"}
+                else:
+                    break
+                history.append(rec)
+                newly = _decompiled_functions_from_history([rec])
+                for fn in newly:
+                    if fn not in followup:
+                        followup.append(fn)
+            except Exception as exc:  # noqa: BLE001
+                history.append({"step": len(history) + 1, "tool": "surface:decompile_floor",
+                                "error": str(exc), "engine": "domain-graph"})
+    entry["decompile_followup_attempted"] = bool(targets)
+    if followup:
+        entry["decompiled_functions"] = followup
+    return entry
+
+
 def _domain_recursion_limit(budget: int) -> int:
     """Super-step ceiling for one domain node.
 
@@ -780,8 +914,14 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
     _loop_flag = helpers.get("_loop_flag") or (lambda name: True)
     _call_signature = helpers.get("_call_signature")
     _call_with_tool_retry = helpers.get("_call_with_tool_retry")
-    max_chars = int(helpers.get("MAX_TOOL_RESULT_CHARS") or 2000)
+    max_chars = int(helpers.get("MAX_TOOL_RESULT_CHARS") or 4000)
     unpack_present = bool(_unpack_ctx or isinstance(findings.get("unpacked_payload"), dict))
+    _history_has_sql_deep = helpers.get("_history_has_sql_deep")
+    sql_deep_ok = bool(
+        (callable(_history_has_sql_deep) and _history_has_sql_deep(history))
+        or session.get("ghidra_session_id")
+        or session.get("ida_session_id")
+    )
 
     domain_sys_prompt = system_prompt.replace(
         "- Load `verdict-calibration` before rendering ANY judgment about the sample.",
@@ -790,6 +930,7 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
 
     def _node(state: dict, domain: dict) -> dict:
         key = domain["key"]
+        hist_start = len(history)
         prior_ctx = _domain_prior_context(state.get("domains") or {})
         node_tools = (
             _build_lc_tools(
@@ -939,6 +1080,16 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
                 entry["truncated"] = True
         if used > budget:
             entry["over_budget"] = True
+        if key == "surface":
+            entry = _apply_surface_decompile_floor(
+                entry,
+                decompiler_available=sql_deep_ok,
+                node_records=history[hist_start:],
+                registry=registry,
+                session=session,
+                findings=findings,
+                history=history,
+            )
         domain_history.append({"domain": key, "step_budget": budget,
                                "recursion_limit": limit, "result": entry,
                                "engine": "domain-graph"})
@@ -1062,7 +1213,7 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
     load_intake_validation = helpers["load_intake_validation"]
     GHIDRA_SCHEMA = helpers["GHIDRA_SCHEMA"]
     IDA_SCHEMA = helpers["IDA_SCHEMA"]
-    max_chars = int(helpers.get("MAX_TOOL_RESULT_CHARS") or 2000)
+    max_chars = int(helpers.get("MAX_TOOL_RESULT_CHARS") or 4000)
     # Agent-loop discipline helpers (shared with the custom engine).
     _loop_flag = helpers.get("_loop_flag") or (lambda name: True)
     _call_signature = helpers.get("_call_signature")

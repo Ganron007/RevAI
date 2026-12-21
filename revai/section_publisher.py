@@ -93,6 +93,11 @@ from v2_lib import (
     validate_report_input_manifest,
     _categorize_string,
     dynamic_analysis_status,
+    load_dynamic_pack,
+    persist_dynamic_analysis_status,
+    REPORT_INPUT_ARTIFACTS,
+    report_input_manifest,
+    stamp_case_artifact,
     build_section_row_manifest,
     _report_section_span,
     sections_containing_values,
@@ -167,7 +172,8 @@ def _section_prompt(section_name: str, description: str, evidence: str,
     if sha:
         manifest = build_section_row_manifest(sha, section_name)
         if manifest:
-            parts.extend((manifest, ""))
+            from report_manifest import CLOSED_CITATION_RULE
+            parts.extend((manifest, CLOSED_CITATION_RULE, ""))
     parts.append(
         "## Your task\n"
         f"Write the '{section_name}' section as the claim-level `sections` "
@@ -521,6 +527,29 @@ def _run_one_section(section_name: str, sha: str, tools_results: dict,
         result["uncited_claim_count"] = len(
             uncited_report_claims(result["markdown"])
         )
+        try:
+            from report_manifest import extract_manifest_locators, find_out_of_manifest_locators
+            _sec_manifest = build_section_row_manifest(sha, section_name) if sha else ""
+            _allowed = extract_manifest_locators(_sec_manifest)
+            _bad_locs = find_out_of_manifest_locators(result["markdown"], _allowed)
+            if _bad_locs:
+                result["out_of_manifest_locators"] = _bad_locs
+                if not retry_instruction:
+                    _rep = _run_one_section(
+                        section_name, sha, tools_results,
+                        prior_summaries=prior_summaries,
+                        pass1_results=pass1_results,
+                        pass_num=pass_num,
+                        retry_instruction=(
+                            "out-of-manifest row_or_rule locator(s) rejected: "
+                            + ", ".join(_bad_locs[:8])
+                            + ". Cite ONLY verbatim row_or_rule IDs from the manifest above."
+                        ),
+                    )
+                    if _rep.get("llm_ok") and not _rep.get("out_of_manifest_locators"):
+                        return _rep
+        except Exception as _man_exc:  # noqa: BLE001
+            result["manifest_validation_error"] = f"{type(_man_exc).__name__}: {_man_exc}"
         # Audit: capture response-side model + reasoning tokens
         result["llm_audit"] = llm_call_metadata(resp)
         result["llm_audit"]["request_model"] = get_llm_model()
@@ -1079,7 +1108,8 @@ def _technical_section_prompt(name: str, description: str, evidence: str,
     if sha:
         manifest = build_section_row_manifest(sha, name)
         if manifest:
-            parts.extend((manifest, ""))
+            from report_manifest import CLOSED_CITATION_RULE
+            parts.extend((manifest, CLOSED_CITATION_RULE, ""))
     parts.append(
         "## Rules\n"
         f"- Write ONLY the '{name}' section as the claim-level `sections` "
@@ -1246,6 +1276,30 @@ def _generate_technical_section(
         result["schema_used"] = bool(v.get("schema_used"))
         result["uncited_claim_count"] = len(
             uncited_report_claims(result["markdown"]))
+        try:
+            from report_manifest import extract_manifest_locators, find_out_of_manifest_locators
+            _sec_manifest = build_section_row_manifest(sha, name) if sha else ""
+            _allowed = extract_manifest_locators(_sec_manifest)
+            _bad_locs = find_out_of_manifest_locators(result["markdown"], _allowed)
+            if _bad_locs:
+                result["out_of_manifest_locators"] = _bad_locs
+                if not failure_reason:
+                    _rep = _generate_technical_section(
+                        name, blocks, header, sha,
+                        prior_summaries=prior_summaries,
+                        provenance_block_text=provenance_block_text,
+                        mode=mode,
+                        source_evidence=source_evidence,
+                        locked_verdict=locked_verdict,
+                        failure_reason=(
+                            "out-of-manifest row_or_rule locator(s) rejected: "
+                            + ", ".join(_bad_locs[:8])
+                        ),
+                    )
+                    if _rep.get("llm_ok") and not _rep.get("out_of_manifest_locators"):
+                        return _rep
+        except Exception as _man_exc:  # noqa: BLE001
+            result["manifest_validation_error"] = f"{type(_man_exc).__name__}: {_man_exc}"
         result["first_draft_policy"] = (
             "first draft is preserved; claim support is assessed by the final gate"
         )
@@ -1275,7 +1329,7 @@ def _technical_sectionwise_enabled() -> bool:
 
 
 def generate_technical_sectionwise(
-    sha: str, technical_evidence: str, *, parallel: bool = False,
+    sha: str, technical_evidence: str, *, parallel: bool = True,
     max_workers: int = 6,
     provenance_block_text: str = "", mode: str | None = None,
     source_evidence: str = "",
@@ -1786,7 +1840,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
                               parallel: bool = True,
                               hitl_between: bool = False,
                               max_workers: int = 4,
-                              cross_refs: bool = True) -> dict:
+                              cross_refs: bool | None = None) -> dict:
     """Run the Map-Reduce section publisher with optional 2-pass cross-section context.
 
     Pass 1: generate all 17 sections independently (parallel-friendly).
@@ -1811,6 +1865,10 @@ def run_section_based_publish(sha: str, tools_results: dict,
          "pass1_results": [...], "pass2_results": [...]}
     """
     os.environ.setdefault("_SECTION_SHA", sha)
+    if cross_refs is None:
+        cross_refs = os.environ.get("REVAI_MASTER_CROSS_REVIEW", "").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
     # Persist the same artifact-derived run status used by report prompts. The
     # prior code referenced `status_artifact` only while serializing the
     # section-results manifest; it was never initialized, so every section
@@ -2604,6 +2662,45 @@ def _finalize_technical(sha: str, technical_report: dict,
     }
 
 
+def ensure_v3_input_manifest(sha: str, context: dict, mode_dir: Path) -> dict:
+    """Load `publish/report-input-manifest.json`, or build it directly for
+    v3-only runs when legacy `publish_report_v2.py` was skipped."""
+    manifest_path = mode_dir / "publish" / "report-input-manifest.json"
+    if manifest_path.is_file():
+        try:
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"section_publisher could not read input manifest: {exc}"
+            ) from exc
+
+    dyn_status_path = mode_dir / "dynamic-analysis-status.json"
+    if not dyn_status_path.is_file():
+        persist_dynamic_analysis_status(sha)
+
+    dyn_pack_path = mode_dir / "deep_dive" / "02-dynamic-pack.json"
+    if not dyn_pack_path.is_file():
+        dynamic_pack = load_dynamic_pack(
+            sha, expected_run_id=context.get("run_id"))
+        dyn_pack_path.parent.mkdir(parents=True, exist_ok=True)
+        dynamic_payload = dynamic_pack or {
+            "pack_present": False,
+            "reason": "no WinRE pack matched this run identity",
+        }
+        dynamic_payload = stamp_case_artifact(
+            dynamic_payload, sha, "deep_dive/02-dynamic-pack.json")
+        dyn_pack_path.write_text(
+            json.dumps(dynamic_payload, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+
+    manifest = report_input_manifest(
+        sha, context, mode_dir, list(REPORT_INPUT_ARTIFACTS))
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
@@ -2619,17 +2716,12 @@ if __name__ == "__main__":
     env_info = ensure_pipeline_runtime_env()
     print(f"[section_publisher] runtime env: model={get_llm_model()}", flush=True)
 
-    # The v3 publisher consumes the exact run manifest written by v2. Never
-    # search the flat case directory or another mode: equal sample hashes do
-    # not make artifacts from separate executions interchangeable.
+    # v3-only default (REVAI_LEGACY_PUBLISH_V2=0): build the run-bound dynamic
+    # pack, dynamic status, and input manifest directly when v2 did not run.
     sha = args.sha
     context = require_execution_context(sha, stage="section_publisher")
     mode_dir = case_dir(sha, context["mode"])
-    manifest_path = mode_dir / "publish" / "report-input-manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"section_publisher requires the v2 input manifest: {exc}") from exc
+    manifest = ensure_v3_input_manifest(sha, context, mode_dir)
     required_inputs = [
         "verdict.json", "quick_scan/00-tools-raw.json",
         "deep_dive/01-tools-raw.json", "deep_dive/05-deep-dive.json",

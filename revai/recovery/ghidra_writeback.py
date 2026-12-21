@@ -8,6 +8,7 @@ sets comments, and updates parameter names when safe to do so.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +20,15 @@ def _addr_key(addr: Any) -> str:
 def _write_symbol_sidecar(sha256: str, records: list[dict]) -> Path | None:
     """Persist recovered function symbols to the case directory."""
     try:
-        from v2_lib import case_dir
+        from v2_lib import case_dir, stamp_case_artifact
+        payload: dict = {"sha256": sha256, "symbols": records}
+        if os.environ.get("REVAI_RUN_ID"):
+            payload = stamp_case_artifact(
+                payload, sha256, "agentic_recovery/recovered-symbols.json")
         out_path = Path(case_dir(sha256)) / "agentic_recovery" / "recovered-symbols.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
-            json.dumps({"sha256": sha256, "symbols": records}, indent=2, default=str),
+            json.dumps(payload, indent=2, default=str),
             encoding="utf-8",
         )
         return out_path

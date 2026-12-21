@@ -32,8 +32,8 @@ and answered but empty is `complete` and not `honest`, and the engine falls back
 to the flat ReAct loop in that case rather than synthesising a verdict from nine
 empty bullets.
 
-Opt-in: REVAI_DOMAIN_GRAPH=1. Off by default, so the flat engine is unchanged
-until this is validated on a real sample. The two engines read the same
+Default ON (`REVAI_DOMAIN_GRAPH=1`). Set `REVAI_DOMAIN_GRAPH=0`/`false`/`no`/`off`
+to opt out back to the flat engine. The two engines read the same
 registry, the same checklist and the same gates.
 """
 from __future__ import annotations
@@ -96,11 +96,13 @@ UNUSABLE_STATUSES = (STATUS_NOT_RECONSTRUCTED, STATUS_NOT_EXPLORED)
 
 def domain_graph_enabled() -> bool:
     """Whether the deep dive runs as domain nodes instead of one flat loop."""
-    return os.environ.get(DOMAIN_ENV, "").strip().lower() in (
-        "1", "true", "yes", "on")
+    raw = os.environ.get(DOMAIN_ENV, "").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "no", "off")
 
 
-def domain_step_budget(default_per_domain: int = 3) -> int:
+def domain_step_budget(default_per_domain: int = 8) -> int:
     """Tool calls each domain node may spend."""
     raw = os.environ.get("REVAI_DOMAIN_STEP_BUDGET", "").strip()
     if not raw:

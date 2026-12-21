@@ -547,8 +547,10 @@ def test_the_graph_overrides_a_node_that_invents_a_status():
     assert all(e["status"] == dg.STATUS_PARTIAL for e in state["domains"].values())
 
 
-def test_the_gate_is_off_by_default(monkeypatch):
+def test_the_gate_is_on_by_default(monkeypatch):
     monkeypatch.delenv("REVAI_DOMAIN_GRAPH", raising=False)
+    assert dg.domain_graph_enabled() is True
+    monkeypatch.setenv("REVAI_DOMAIN_GRAPH", "0")
     assert dg.domain_graph_enabled() is False
     monkeypatch.setenv("REVAI_DOMAIN_GRAPH", "1")
     assert dg.domain_graph_enabled() is True
@@ -556,9 +558,9 @@ def test_the_gate_is_off_by_default(monkeypatch):
 
 def test_a_non_numeric_step_budget_falls_back(monkeypatch):
     monkeypatch.setenv("REVAI_DOMAIN_STEP_BUDGET", "abc")
-    assert dg.domain_step_budget() == 3
+    assert dg.domain_step_budget() == 8
     monkeypatch.setenv("REVAI_DOMAIN_STEP_BUDGET", "0")
-    assert dg.domain_step_budget() == 3
+    assert dg.domain_step_budget() == 8
     monkeypatch.setenv("REVAI_DOMAIN_STEP_BUDGET", "7")
     assert dg.domain_step_budget() == 7
 

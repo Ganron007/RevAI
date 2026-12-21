@@ -478,6 +478,9 @@ def _cli() -> int:
         return 0
     out = case / "behavioural_model.json"
     try:
+        if os.environ.get("REVAI_RUN_ID"):
+            from v2_lib import stamp_case_artifact
+            model = stamp_case_artifact(model, sha, "behavioural_model.json")
         out.write_text(json.dumps(model, indent=2), encoding="utf-8")
     except OSError as exc:
         print(f"[behavioural_model] could not write: {exc}", file=sys.stderr)
