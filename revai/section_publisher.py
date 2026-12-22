@@ -2865,13 +2865,20 @@ if __name__ == "__main__":
     ok = master_ok and tech_ok and llm_ok_n > 0
     # v3 has now finalized both reports. Rebind the complete report set so the
     # downstream audit can reject stale or post-generation edits by hash.
+    _legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    _legacy_v2_names = ("REPORT-v2.md", "REPORT-MASTER-v2.md", "REPORT-TECHNICAL-v2.md")
+    _v2_present = any((mode_dir / n).is_file() for n in _legacy_v2_names)
+    _expected_report_names = (
+        [*_legacy_v2_names, "REPORT-MASTER-v3.md", "REPORT-TECHNICAL-v3.md"]
+        if (_legacy_v2_on or _v2_present)
+        else ["REPORT-MASTER-v3.md", "REPORT-TECHNICAL-v3.md"]
+    )
     record_report_outputs(
         mode_dir, sha, context,
         tools_results["_report_input_manifest_sha256"],
-        report_names=[
-            "REPORT-v2.md", "REPORT-MASTER-v2.md", "REPORT-TECHNICAL-v2.md",
-            "REPORT-MASTER-v3.md", "REPORT-TECHNICAL-v3.md",
-        ],
+        report_names=_expected_report_names,
         # v2 can time out before all three of its files exist. Bind the v3
         # outputs and record the absent expected files so audit can inspect
         # the extant reports while still failing the run for incompleteness.

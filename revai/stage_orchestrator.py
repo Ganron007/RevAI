@@ -114,6 +114,7 @@ def _planner_stage_order(
     artifact_gen: bool,
     behavioural_model: bool,
     depth: bool,
+    decoder_verify: bool = False,
 ) -> str:
     """Return the agentic plan order, including every enabled optional stage."""
     stages: list[str] = []
@@ -129,6 +130,8 @@ def _planner_stage_order(
         stages.append("run_artifact_gen")
     if behavioural_model:
         stages.append("run_behavioural_model")
+    if decoder_verify:
+        stages.append("run_decoder_verify")
     stages.extend((
         "run_yara_gen", "run_publish",
         "run_section_publish", "run_audit", "check_quality",
@@ -681,11 +684,12 @@ class StageRunner:
                    "tool": "run_winre_dynamic", "reason": reason}
             self.events.append({"type": "tool_result", **out, "ts": _utc()})
             return out
+        cur_run_id = current_run_id(self.sha)
         try:
             out = run_dynamic(
                 self.sha,
                 sample_path=str(self.sample) if self.sample else None,
-                run_id=current_run_id(self.sha),
+                run_id=cur_run_id,
             )
         except Exception as e:
             out = {
@@ -695,13 +699,53 @@ class StageRunner:
                 "error": f"{type(e).__name__}: {e}",
                 "pack_present": False,
             }
+        # RE-4: ingest run-ID-correlated unpacked dumps + runtime leads and
+        # trigger Ghidra headless indexing on staged unpacked PEs.
+        if (
+            out.get("ok")
+            and out.get("pack_present")
+            and not (isinstance(out.get("pack_correlation"), dict) and out["pack_correlation"].get("ok") is False)
+        ):
+            try:
+                from winre_runner import ingest_winre_feedback, settings as _winre_settings
+                _wcfg = _winre_settings()
+                _logs_root = _wcfg.get("logs_root") or os.environ.get("REVAI_WINRE_LOGS", "/opt/winre/logs")
+                fb = ingest_winre_feedback(
+                    self.sha,
+                    _logs_root,
+                    expected_run_id=cur_run_id,
+                    target_case_dir=case_dir(self.sha),
+                )
+                out["feedback_ingestion"] = {
+                    "ok": bool(fb.get("ok")),
+                    "error": fb.get("error"),
+                    "staged_dumps": len(fb.get("staged_dumps") or []),
+                }
+                if fb.get("ok") and fb.get("staged_dumps"):
+                    from intake_v2 import index_unpacked_dump_with_ghidra
+                    idx_results = [
+                        index_unpacked_dump_with_ghidra(self.sha, Path(d["path"]))
+                        for d in fb["staged_dumps"]
+                        if isinstance(d, dict) and d.get("path")
+                    ]
+                    out["ghidra_dump_indexing"] = idx_results
+                    leads_path = Path(str(fb.get("leads_path") or ""))
+                    if leads_path.is_file():
+                        _ld = json.loads(leads_path.read_text(encoding="utf-8"))
+                        _ld["ghidra_dump_indexing"] = idx_results
+                        leads_path.write_text(json.dumps(_ld, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception as exc:
+                out["feedback_ingestion"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         self.events.append({
             "type": "tool_result", "tool": "run_winre_dynamic",
             "rc": out.get("rc"), "ok": bool(out.get("ok")),
             "state": out.get("state"),
             "pack_present": out.get("pack_present"),
             "run_id": out.get("run_id"),
-            "pack_correlation": out.get("pack_correlation"), "ts": _utc(),
+            "pack_correlation": out.get("pack_correlation"),
+            "feedback_ingestion": out.get("feedback_ingestion"),
+            "ghidra_dump_indexing": out.get("ghidra_dump_indexing"),
+            "ts": _utc(),
         })
         return {**out, "ok": bool(out.get("ok")),
                 "rc": out.get("rc", 1), "tool": "run_winre_dynamic"}
@@ -839,6 +883,21 @@ class StageRunner:
             retry_timeouts=False,
             retry_stage_failures=False,
         )
+
+    def run_decoder_verify(self) -> dict:
+        """RE-3: sandboxed pure-Python decoder verification node before YARA gen."""
+        try:
+            from decoder_verify import decoder_verify_enabled, run_for_case
+        except Exception as exc:
+            return {"ok": True, "skipped": True, "tool": "run_decoder_verify", "reason": str(exc)}
+        if not decoder_verify_enabled():
+            out = {"ok": True, "rc": 0, "skipped": True, "tool": "run_decoder_verify", "reason": "REVAI_ENABLE_DECODER_VERIFY=0"}
+            self.events.append({"type": "tool_result", **out, "ts": _utc()})
+            return out
+        res = run_for_case(self.sha)
+        out = {"ok": bool(res.get("ok")), "rc": 0 if res.get("ok") else 1, "skipped": bool(res.get("skipped")), "tool": "run_decoder_verify", "result": res.get("result")}
+        self.events.append({"type": "tool_result", **out, "ts": _utc()})
+        return out
 
     def run_behavioural_model(self) -> dict:
         """Stage 3.7: behavioural model (plan #8), gated by
@@ -1200,6 +1259,7 @@ def _run_deterministic_spine(runner: "StageRunner", order: str,
         "run_function_recovery": runner.run_function_recovery,
         "run_artifact_gen": runner.run_artifact_gen,
         "run_behavioural_model": runner.run_behavioural_model,
+        "run_decoder_verify": runner.run_decoder_verify,
         "run_yara_gen": runner.run_yara_gen,
         "run_publish": runner.run_publish,
         "run_section_publish": runner.run_section_publish,
@@ -1344,6 +1404,11 @@ def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
         depth_on = bool(depth_requested())
     except Exception:
         depth_on = False
+    try:
+        from decoder_verify import decoder_verify_enabled
+        decoder_verify_on = bool(decoder_verify_enabled())
+    except Exception:
+        decoder_verify_on = False
     order = _planner_stage_order(
         need_intake=need_intake,
         winre=winre_on,
@@ -1351,6 +1416,7 @@ def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
         artifact_gen=artifact_gen_on,
         behavioural_model=behavioural_model_on,
         depth=depth_on,
+        decoder_verify=decoder_verify_on,
     )
 
     system_prompt = f"""You are the RevAI stage orchestrator (LangGraph ReAct).
@@ -1742,7 +1808,7 @@ def _revai_version() -> str:
             from revai import __version__
             return __version__
         except ImportError:
-            return "1.0.0"
+            return "1.1.0"
 
 
 def main() -> int:

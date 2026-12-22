@@ -549,6 +549,199 @@ def summarize_pack(sha: str, logs_root: Path | str, *,
         return {"pack_present": False, "pack": {"pack_error": f"{type(e).__name__}: {e}"}}
 
 
+RUNTIME_LEADS_ARTIFACT = "winre_runtime_leads.json"
+RUNTIME_LEADS_DOMAINS = frozenset({
+    "c2_network",
+    "persistence",
+    "execution_injection",
+    "credential_access",
+    "exfiltration",
+    "crypto",
+})
+
+
+def ingest_winre_feedback(
+    sha: str,
+    logs_root: Path | str,
+    *,
+    expected_run_id: str | None = None,
+    target_case_dir: Path | None = None,
+) -> dict:
+    """Ingest run-ID-correlated WinRE unpacked dumps + `revai_leads` (RE-4).
+
+    Fails closed on run-ID mismatch: never stages dumps or writes leads from
+    an unrelated WinRE execution.
+    """
+    import hashlib
+    import shutil
+
+    pack_root = Path(logs_root) / sha / "dynamic"
+    if not pack_root.is_dir():
+        return {"ok": False, "skipped": True, "reason": "no_winre_dynamic_pack", "staged_dumps": [], "leads": {}}
+    meta_path = pack_root / "META.json"
+    meta = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    pack_run_id = meta.get("run_id")
+    if expected_run_id and pack_run_id != expected_run_id:
+        return {
+            "ok": False,
+            "error": "run_id_mismatch",
+            "expected_run_id": expected_run_id,
+            "pack_run_id": pack_run_id,
+            "staged_dumps": [],
+            "leads": {},
+        }
+
+    corr_path = pack_root / "correlation.json"
+    findings_path = pack_root / "findings.json"
+    leads: dict = {}
+    if corr_path.is_file():
+        try:
+            corr = json.loads(corr_path.read_text(encoding="utf-8-sig"))
+            if expected_run_id and corr.get("run_id") and corr.get("run_id") != expected_run_id:
+                return {
+                    "ok": False,
+                    "error": "run_id_mismatch",
+                    "expected_run_id": expected_run_id,
+                    "pack_run_id": corr.get("run_id"),
+                    "staged_dumps": [],
+                    "leads": {},
+                }
+            cand = corr.get("revai_leads")
+            if isinstance(cand, dict):
+                leads = dict(cand)
+        except (OSError, json.JSONDecodeError):
+            leads = {}
+    if not leads and findings_path.is_file():
+        # Live WinRE packs embed correlation (and revai_leads) inside findings.json.
+        try:
+            fdoc = json.loads(findings_path.read_text(encoding="utf-8-sig"))
+            f_run_id = fdoc.get("run_id") if isinstance(fdoc, dict) else None
+            if expected_run_id and f_run_id and f_run_id != expected_run_id:
+                return {
+                    "ok": False,
+                    "error": "run_id_mismatch",
+                    "expected_run_id": expected_run_id,
+                    "pack_run_id": f_run_id,
+                    "staged_dumps": [],
+                    "leads": {},
+                }
+            corr = fdoc.get("correlation") if isinstance(fdoc, dict) else None
+            if isinstance(corr, dict):
+                if expected_run_id and corr.get("run_id") and corr.get("run_id") != expected_run_id:
+                    return {
+                        "ok": False,
+                        "error": "run_id_mismatch",
+                        "expected_run_id": expected_run_id,
+                        "pack_run_id": corr.get("run_id"),
+                        "staged_dumps": [],
+                        "leads": {},
+                    }
+                cand = corr.get("revai_leads")
+                if isinstance(cand, dict):
+                    leads = dict(cand)
+        except (OSError, json.JSONDecodeError):
+            leads = {}
+    if not leads:
+        leads = {
+            "schema": "winre-revai-leads/v1",
+            "run_id": pack_run_id,
+            "sha256": sha,
+            "unpacked_dumps": [],
+            "frida_decoded_strings": [],
+            "c2_endpoints": [],
+            "runtime_apis": [],
+            "dropped_files": [],
+            "attributed_writes": [],
+        }
+
+    if target_case_dir is None:
+        from v2_lib import case_dir as _cd
+        target_case_dir = _cd(sha)
+    case = Path(target_case_dir)
+    unpack_dir = case / "unpack"
+    staged_dumps: list[dict] = []
+    for item in leads.get("unpacked_dumps") or []:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        rel = str(item["path"]).replace("\\", "/").lstrip("/")
+        src = pack_root / rel
+        if not src.is_file():
+            continue
+        actual_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+        expected_sha = str(item.get("sha256") or "").strip().lower()
+        if expected_sha and actual_sha != expected_sha:
+            continue
+        unpack_dir.mkdir(parents=True, exist_ok=True)
+        dest = unpack_dir / src.name
+        shutil.copy2(src, dest)
+        staged_dumps.append({
+            "path": str(dest),
+            "relative_path": f"unpack/{src.name}",
+            "sha256": actual_sha,
+            "va": item.get("va"),
+            "source_tool": item.get("source_tool") or "unpack_artifact",
+        })
+
+    out_doc = {
+        **leads,
+        "staged_dumps": staged_dumps,
+        "ingested_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if os.environ.get("REVAI_RUN_ID"):
+        try:
+            from v2_lib import stamp_case_artifact
+            out_doc = stamp_case_artifact(out_doc, sha, RUNTIME_LEADS_ARTIFACT)
+        except Exception:
+            pass
+    case.mkdir(parents=True, exist_ok=True)
+    (case / RUNTIME_LEADS_ARTIFACT).write_text(
+        json.dumps(out_doc, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return {
+        "ok": True,
+        "run_id": pack_run_id,
+        "staged_dumps": staged_dumps,
+        "leads": out_doc,
+        "leads_path": str(case / RUNTIME_LEADS_ARTIFACT),
+    }
+
+
+def format_runtime_leads_prompt_block(leads: dict | None, *, domain: str | None = None) -> str:
+    """Format WinRE runtime leads into a domain-prompt block for static hunting (RE-4)."""
+    if not isinstance(leads, dict):
+        return ""
+    if domain and domain not in RUNTIME_LEADS_DOMAINS:
+        return ""
+    sections = []
+    if leads.get("staged_dumps") or leads.get("unpacked_dumps"):
+        dumps = leads.get("staged_dumps") or leads.get("unpacked_dumps") or []
+        sections.append("Unpacked dumps (treat as primary image): " + ", ".join(
+            f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
+            for d in dumps[:6] if isinstance(d, dict)
+        ))
+    for key, label in (
+        ("c2_endpoints", "Observed C2/network endpoints"),
+        ("frida_decoded_strings", "Frida decoded strings/buffers"),
+        ("runtime_apis", "Runtime-resolved/invoked APIs"),
+        ("dropped_files", "Dropped file paths"),
+        ("attributed_writes", "Attributed Procmon/Frida writes"),
+    ):
+        vals = [str(v) for v in (leads.get(key) or []) if str(v).strip()]
+        if vals:
+            sections.append(f"{label}: " + ", ".join(vals[:15]))
+    if not sections:
+        return ""
+    return (
+        "## WINRE RUNTIME LEADS (hunt the static functions behind every item)\n"
+        + "\n".join(f"- {s}" for s in sections)
+    )
+
+
 def snapshot_state(cfg: dict | None = None) -> dict:
     """The WinRE snapshot-gate state, read from the control plane.
 

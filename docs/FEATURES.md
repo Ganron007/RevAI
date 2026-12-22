@@ -8,9 +8,9 @@ and historical results.
 
 ## Current validation state — 2026-12-22
 
-RevAI `v1.0.0` (WinRE `v1.0.0` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`), and its preflight smoke + `verify_pipeline.py` (**12/12 checks**) pass cleanly.
-The authoritative test suite on the reference REMnux VM reports **1,656 passed, 8 skipped** (0 failures; `/opt/scripts` flat layout: **1,654 passed, 10 skipped**), and `verify-release.sh` passes cleanly.
-Live Stage 3 E2E (`ba3d4650fb4a…`, PE32 MinGW/libcurl): full RE spine (`re_seconds=2,520.1s`, `9/9` `REVAI_DOMAIN_GRAPH=1` domains `understood`, `16` paginated `ghidra_decompile` calls, `143` agentic tool calls), fast single-pass v3 publish (`publish_seconds=198s`, **`re_share_pct=92.7%`**, `17/17` Master v3 + `13/13` Technical v3 sections `ok=True`), `rule.yar` compiles and matches in both `yara` and `yara-x`, and React Console passes Desktop + Mobile Playwright E2E with `0` console/page errors.
+RevAI `v1.1.0` (WinRE `v1.1.0` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`), and its preflight smoke + `verify_pipeline.py` (**12/12 checks**) pass cleanly.
+The authoritative test suite on the reference REMnux VM reports **1,675 passed, 8 skipped** (0 failures; `/opt/scripts` flat layout: **1,672 passed, 11 skipped**), and `verify-release.sh` passes cleanly.
+Live Stage 3 E2E (`s03.exe` / `8263fcdd1fd7…`, PE32 `e_lfanew=0x200`): full RE spine (`re_seconds=2,010.6s`, `9/9` `REVAI_DOMAIN_GRAPH=1` domains substantive — `7 understood`, `2 partial`, `0` missing/failed, `25` `ghidra_decompile` calls across `15` unique VAs, `156` successful tool calls, `winre_dynamic` correlated `run_id=8ec56428…`), fast single-pass v3 publish (`publish_seconds=174.3s`, **`re_share_pct=92.02%`**, `13/13` Technical v3 sections `ok=True`), `RE-3` sandboxed decoder verifier + `RE-4` WinRE dump/leads feedback loop (`c2=7`, `decoded=8`, `apis=8`), `R2` L2/L3 steering UI, `R3` `RC-46` 4-stage Closure Review in `/api/quality/<sha>` + Console Review tab, `rule.yar` compiles and matches in `yara`, and React Console passes Desktop + Mobile Playwright E2E with `0` console/page/HTTP errors.
 
 Validated live across:
 - **S1 (`331bcdf17104`) 8-sample campaign & 4-mode matrix:** Mode (a) RevAI Agentic + WinRE, Mode (b) RevAI Scripted + WinRE (**0.47% violation rate**, 7 / 1,491 claims), Mode (c) Standalone WinRE Dynamic (**0%**, `all_green: true`), and Mode (d) Standalone WinRE Agentic-DBG (**0%**, `all_green: true`).

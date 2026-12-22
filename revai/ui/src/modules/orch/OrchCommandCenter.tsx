@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { attestWinre, orchTrace, runWinre } from '../../api/client'
 import { STAGE_LABELS, STAGE_ORDER } from '../../api/schema'
 import { Badge, Button, EmptyState, Icon, Kpi, Panel, SourceBadge } from '../../ds'
@@ -393,6 +394,14 @@ export default function OrchCommandCenter() {
           >
             {winreBusy ? 'winre…' : 'Run WinRE'}
           </Button>
+          <Link
+            to="../../steering"
+            relative="path"
+            style={{ marginLeft: 'var(--sp-2)', marginRight: 'var(--sp-2)', fontSize: 'var(--tx-xs)' }}
+            title="Open L2 mid-run steering directives and L3 steering history"
+          >
+            {live?.running ? 'L2 Steer live →' : 'Steering →'}
+          </Link>
           <Button size="sm" tone="ghost" icon={<Icon.refresh size={12} />} onClick={() => void refreshLive()}>
             Refresh
           </Button>

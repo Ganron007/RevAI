@@ -662,7 +662,8 @@ def _unpacked_image_context(findings: dict) -> str:
         return ""
     up = findings.get("unpack_pass") or {}
     upx = findings.get("checklist_upx_unpack") or {}
-    if not (up.get("ok") or upx.get("upx_ok")):
+    winre_dumps = findings.get("winre_unpacked_dumps") or []
+    if not (up.get("ok") or upx.get("upx_ok") or winre_dumps):
         return ""
 
     lines = ["## UNPACKED IMAGE (authoritative for behaviour)",
@@ -684,6 +685,11 @@ def _unpacked_image_context(findings: dict) -> str:
                 lines.append(f"Unpacked {key}: {str(v)[:600]}")
     if upx.get("upx_ok"):
         lines.append(f"UPX unpack: succeeded ({str(upx.get('sample'))[-60:]})")
+    if winre_dumps:
+        lines.append("WinRE unpacked dumps (RE-4 primary image): " + ", ".join(
+            f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
+            for d in winre_dumps[:6] if isinstance(d, dict)
+        ))
     lines += ["",
               "Reason over BOTH images. When you cite a finding, say which image "
               "it came from (\"unpacked:\" or \"packed stub:\"). A capability "
@@ -896,6 +902,20 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
 
     budget = dg.domain_step_budget()
     limit = _domain_recursion_limit(budget)
+    # RE-4: hydrate winre_runtime_leads + winre_unpacked_dumps from disk if
+    # run_winre_dynamic already ingested a correlated pack for this case.
+    try:
+        _cdir_init = _case_dir_for(sha)
+        _leads_file = (_cdir_init / "winre_runtime_leads.json") if _cdir_init is not None else None
+        if _leads_file is not None and _leads_file.is_file():
+            _loaded_leads = json.loads(_leads_file.read_text(encoding="utf-8"))
+            if isinstance(_loaded_leads, dict):
+                findings.setdefault("winre_runtime_leads", _loaded_leads)
+                _dumps = _loaded_leads.get("staged_dumps") or _loaded_leads.get("unpacked_dumps") or []
+                if _dumps:
+                    findings.setdefault("winre_unpacked_dumps", _dumps)
+    except Exception:
+        pass
     # #58: on a packed sample the domains used to reason over the stub. Give
     # every node the unpacked image so a capability hidden by the packer is not
     # reported as absent.
@@ -946,10 +966,24 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             if (registry is not None and getattr(registry, "tools", None))
             else lc_tools
         )
+        _leads_ctx = ""
+        try:
+            from winre_runner import format_runtime_leads_prompt_block
+            _leads_raw = findings.get("winre_runtime_leads")
+            if not _leads_raw:
+                _cdir = _case_dir_for(sha)
+                if _cdir is not None and (_cdir / "winre_runtime_leads.json").is_file():
+                    _leads_raw = json.loads((_cdir / "winre_runtime_leads.json").read_text(encoding="utf-8"))
+            _block = format_runtime_leads_prompt_block(_leads_raw, domain=key)
+            if _block:
+                _leads_ctx = _block + "\n\n"
+        except Exception:
+            _leads_ctx = ""
         _prompt = (
             f"{domain_sys_prompt}\n\n"
             f"{_unpack_ctx}"
             f"{_steer_ctx}"
+            f"{_leads_ctx}"
             f"{prior_ctx}"
             f"## Domain under investigation: {domain['title']}\n\n"
             f"{domain['question']}\n\n"

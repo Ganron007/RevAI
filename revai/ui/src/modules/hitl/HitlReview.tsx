@@ -1,14 +1,34 @@
 import { useCallback, useEffect, useState } from 'react'
-import { getHitlPending, hitlApprove, hitlReject } from '../../api/client'
+import { getHitlPending, getQuality, hitlApprove, hitlReject } from '../../api/client'
 import type { HitlPending } from '../../api/types'
 import { Badge, Button, ConfBar, EmptyState, ErrorBanner, Icon, NoteBanner, Panel, Toolbar } from '../../ds'
 import { useCase } from '../../pages/caseContext'
+
+type ClosureFinding = {
+  id: string
+  stage: string
+  severity: string
+  summary: string
+  disposition: string
+}
+
+type ClosureReview = {
+  schema?: string
+  closure_status?: string
+  closed?: boolean
+  total?: number
+  unresolved_count?: number
+  stages?: Record<string, { ok?: boolean }>
+  findings?: ClosureFinding[]
+  error?: string
+}
 
 const CRITICAL_TAGS = /\b(critical|destructive|exfil|ransom|wipe|inject)\b/i
 
 export default function HitlReview() {
   const { sha, refreshHitl, mode: runMode } = useCase()
   const [data, setData] = useState<HitlPending | null>(null)
+  const [closure, setClosure] = useState<ClosureReview | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -18,6 +38,13 @@ export default function HitlReview() {
     try {
       setData(await getHitlPending(sha, runMode))
       await refreshHitl?.()
+      try {
+        const q = await getQuality(sha, runMode)
+        const cr = q?.closure_review
+        setClosure(cr && typeof cr === 'object' ? (cr as ClosureReview) : null)
+      } catch {
+        setClosure(null)
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     }
@@ -89,6 +116,62 @@ export default function HitlReview() {
           </table>
         </div>
       )}
+
+      {closure ? (
+        <Panel title="Closure review (RC-46)" style={{ marginTop: 'var(--sp-4)' }}>
+          {closure.error ? (
+            <ErrorBanner>{closure.error}</ErrorBanner>
+          ) : (
+            <>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+                <Badge tone={closure.closed ? 'ok' : 'warn'}>
+                  {closure.closure_status ?? (closure.closed ? 'closed' : 'open')}
+                </Badge>
+                {(['gather', 'define', 'address', 'check'] as const).map((st) => (
+                  <Badge key={st} tone={closure.stages?.[st]?.ok ? 'ok' : 'default'}>
+                    {st}
+                  </Badge>
+                ))}
+                <span className="muted" style={{ fontSize: 'var(--tx-xs)' }}>
+                  {closure.total ?? 0} findings · {closure.unresolved_count ?? 0} unresolved
+                </span>
+              </div>
+              {closure.findings && closure.findings.length > 0 ? (
+                <div className="table-wrap">
+                  <table className="dt">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>Stage</th>
+                        <th>Severity</th>
+                        <th>Disposition</th>
+                        <th>Summary</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {closure.findings.map((f) => (
+                        <tr key={f.id}>
+                          <td className="mono">{f.id}</td>
+                          <td>{f.stage}</td>
+                          <td>{f.severity}</td>
+                          <td>
+                            <Badge tone={f.disposition === 'revise' ? 'danger' : 'default'}>
+                              {f.disposition}
+                            </Badge>
+                          </td>
+                          <td>{f.summary}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <EmptyState title="Closure review clean" detail="No open audit findings require disposition." />
+              )}
+            </>
+          )}
+        </Panel>
+      ) : null}
     </div>
   )
 }

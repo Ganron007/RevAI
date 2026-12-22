@@ -77,6 +77,51 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
+def index_unpacked_dump_with_ghidra(
+    sha: str,
+    dump_path: Path,
+    *,
+    target_gpr_root: Path | None = None,
+) -> dict:
+    """Index a staged WinRE unpacked PE dump into Ghidra headless SQL (RE-4)."""
+    dump = Path(dump_path)
+    if not dump.is_file():
+        return {"ok": False, "reason": "dump_missing", "dump_path": str(dump)}
+    dump_sha = sha256_of(dump)
+    session_id = f"ghidra-unpacked-{sha[:12]}-{dump_sha[:12]}"
+    if not ANALYZE_HEADLESS.is_file():
+        return {
+            "ok": False,
+            "reason": "ghidra_headless_unavailable",
+            "dump_path": str(dump),
+            "sha256": dump_sha,
+            "session_id": session_id,
+        }
+    gpr_dir = Path(target_gpr_root) if target_gpr_root else GPR_ROOT
+    gpr_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(ANALYZE_HEADLESS), str(gpr_dir), session_id,
+        "-import", str(dump), "-overwrite",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "dump_path": str(dump),
+            "sha256": dump_sha,
+            "session_id": session_id,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "dump_path": str(dump),
+            "sha256": dump_sha,
+            "session_id": session_id,
+        }
+
+
 def _find_doc_triage_script() -> Path | None:
     here = Path(__file__).resolve().parent
     for cand in (

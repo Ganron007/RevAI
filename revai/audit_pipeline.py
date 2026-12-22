@@ -1779,6 +1779,28 @@ def main():
     # assembly, L3 LLM interpretation, L4 gates, L5 report authorship.
     report["layer_attribution"] = _attributate_layers(report)
 
+    # RC-46 4-stage closure review (gather -> define -> address -> check)
+    # complements the deterministic audit without altering its gate semantics.
+    try:
+        from closure_review import build_closure_review, write_closure_review  # type: ignore
+        closure = build_closure_review(log, audit_report=report)
+        closure_path = write_closure_review(log, closure)
+        report["closure_review"] = {
+            "schema": closure.get("schema"),
+            "artifact": str(closure_path),
+            "closure_status": closure.get("closure_status"),
+            "closed": closure.get("closed"),
+            "total": closure.get("total"),
+            "counts": closure.get("counts"),
+            "unresolved_count": closure.get("unresolved_count"),
+            "stages": closure.get("stages"),
+        }
+    except Exception as exc:
+        report["closure_review"] = {
+            "schema": "revai-closure-review/v1",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
     # Always pack showcase evidence (public audit / RevAI showcase)
     showcase_dir = pack_showcase(sha, report)
     report["showcase_dir"] = str(showcase_dir)

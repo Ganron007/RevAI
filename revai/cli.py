@@ -217,7 +217,7 @@ def _revai_version() -> str:
             from revai import __version__
             return __version__
         except ImportError:
-            return "1.0.0"
+            return "1.1.0"
 
 
 def main(argv: list[str] | None = None) -> int:

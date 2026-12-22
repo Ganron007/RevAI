@@ -29,6 +29,7 @@ LOGS_DIR = Path("/opt/samples/logs")
 SCRIPTS_DIR = Path("/opt/scripts")
 sys.path.insert(0, str(SCRIPTS_DIR))
 from v2_lib import case_dir, winre_dynamic_status  # noqa: E402
+from steering import effective_steering_note  # noqa: E402
 from steering_history import (  # noqa: E402
     append_steering_note,
     latest_steering_note,
@@ -952,6 +953,7 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
         ("unpack_pass", "REVAI_ENABLE_UNPACK_PASS"),
         ("deobfuscation_pass", "ENABLE_DEOBFUSCATION_PASS"),
         ("artifact_gen", "REVAI_ENABLE_ARTIFACT_GEN"),
+        ("decoder_verify", "REVAI_ENABLE_DECODER_VERIFY"),
         ("behavioural_model", "REVAI_ENABLE_BEHAVIOURAL_MODEL"),
         ("domain_graph", "REVAI_DOMAIN_GRAPH"),
         ("deep_dive_graph", "REVAI_DEEP_DIVE_GRAPH"),
@@ -1467,6 +1469,7 @@ _RUN_CONFIG_KEYS = (
     "budget_warnings", "redundant_nudge", "hallucination_check",
     "failure_taxonomy", "agentic_recovery",
     "emulation_oracle", "unpack_pass", "deobfuscation_pass", "artifact_gen",
+    "decoder_verify",
     "recovery_max_funcs", "recovery_tier_cap",
     "winre_dynamic", "winre_logs", "winre_run",
     # Both were CLI-only: read by the pipeline but absent from every persisted
@@ -1621,15 +1624,16 @@ def api_run(sha, stage):
 
 @app.route("/api/steer/<sha>", methods=["GET", "POST"])
 def api_steer(sha):
-    """L3 post-hoc steering: read or record analyst direction on a case.
+    """L2 mid-run and L3 post-hoc steering: read or record analyst direction.
 
-    GET returns the recorded history so the UI can show what has been steered.
-    POST appends a note for the NEXT stage run to consume as L1 direction.
+    GET returns the recorded history, latest note, and merged effective note.
+    POST appends a note (level: L2-mid-run or L3-post-hoc) for the active or
+    next stage run to consume via effective_steering_note().
 
     A note is context. It reaches the analysis through the same
-    load_steering_notes() path a pre-run note uses, so there is one
-    implementation of "what direction was given" and it cannot differ between
-    "before the first run" and "after it". It cannot set a verdict.
+    load_steering_notes() / effective_steering_note() path a pre-run note uses,
+    so there is one implementation of "what direction was given" and it cannot
+    differ between "before the first run" and "after it". It cannot set a verdict.
     """
     sha = require_sha(sha)
     if not sha:
@@ -1646,18 +1650,33 @@ def api_steer(sha):
     # get_stage_env already computes the mode a stage would run with; reuse that
     # instead of re-deriving it here, so the two cannot drift again.
     case = case_dir(sha, mode=run_mode_for(sha))
+    allowed_levels = ("L2-mid-run", "L3-post-hoc")
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
         note = str(body.get("note") or "").strip()
-        level = str(body.get("level") or "L3-post-hoc")
+        level = str(body.get("level") or "L3-post-hoc").strip()
+        if level not in allowed_levels:
+            return jsonify({"error": f"invalid steering level: {level}"}), 400
         try:
             record = append_steering_note(case, note, level)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        return jsonify({"ok": True, "record": record,
-                        "history": read_steering_history(case)}), 201
-    return jsonify({"sha": sha, "history": read_steering_history(case),
-                    "latest": latest_steering_note(case)})
+        return jsonify({
+            "ok": True,
+            "sha": sha,
+            "record": record,
+            "history": read_steering_history(case),
+            "latest": latest_steering_note(case),
+            "effective": effective_steering_note(case),
+            "levels": list(allowed_levels),
+        }), 201
+    return jsonify({
+        "sha": sha,
+        "history": read_steering_history(case),
+        "latest": latest_steering_note(case),
+        "effective": effective_steering_note(case),
+        "levels": list(allowed_levels),
+    })
 
 
 @app.route("/api/run_all/<sha>", methods=["POST"])
@@ -3169,6 +3188,11 @@ def api_quality(sha):
     q["deep_checklist_ok"] = deep.get("checklist_ok")
     q["deep_sql_deep_ok"] = deep.get("sql_deep_ok")
     q["deep_tool_calls"] = deep.get("successful_tool_calls")
+    try:
+        from closure_review import build_closure_review
+        q["closure_review"] = build_closure_review(case_dir(sha, mode))
+    except Exception as e:
+        q["closure_review"] = {"schema": "revai-closure-review/v1", "error": str(e)}
     return jsonify(q)
 
 

@@ -141,3 +141,19 @@ status lives in [`../FEATURES.md`](../FEATURES.md).
 ### Sample pool
 
 150 InTheWild samples (50 small/mid/large) staged on the VM: see [`pool/`](pool/).
+
+## External Evidence & Large-Artifact Policy
+
+Large unpacked binary dumps are retained in git only where historically required
+for existing case-study reproducibility checks; **new** binary dumps larger than
+10 MB must be stored externally (or tracked via Git LFS) and referenced by
+SHA-256 manifest entry rather than committed as raw blobs.
+
+- **Current grandfathered blob:**
+  `docs/case-studies/agentic/pool-large-hive/evidence/unpack/unpacked_2026-07-03_52e3a64ea0a04ce87227ea213caa2371_hive`
+  (49,283,464 bytes / ~47 MB). It remains in place so published case-study links
+  and integrity tests continue to pass without history rewrites.
+- **Migration policy:** When moving this or future >10 MB artifacts to Git LFS
+  or external object storage (S3/MinIO/release assets), record the object URI,
+  byte length, and SHA-256 digest in the case's `evidence/RAW-EVIDENCE.md` so
+  auditors can verify exact provenance before replaying tests.

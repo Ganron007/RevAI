@@ -70,6 +70,7 @@ REPORT_INPUT_ARTIFACTS = (
     "agentic_recovery/recovered-symbols.json",
     "artifact_gen/artifact-gen.json",
     "behavioural_model.json",
+    "verified_decodings.json",
     "intake-validation.json",
     "malcat-triage.json",
 )
@@ -92,6 +93,7 @@ REPORT_SOURCE_EVIDENCE_ARTIFACTS = (
     "agentic_recovery/recovered-symbols.json",
     "artifact_gen/artifact-gen.json",
     "behavioural_model.json",
+    "verified_decodings.json",
     "intake-validation.json",
     "malcat-triage.json",
 )
@@ -11185,6 +11187,25 @@ def build_section_row_manifest(sha: str, section: str,
             blocks.append(f"**{label}** — `{rel}` at `{array_path}`:")
             blocks.extend(lines)
             blocks.append("")
+    # RE-3: append deterministically verified decoder outputs to the closed row manifest
+    # (zero resolver aliases added to _SOURCE_ALIASES / _SOURCE_ARTIFACTS).
+    _vdec_path = root / "verified_decodings.json"
+    if _vdec_path.is_file():
+        try:
+            _vdec_doc = json.loads(_vdec_path.read_text(encoding="utf-8", errors="replace"))
+            from report_manifest import verified_decodings_manifest_entries
+            _vdec_entries = verified_decodings_manifest_entries(_vdec_doc)
+            if _vdec_entries:
+                _vdec_lines = [
+                    f"- [`{e['row_or_rule']}`] {e['value']} (alg={e.get('algorithm')}, va={e.get('source_va')})"
+                    for e in _vdec_entries[:20]
+                ]
+                blocks.append("**Verified decodings (RE-3)** — `verified_decodings.json` at `$.decoded_outputs`:")
+                blocks.extend(_vdec_lines)
+                blocks.append("")
+                total += len(_vdec_lines)
+        except Exception:
+            pass
     if not blocks:
         _warn_absent_row_sources(root, canonical_section, sources)
         return ""

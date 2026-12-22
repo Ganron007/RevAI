@@ -49,6 +49,27 @@ def find_out_of_manifest_locators(markdown: str, allowed_locators: set[str]) -> 
     return sorted(invalid)
 
 
+def verified_decodings_manifest_entries(verified_doc: dict | None) -> list[dict]:
+    """Return closed row-manifest entries for deterministically verified decodings (RE-3)."""
+    if not isinstance(verified_doc, dict) or not verified_doc.get("verified"):
+        return []
+    outputs = verified_doc.get("decoded_outputs") or []
+    entries: list[dict] = []
+    for idx, val in enumerate(outputs):
+        text = str(val).strip()
+        if not text:
+            continue
+        entries.append({
+            "source": "decoder_verify",
+            "query_or_table": "verified_decodings.json",
+            "row_or_rule": f"$.decoded_outputs[{idx}]",
+            "value": text,
+            "algorithm": verified_doc.get("algorithm"),
+            "source_va": verified_doc.get("source_va"),
+        })
+    return entries
+
+
 __all__ = [
     "SECTION_ROW_SOURCES",
     "UPX_SECTION_ROW_SOURCES",
@@ -60,4 +81,5 @@ __all__ = [
     "CLOSED_CITATION_RULE",
     "extract_manifest_locators",
     "find_out_of_manifest_locators",
+    "verified_decodings_manifest_entries",
 ]
