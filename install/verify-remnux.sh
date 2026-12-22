@@ -68,11 +68,11 @@ else
 fi
 
 echo ""
-echo "--- Malcat (optional — pipeline runs with --skip-malcat) ---"
+echo "--- Malcat (optional commercial — pipeline uses capa/FLOSS fallback when absent) ---"
 if [[ -f /opt/malcat/bin/malcat.mcp.py ]]; then
   ok "Malcat MCP at /opt/malcat/bin/malcat.mcp.py"
 else
-  warn "Malcat not installed — pipeline runs with --skip-malcat (see docs/PREREQUISITES.md)"
+  warn "Malcat not installed (optional commercial) — pipeline runs with --skip-malcat (see docs/PREREQUISITES.md)"
 fi
 
 echo ""
@@ -239,12 +239,17 @@ echo "--- Core import sanity ---"
 if python3 - <<'PY'
 import sys
 sys.path.insert(0, "/opt/scripts")
+import app  # noqa: F401  # registers all routes/ Blueprints
 import v2_lib  # noqa: F401
+import core.tool_manifest  # noqa: F401
+import quality.gates  # noqa: F401
 import report_quality  # noqa: F401
+import stage_orchestrator  # noqa: F401
+import section_publisher  # noqa: F401
 print("core_imports_ok")
 PY
 then
-  ok "core modules import"
+  ok "core modules import (including app Blueprints, core, quality, orchestrator, publisher)"
 else
   fail "core module import check failed"
 fi

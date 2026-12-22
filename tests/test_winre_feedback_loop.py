@@ -136,3 +136,15 @@ def test_stage_orchestrator_uses_winre_runner_settings_and_logs_feedback():
     assert "load_config as _winre_cfg" not in src
     assert "settings as _winre_settings" in src
     assert '"feedback_ingestion": out.get("feedback_ingestion")' in src
+
+
+def test_stage_orchestrator_ingests_correlated_pack_even_when_winre_rc_nonzero():
+    """Regression: WinRE rc=1 from claim-review tail must not block RE-4 lead ingestion."""
+    from _layout import source
+    src = source("revai/stage_orchestrator.py")
+    assert "out.get(\"pack_present\")" in src
+    # Ensure the gate no longer requires out.get("ok") before ingesting a correlated pack.
+    idx = src.index("# RE-4: ingest run-ID-correlated")
+    block = src[idx:idx + 600]
+    assert 'out.get("ok")' not in block
+    assert 'pack_correlation' in block

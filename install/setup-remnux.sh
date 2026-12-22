@@ -4,10 +4,23 @@
 #
 # Usage:
 #   sudo ./install/setup-remnux.sh
+#   sudo ./install/setup-remnux.sh --non-interactive   # skip prompts (or --yes / REVAI_NON_INTERACTIVE=1)
 #
 # See docs/PREREQUISITES.md for Malcat (vendor) and Ghidra expectations.
 
 set -euo pipefail
+
+NON_INTERACTIVE="${REVAI_NON_INTERACTIVE:-0}"
+for _arg in "$@"; do
+  case "$_arg" in
+    --non-interactive|--yes|-y) NON_INTERACTIVE=1 ;;
+    --help|-h)
+      echo "Usage: sudo $0 [--non-interactive|--yes|-y]"
+      echo "Env: REVAI_NON_INTERACTIVE=1 REVAI_WITH_WINRE=1 REVAI_IDA_DIR=/opt/ida REVAI_MALCAT_DIR=/opt/malcat"
+      exit 0
+      ;;
+  esac
+done
 
 if [[ -t 1 ]]; then
   RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
@@ -21,6 +34,95 @@ hdr()  { echo -e "\n${YELLOW}=== $1 ===${NC}"; }
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR:-/opt/ghidra}"
+IDA_DIR="${REVAI_IDA_DIR:-/opt/ida}"
+MALCAT_DIR="${REVAI_MALCAT_DIR:-/opt/malcat}"
+WINRE_DIR="${REVAI_WINRE_DIR:-/opt/winre}"
+WITH_WINRE="${REVAI_WITH_WINRE:-0}"
+
+# =========================================================================
+hdr "Tool & Companion Inventory"
+# =========================================================================
+_inv_line() {
+  local label="$1" status="$2"
+  printf "  %-28s %s\n" "$label" "$status"
+}
+_has_ghidra="MISSING (will install/normalize)"
+if [[ -x "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" || -x /opt/ghidra/support/analyzeHeadless ]]; then
+  _has_ghidra="PRESENT"
+fi
+_inv_line "Ghidra (primary free)" "$_has_ghidra"
+for _cmd in python3 radare2 yara tshark tcpdump node npm pipx ghidrasql; do
+  if command -v "$_cmd" >/dev/null 2>&1; then _inv_line "$_cmd (free)" "PRESENT"
+  else _inv_line "$_cmd (free)" "MISSING (will install/attempt)"
+  fi
+done
+if [[ -x /home/remnux/.local/share/pipx/venvs/angr/bin/python ]]; then _inv_line "angr pipx venv (free)" "PRESENT"
+else _inv_line "angr pipx venv (free)" "MISSING (will attempt)"
+fi
+if [[ -x /opt/goresym/GoReSym ]]; then _inv_line "GoReSym (free)" "PRESENT"
+else _inv_line "GoReSym (free)" "MISSING (soft-fail install)"
+fi
+if [[ -f /opt/rift/rift_cli.py ]]; then _inv_line "RIFT (free)" "PRESENT"
+else _inv_line "RIFT (free)" "MISSING (soft-fail install)"
+fi
+if [[ -f /opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts/FindCrypt.java ]]; then _inv_line "FindCrypt (free)" "PRESENT"
+else _inv_line "FindCrypt (free)" "MISSING (soft-fail install)"
+fi
+if [[ -d /opt/capa-rules ]]; then _inv_line "capa-rules (free)" "PRESENT"
+else _inv_line "capa-rules (free)" "MISSING (will clone)"
+fi
+
+echo ""
+echo "  Optional commercial tools (Ghidra-primary works fully without them):"
+if [[ -d "$IDA_DIR" ]]; then
+  _inv_line "IDA Pro (commercial)" "PRESENT ($IDA_DIR)"
+elif [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  read -r -p "  IDA Pro not found at $IDA_DIR. Enter custom IDA dir (or press Enter to skip): " _ida_in || true
+  if [[ -n "${_ida_in:-}" && -d "$_ida_in" ]]; then
+    IDA_DIR="$_ida_in"
+    _inv_line "IDA Pro (commercial)" "PRESENT ($IDA_DIR)"
+  else
+    [[ -n "${_ida_in:-}" ]] && warn "Custom IDA dir not found: $_ida_in — skipping"
+    _inv_line "IDA Pro (commercial)" "SKIPPED (Ghidra-primary)"
+  fi
+else
+  _inv_line "IDA Pro (commercial)" "ABSENT (skipping idasql; Ghidra-primary)"
+fi
+INSTALL_IDASQL=0
+[[ -d "$IDA_DIR" ]] && INSTALL_IDASQL=1
+
+if [[ -f "$MALCAT_DIR/bin/malcat.mcp.py" || -f "$REPO_ROOT/internal/malcat.zip" ]]; then
+  _inv_line "Malcat (commercial)" "PRESENT ($MALCAT_DIR)"
+elif [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  read -r -p "  Malcat not found at $MALCAT_DIR. Enter custom Malcat dir (or press Enter to skip): " _mc_in || true
+  if [[ -n "${_mc_in:-}" && -f "$_mc_in/bin/malcat.mcp.py" ]]; then
+    MALCAT_DIR="$_mc_in"
+    _inv_line "Malcat (commercial)" "PRESENT ($MALCAT_DIR)"
+  else
+    [[ -n "${_mc_in:-}" ]] && warn "malcat.mcp.py not found under $_mc_in/bin — skipping"
+    _inv_line "Malcat (commercial)" "SKIPPED (capa/FLOSS fallback)"
+  fi
+else
+  _inv_line "Malcat (commercial)" "ABSENT (skipping; capa/FLOSS fallback)"
+fi
+INSTALL_MALCAT=0
+[[ -f "$MALCAT_DIR/bin/malcat.mcp.py" || -f "$REPO_ROOT/internal/malcat.zip" ]] && INSTALL_MALCAT=1
+
+echo ""
+if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+  _inv_line "WinRE companion (optional)" "PRESENT ($WINRE_DIR)"
+elif [[ "$WITH_WINRE" == "1" || -f "$REPO_ROOT/internal/winre.zip" ]]; then
+  WITH_WINRE=1
+  _inv_line "WinRE companion (optional)" "ENABLED ($WINRE_DIR)"
+elif [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  read -r -p "  Enable optional WinRE dynamic companion (installs control plane at $WINRE_DIR)? [y/N]: " _w_in || true
+  case "${_w_in:-}" in
+    [Yy]|[Yy][Ee][Ss]) WITH_WINRE=1; _inv_line "WinRE companion (optional)" "ENABLED" ;;
+    *) WITH_WINRE=0; _inv_line "WinRE companion (optional)" "SKIPPED (static-only)" ;;
+  esac
+else
+  _inv_line "WinRE companion (optional)" "SKIPPED (pass REVAI_WITH_WINRE=1 to enable)"
+fi
 
 # =========================================================================
 hdr "Step 1/13 — apt packages"
@@ -373,13 +475,13 @@ hdr "Step 10/13 — IDA Pro (optional): idasql CLI + plugin"
 # (github.com/allthingsida/idasql), Human-Origin Source License v1.0.
 # The pipeline uses the CLI alongside ghidrasql; absence is a documented
 # soft-fail (Ghidra SQL only).
-if [[ ! -d /opt/ida ]]; then
+if [[ "$INSTALL_IDASQL" != "1" || ! -d "$IDA_DIR" ]]; then
   ok "IDA Pro not installed — Ghidra SQL only (documented soft-fail)"
 elif command -v idasql >/dev/null 2>&1; then
   ok "idasql already installed: $(command -v idasql)"
 else
   _ida_ver=""
-  for _f in /opt/ida/Uninstall*Professional*.desktop; do
+  for _f in "$IDA_DIR"/Uninstall*Professional*.desktop; do
     if [[ -e "$_f" ]]; then
       _ida_ver="${_f##*Professional }"
       _ida_ver="${_ida_ver%.desktop}"
@@ -403,23 +505,23 @@ else
     if [[ -n "$_cli" ]]; then
       # The CLI has RUNPATH $ORIGIN and NEEDS libida.so/libidalib.so — keep the
       # real binary next to the IDA install and expose it on PATH via symlink.
-      install -m 0755 "$_cli" /opt/ida/idasql
-      ln -sfn /opt/ida/idasql /usr/local/bin/idasql
+      install -m 0755 "$_cli" "$IDA_DIR/idasql"
+      ln -sfn "$IDA_DIR/idasql" /usr/local/bin/idasql
       if idasql --version >/dev/null 2>&1; then
-        ok "idasql CLI installed (/usr/local/bin/idasql -> /opt/ida/idasql, ${_tag})"
+        ok "idasql CLI installed (/usr/local/bin/idasql -> $IDA_DIR/idasql, ${_tag})"
       else
-        warn "idasql installed but 'idasql --version' failed — check libida.so in /opt/ida"
+        warn "idasql installed but 'idasql --version' failed — check libida.so in $IDA_DIR"
       fi
     else
       warn "idasql CLI not found in the archive — install manually (docs/PREREQUISITES.md)"
     fi
-    if [[ -d /opt/ida/plugins ]]; then
+    if [[ -d "$IDA_DIR/plugins" ]]; then
       _plug="$(find "$_tmp/x" -type f -path '*linux-x86_64/plugin/idasql.so' -print -quit 2>/dev/null || true)"
       _pj="$(find "$_tmp/x" -type f -path '*linux-x86_64/plugin/ida-plugin.json' -print -quit 2>/dev/null || true)"
       if [[ -n "$_plug" ]]; then
-        cp "$_plug" /opt/ida/plugins/
-        if [[ -n "$_pj" ]]; then cp "$_pj" /opt/ida/plugins/; fi
-        ok "idasql IDA plugin installed to /opt/ida/plugins/"
+        cp "$_plug" "$IDA_DIR/plugins/"
+        if [[ -n "$_pj" ]]; then cp "$_pj" "$IDA_DIR/plugins/"; fi
+        ok "idasql IDA plugin installed to $IDA_DIR/plugins/"
       fi
     fi
   else
@@ -437,10 +539,9 @@ hdr "Step 11/13 — Dynamic companion (WinRE — OPTIONAL, soft-fail)"
 # here with:
 #     REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh
 # or drop a WinRE archive at internal/winre.zip (air-gapped installs).
-WINRE_DIR="${REVAI_WINRE_DIR:-/opt/winre}"
 if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
   ok "WinRE present at $WINRE_DIR"
-elif [[ "${REVAI_WITH_WINRE:-0}" != "1" && ! -f "$REPO_ROOT/internal/winre.zip" ]]; then
+elif [[ "$WITH_WINRE" != "1" && ! -f "$REPO_ROOT/internal/winre.zip" ]]; then
   warn "WinRE not installed (optional) — static-only reports"
   warn "Enable dynamic analysis with: REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh"
 else
@@ -458,8 +559,17 @@ else
     # System-site-packages so WinRE reuses the RevAI-installed deps (pefile, ...).
     python3 -m venv --system-site-packages "$WINRE_DIR/venv" >/dev/null 2>&1 || true
     if [[ -x "$WINRE_DIR/venv/bin/pip" ]]; then
-      "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
-        langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
+      if [[ -f "$WINRE_DIR/requirements-host.txt" ]]; then
+        "$WINRE_DIR/venv/bin/pip" install -q -r "$WINRE_DIR/requirements-host.txt" >/dev/null 2>&1 \
+          || {
+            warn "WinRE requirements-host.txt install failed — retrying core agentic subset"
+            "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
+              langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
+          }
+      else
+        "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
+          langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
+      fi
     fi
     if [[ ! -f "$WINRE_DIR/.env" && -f "$WINRE_DIR/.env.template" ]]; then
       cp "$WINRE_DIR/.env.template" "$WINRE_DIR/.env"
@@ -505,44 +615,46 @@ hdr "Step 12/13 — Malcat (vendor — OPTIONAL, soft-fail)"
 # repo at internal/malcat.zip we auto-install it; otherwise we warn and
 # continue. Licensing is the user's responsibility (activate via the Malcat
 # GUI once after install).
-if [[ -f /opt/malcat/bin/malcat.mcp.py ]]; then
-  ok "Malcat present at /opt/malcat (native capa engine available)"
+if [[ "$INSTALL_MALCAT" != "1" && ! -f "$MALCAT_DIR/bin/malcat.mcp.py" && ! -f "$REPO_ROOT/internal/malcat.zip" ]]; then
+  ok "Malcat skipped (optional commercial tool — pipeline uses Mandiant capa + FLOSS + pe_imports fallback)"
+elif [[ -f "$MALCAT_DIR/bin/malcat.mcp.py" ]]; then
+  ok "Malcat present at $MALCAT_DIR (native capa engine available)"
   # Ensure python deps + module registration even for an existing install
   # (idempotent; a manually extracted package may lack either).
-  if [[ -f /opt/malcat/requirements.txt ]]; then
-    if pip install $PIP_FLAGS -q -r /opt/malcat/requirements.txt >/dev/null 2>&1; then
+  if [[ -f "$MALCAT_DIR/requirements.txt" ]]; then
+    if pip install $PIP_FLAGS -q -r "$MALCAT_DIR/requirements.txt" >/dev/null 2>&1; then
       ok "Malcat python deps present"
     else
-      warn "Malcat python deps install failed — check /opt/malcat/requirements.txt"
+      warn "Malcat python deps install failed — check $MALCAT_DIR/requirements.txt"
     fi
   fi
   if [[ -f /usr/lib/python3/dist-packages/malcat.pth ]]; then
     ok "Malcat module registered (malcat.pth)"
   else
-    echo "/opt/malcat/bin" > /usr/lib/python3/dist-packages/malcat.pth 2>/dev/null || true
+    echo "$MALCAT_DIR/bin" > /usr/lib/python3/dist-packages/malcat.pth 2>/dev/null || true
     ok "Malcat registered via malcat.pth"
   fi
   ok "Activate the Malcat license once via the GUI if not already done"
 elif [[ -f "$REPO_ROOT/internal/malcat.zip" ]]; then
   MALCAT_ZIP="$REPO_ROOT/internal/malcat.zip"
   warn "Malcat archive found ($MALCAT_ZIP) — installing (optional)..."
-  mkdir -p /opt/malcat
-  if unzip -o -q "$MALCAT_ZIP" -d /opt/malcat; then
-    chmod +x /opt/malcat/bin/malcat /opt/malcat/bin/*.py /opt/malcat/bin/*.so 2>/dev/null || true
-    pip install $PIP_FLAGS -r /opt/malcat/requirements.txt >/dev/null 2>&1 || true
+  mkdir -p "$MALCAT_DIR"
+  if unzip -o -q "$MALCAT_ZIP" -d "$MALCAT_DIR"; then
+    chmod +x "$MALCAT_DIR/bin/malcat" "$MALCAT_DIR/bin/"*.py "$MALCAT_DIR/bin/"*.so 2>/dev/null || true
+    pip install $PIP_FLAGS -r "$MALCAT_DIR/requirements.txt" >/dev/null 2>&1 || true
     if python3 - <<'PY' 2>/dev/null
-import importlib.util
+import importlib.util, sys
 sys.exit(0 if importlib.util.find_spec("malcat") else 1)
 PY
     then
       ok "Malcat python module importable (system path)"
     else
-      echo "/opt/malcat/bin" > /usr/lib/python3/dist-packages/malcat.pth 2>/dev/null || true
+      echo "$MALCAT_DIR/bin" > /usr/lib/python3/dist-packages/malcat.pth 2>/dev/null || true
       ok "Malcat registered via malcat.pth"
     fi
-    chown -R remnux:remnux /opt/malcat 2>/dev/null || true
-    ok "Malcat files installed to /opt/malcat — activate your license via the GUI"
-    ok "Verify: python3 /opt/malcat/bin/malcat.mcp.py --help"
+    chown -R remnux:remnux "$MALCAT_DIR" 2>/dev/null || true
+    ok "Malcat files installed to $MALCAT_DIR — activate your license via the GUI"
+    ok "Verify: python3 $MALCAT_DIR/bin/malcat.mcp.py --help"
   else
     warn "Malcat unzip failed — skipping (pipeline soft-fails without it)"
   fi
@@ -573,26 +685,49 @@ cat <<EOF
   SETUP COMPLETE — RevAI
 ============================================================
 
-Installed:
+Installed / Configured:
   - Ghidra + ghidrasql + CADRE PE Loader extension
   - LibGhidraHost patch (external symbols for VB6/packed PE)
   - Deobfuscation tools (z3 MBA, angr via pipx, force_pe_imports)
   - Extended tool stack: GoReSym, RIFT, FindCrypt (soft-fail)
   - capa rules + empty capa-signatures (standalone capa ready)
   - LLM stack (flask, langgraph, langchain-openai)
-  - idasql + IDA plugin (only when IDA Pro is installed)
-  - Malcat optional (pipeline degrades gracefully)
-  - WinRE dynamic companion optional (statics unchanged without it)
+  - idasql + IDA plugin: $([[ "$INSTALL_IDASQL" == "1" ]] && echo "enabled ($IDA_DIR)" || echo "skipped (Ghidra-primary)")
+  - Malcat (optional):   $([[ "$INSTALL_MALCAT" == "1" ]] && echo "enabled ($MALCAT_DIR)" || echo "skipped (capa/FLOSS fallback)")
+  - WinRE companion:     $([[ -f "$WINRE_DIR/winre/pipeline.py" ]] && echo "installed ($WINRE_DIR)" || echo "skipped (static-only)")
 
-Next:
+Launch guide:
   1. source \$HOME/.cadre-env   (or add to ~/.bashrc)
-  2. sudo mkdir -p /opt/revai/config && sudo cp config/llm.env.template /opt/revai/config/llm.env   # REQUIRED — fill API key
-  3. ./scripts/deploy.sh --restart
-  4. ./install/verify-remnux.sh
-  5. Open http://<host>:5000
-     - Dynamic analysis (optional): install WinRE with
-       REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh
-       then set the FlareVM address/key in Settings -> Dynamic analysis (WinRE)
-       (docs/WINRE-REMOTE.md has the full two-machine guide)
-
+  2. Configure LLM credentials (never commit):
+       sudo mkdir -p /opt/revai/config
+       sudo cp config/llm.env.template /opt/revai/config/llm.env
+       sudo chmod 600 /opt/revai/config/llm.env
+       sudo nano /opt/revai/config/llm.env
+  3. Deploy runtime + Console UI:
+       ./scripts/deploy.sh --restart
+  4. Verify deployment:
+       ./install/verify-remnux.sh
+  5. Open Console UI:
+       http://<host>:5000
 EOF
+if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+  cat <<'WINRE_NEXT'
+
+WinRE companion reminder (manual operator steps):
+  - Set up the FlareVM guest (WinRE install/setup-flarevm.ps1) and configure
+    FLARE_HOST / FLARE_USER / FLARE_SSH_KEY in /opt/winre/.env (chmod 600) or
+    via Console -> Settings -> Dynamic analysis (WinRE).
+  - Never put LLM keys on the FlareVM guest.
+  - ALWAYS revert FlareVM to its clean GOLD snapshot immediately after every
+    detonation/debugger run, then resync local patches and attest before the
+    next sample run (docs/WINRE-REMOTE.md).
+WINRE_NEXT
+else
+  cat <<'WINRE_OPT'
+
+Optional dynamic analysis:
+  REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh
+  (see docs/WINRE-REMOTE.md for the two-machine setup guide)
+WINRE_OPT
+fi
+echo ""

@@ -698,9 +698,11 @@ class StageRunner:
             }
         # RE-4: ingest run-ID-correlated unpacked dumps + runtime leads and
         # trigger Ghidra headless indexing on staged unpacked PEs.
+        # Gate on correlated pack presence (NOT WinRE's overall rc==0): WinRE
+        # often produces a complete, run-ID-matched dynamic pack (all_green=True)
+        # while exiting rc=1 solely on its own report claim-review tail.
         if (
-            out.get("ok")
-            and out.get("pack_present")
+            out.get("pack_present")
             and not (isinstance(out.get("pack_correlation"), dict) and out["pack_correlation"].get("ok") is False)
         ):
             try:

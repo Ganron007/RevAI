@@ -178,7 +178,7 @@ export default function SettingsPage() {
             </Field>
             <Field
               label="Thinking / reasoning"
-              hint="Agnes endpoint: use enabled or disabled; high, medium, and low all mean Thinking on. Other providers may support effort levels."
+              hint="Provider-specific: use a toggle (enabled/disabled) or an effort level (low/medium/high) per your provider documentation."
             >
               <Input
                 value={cfg.llm_reasoning || ''}

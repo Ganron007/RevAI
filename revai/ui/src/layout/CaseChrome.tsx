@@ -60,7 +60,11 @@ export default function CaseChrome({
         <span className="sha" data-tip={copied ? 'copied' : 'copy full sha256'} onClick={() => void copySha()}>
           {copied ? 'copied ✓' : `${sha.slice(0, 16)}…`}
         </span>
-        {sample?.family_guess && <Badge tone="accent">{sample.family_guess}</Badge>}
+        {sample?.family_guess && (
+          <span title={sample.family_guess} style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', verticalAlign: 'middle' }}>
+            <Badge tone="accent">{sample.family_guess}</Badge>
+          </span>
+        )}
         <Badge tone={verdictTone(sample?.verdict)}>
           {sample?.verdict || 'unknown'}
           {sample?.score != null ? ` ${sample.score}` : ''}
@@ -124,23 +128,6 @@ export default function CaseChrome({
               {m}
             </button>
           ))}
-          <button
-            className={`mode-tab${ctxMode === null ? ' active' : ''}`}
-            onClick={() => ctxSetMode!(null)}
-            title="legacy flat dir (pre-segregation)"
-            style={{
-              padding: '4px 10px',
-              borderRadius: 6,
-              border: ctxMode === null ? '1px solid var(--accent)' : '1px solid var(--line)',
-              background: ctxMode === null ? 'var(--accent-wash)' : 'var(--bg-2)',
-              color: ctxMode === null ? 'var(--accent-hi)' : 'var(--tx-1)',
-              fontWeight: ctxMode === null ? 600 : 400,
-              cursor: 'pointer',
-              fontSize: 12,
-            }}
-          >
-            legacy
-          </button>
         </div>
       )}
     </div>

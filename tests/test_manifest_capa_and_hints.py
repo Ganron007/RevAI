@@ -100,3 +100,11 @@ def test_scrub_preserves_nested_parens_in_source_citation(monkeypatch, tmp_path)
     out = repairs._strip_unverified_indicators(line, "a" * 64)
     assert "[redacted: not in evidence]" not in out
     assert "payload_feedback.tools.capa.top_rules[2]" in out
+
+
+def test_section_publisher_hints_exact_yara_and_malcat_yara_hits_paths():
+    src = _layout.resolve("revai/section_publisher.py").read_text(encoding="utf-8")
+    assert "$.yara.matches[i]" in src
+    assert "$.malcat.views.yara_hits[i]" in src
+    assert "$.deep_source" in src
+    assert src.count("$.malcat.views.yara_hits[i]") >= 2

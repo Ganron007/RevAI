@@ -27,9 +27,10 @@ RevAI deploys to a single REMnux VM. The `revai/` package is copied to `/opt/scr
    REVAI_LLM_PLANNER_MODEL=<tool-loop-model>
    REVAI_LLM_VERDICT_MODEL=<judgment-model>
    ```
-   On the Agnes endpoint, `enabled` turns Thinking on and `disabled` turns it
-   off. Its Chat Completions API does not define effort levels such as `high`
-   or `low`; those older values remain accepted as aliases for `enabled`.
+   Depending on your configured provider, `REVAI_LLM_REASONING` selects either
+   a toggle (`enabled`/`disabled`) or an effort level (`low`/`medium`/`high`).
+   Check your provider documentation and [`CONFIGURE.md`](CONFIGURE.md) for the
+   accepted values.
    Note: `REVAI_LLM_API_URL` is the **base URL** — the pipeline appends `/chat/completions` internally. Do not include the full endpoint path.
 
 See [`CONFIGURE.md`](CONFIGURE.md) for the full variable reference.

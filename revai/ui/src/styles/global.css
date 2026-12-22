@@ -891,15 +891,14 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 
 /* pipeline strip */
 .pipe-strip {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
   gap: var(--sp-2);
-  overflow-x: auto;
   padding-bottom: var(--sp-2);
   align-items: stretch;
 }
 .pstage {
-  flex: 1 1 0;
-  min-width: 128px;
+  min-width: 0;
   background: var(--bg-1);
   border: 1px solid var(--line);
   border-top: 2px solid var(--line-hi);
@@ -913,16 +912,6 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 .pstage-num { font-family: var(--font-mono); font-size: var(--tx-xs); color: var(--accent-hi); letter-spacing: 0.08em; }
 .pstage-label { font-weight: 600; color: var(--tx-0); font-size: var(--tx-base); margin: 4px 0 3px; }
 .pstage-desc { color: var(--tx-2); font-size: var(--tx-xs); line-height: 1.45; }
-.pstage:not(:last-child)::after {
-  content: '→';
-  position: absolute;
-  right: -13px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--tx-2);
-  z-index: 1;
-  font-size: 0.9rem;
-}
 .landing-section-label {
   display: flex;
   align-items: center;
@@ -978,3 +967,31 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 }
 p { color: var(--tx-1); line-height: 1.6; font-size: var(--tx-sm); margin: 0 0 var(--sp-2); }
 p strong { color: var(--tx-0); }
+
+/* ── Mobile / narrow viewport safety ────────────────────────────────── */
+@media (max-width: 720px) {
+  .topbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px 10px;
+  }
+  .topbar-nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .topbar-nav a { padding: 4px 8px; font-size: var(--tx-sm); white-space: nowrap; }
+  .topbar-right { gap: var(--sp-2); }
+  .palette-trigger { min-width: 0; width: auto; padding: 5px 8px; font-size: 0; }
+  .palette-trigger kbd { display: none; }
+  .landing-grid { grid-template-columns: 1fr !important; }
+  .landing-grid > *, .landing-inner { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .landing-inner { padding: var(--sp-4) 14px var(--sp-6); }
+  .landing-sub { max-width: 100%; }
+  .pipe-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .case-head .row1 { flex-wrap: wrap; }
+  .case-head h1 { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+}
