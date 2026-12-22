@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _layout import resolve  # noqa: E402
 
 def test_publishers_do_not_mutate_generated_claims():
-    for rel in ("revai/publish_report_v2.py", "revai/section_publisher.py"):
+    for rel in ("revai/section_publisher.py",):
         src = resolve(rel).read_text(encoding="utf-8", errors="replace")
         assert "scrub_report_indicators(" not in src, rel
         assert "repair_verdict_panel(" not in src, rel

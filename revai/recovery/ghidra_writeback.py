@@ -37,9 +37,9 @@ def _write_symbol_sidecar(sha256: str, records: list[dict]) -> Path | None:
 
 
 def _is_readonly_client(client: Any) -> bool:
-    """True when `client` enforces read-only SQL (GhidraSqlClient / McpGhidraClient)."""
+    """True when `client` enforces read-only SQL (GhidraSqlClient)."""
     cls_name = type(client).__name__
-    if cls_name in ("GhidraSqlClient", "McpGhidraClient"):
+    if cls_name == "GhidraSqlClient":
         return True
     inner = getattr(client, "_client", None)
     return inner is not None and type(inner).__name__ == "GhidraSqlClient"

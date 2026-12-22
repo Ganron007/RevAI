@@ -9,7 +9,16 @@ sections to provider stalls that ate both the first call and the RC-22 bounded
 retry; the bounded sweeper re-calls ONLY the lost groups once, in order.
 """
 import json
+import os
 import sys
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _v2_run_mode(monkeypatch):
+    monkeypatch.setenv('REVAI_RUN_MODE', 'agentic')
+
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -95,74 +104,4 @@ def test_the_hollow_panel_check_passes_after_the_fix(tmp_path):
     assert not after, [f.detail for f in after]
 
 
-# ------------------------------------------------------------------ sweeper
-def _fake_llm_with_stall(monkeypatch, fail_title: str, fail_times: int,
-                         calls: dict | None = None):
-    import publish_report_v2 as pub
-    seen = calls if calls is not None else {}
-
-    def fake(prompt, **kwargs):
-        head = prompt.split("Rules", 1)[0]
-        titles = [t for t in pub.TECHNICAL_REPORT_SECTIONS if f"- {t}" in head]
-        for t in titles:
-            seen[t] = seen.get(t, 0) + 1
-        if fail_title in titles and seen.get(fail_title, 0) <= fail_times:
-            raise RuntimeError("HTTP Error 500: Internal Server Error")
-        body = "\n\n".join(
-            f"## {t}\n\nGrounded analysis of {t.split('. ', 1)[-1]} explains "
-            "the observed artifact, its source and the limits of the finding. "
-            "The import table is small and the strings are listed in the "
-            "evidence appendix."
-            for t in titles)
-        return structured_tool_response(body), {"markdown": body}
-
-    monkeypatch.setattr(pub, "llm_report_structured", fake)
-    return seen
-
-
-def test_a_stall_lost_section_is_recovered_by_the_sweeper(monkeypatch):
-    import publish_report_v2 as pub
-    calls: dict[str, int] = {}
-    _fake_llm_with_stall(monkeypatch, "9. Detection Engineering",
-                         fail_times=2, calls=calls)
-    md, audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE", dynamic_status={})
-    assert "## 9. Detection Engineering" in md, errors
-    # Order is preserved: the recovered section sits between 8 and 10, not at
-    # the end where a naive append would leave it.
-    assert md.index("## 8. Indicators of Compromise")
-    assert md.index("## 9. Detection Engineering") \
-        < md.index("## 10. MITRE ATT&CK Mapping")
-    assert any(a.get("sweeper") for a in audits), audits
-    # Two failed attempts (first call + RC-22 retry) then one sweeper call.
-    assert calls.get("9. Detection Engineering") == 3, calls
-
-
-def test_a_section_the_sweeper_also_loses_stays_lost(monkeypatch):
-    import publish_report_v2 as pub
-    calls: dict[str, int] = {}
-    _fake_llm_with_stall(monkeypatch, "9. Detection Engineering",
-                         fail_times=99, calls=calls)
-    md, _audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE", dynamic_status={})
-    assert "## 9. Detection Engineering" not in md
-    assert "## 10. MITRE ATT&CK Mapping" in md, "other sections were lost too"
-    # Bounded: first attempt + its RC-22 retry, then the sweeper attempt + its
-    # retry = 4 calls for one title, then the section stays honestly lost.
-    assert calls.get("9. Detection Engineering") == 4, calls
-    assert errors, "the loss was not recorded"
-
-
-def test_healthy_groups_cost_no_sweeper_calls(monkeypatch):
-    import publish_report_v2 as pub
-    calls: dict[str, int] = {}
-    _fake_llm_with_stall(monkeypatch, "9. Detection Engineering",
-                         fail_times=0, calls=calls)
-    _md, _audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE", dynamic_status={})
-    assert not errors, errors
-    for title, n in calls.items():
-        assert n == 1, (title, n)
+# ------------------------------------------------------------------ sweeper (v2 retired in v2.0.0)

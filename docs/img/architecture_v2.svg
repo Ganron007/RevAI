@@ -128,7 +128,7 @@
       <tspan fill="#ffffff" font-weight="800"> | AGENTIC MALWARE RE PIPELINE</tspan>
     </text>
     <text x="0" y="36" text-anchor="middle" font-family="'Segoe UI', -apple-system, sans-serif" font-size="14" font-weight="600" fill="#86efac">
-      Deterministic Tool Skeleton · Cognitive LLM Union · 28 Reverse Engineering Tools · 7-Stage Spine
+      v2.0.0 · Modular core/routes/quality · 28 Reverse Engineering Tools · 9-Domain + Decoder Verify · Optional WinRE Companion
     </text>
   </g>
 
@@ -269,7 +269,7 @@
     <!-- Sub-bullets -->
     <g transform="translate(24, 52)">
       <text x="0" y="16" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>Honest Quality Gate (`report_quality.py`):</strong> `truly_green` = `all_green` + 0 stubs + 0 failed tools</text>
-      <text x="0" y="39" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>Single-Pass v3 Publisher:</strong> Parallel evidence-bound `MASTER/TECHNICAL-v3.md` + closed citations</text>
+      <text x="0" y="39" font-family="sans-serif" font-size="13.5" font-weight="600" fill="#bae6fd">• <strong>v3-Only Single-Pass Publisher:</strong> Parallel evidence-bound `MASTER/TECHNICAL-v3.md` + closed citations</text>
       <text x="0" y="62" font-family="sans-serif" font-size="13.5" font-weight="700" fill="#34d399">• <strong>Audit Trail &amp; Provenance:</strong> Tracks LLM model token usage, tool latency, and fallback states</text>
       <text x="0" y="85" font-family="sans-serif" font-size="13" font-weight="700" fill="#38bdf8">• Interactive Flask + React Console (`:5000`) for visual triage, disassembly, and case-study publishing</text>
     </g>

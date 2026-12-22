@@ -125,10 +125,10 @@ def test_progress_sse_endpoint_emits_existing_lines(tmp_path, monkeypatch):
         pytest.skip(f"app/v2_lib import unavailable: {exc}")
 
     monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
-    monkeypatch.delenv("REVAI_RUN_MODE", raising=False)
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     monkeypatch.setenv("REVAI_PROGRESS_STREAM_SECONDS", "1")
     sha = "c" * 64
-    case = tmp_path / sha / "deep_dive"
+    case = tmp_path / sha / "agentic" / "deep_dive"
     case.mkdir(parents=True)
     (case / "deep-dive-progress.jsonl").write_text(
         '{"event": "tool_start", "tool": "api_lookup"}\n'

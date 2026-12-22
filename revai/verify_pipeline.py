@@ -54,8 +54,21 @@ def warn(name: str, detail: str) -> None:
 # --- 1. syntax -------------------------------------------------------------
 
 
+def _read_v2_bundle() -> str:
+    """Read `v2_lib.py` plus its `core/` submodules (v2.0.0 split)."""
+    parts = [_read("v2_lib.py")]
+    core_dir = CODE / "core"
+    if core_dir.is_dir():
+        for p in sorted(core_dir.glob("*.py")):
+            parts.append(p.read_text(encoding="utf-8", errors="replace"))
+    return "\n\n".join(parts)
+
+
 def check_syntax() -> None:
-    files = sorted(CODE.glob("*.py"))
+    files = sorted(
+        p for p in CODE.rglob("*.py")
+        if "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
+    )
     bad: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         for path in files:
@@ -92,7 +105,7 @@ def _block(text: str, start: str, end_pat: str) -> str:
 
 
 def check_registry() -> None:
-    v2 = _read("v2_lib.py")
+    v2 = _read_v2_bundle()
     dd = _read("deep_dive_agentic.py")
     lg = _read("agentic_langgraph.py")
 
@@ -214,7 +227,7 @@ def _registry_tool_names(dd: str) -> set[str]:
 
 
 def check_docs_counts() -> None:
-    v2 = _read("v2_lib.py")
+    v2 = _read_v2_bundle()
     manifest_block = _block(v2, "TOOL_MANIFEST = {", r"^\}")
     n_manifest = len(re.findall(r'^    "([A-Za-z0-9_]+)": \{\n(.*?)^    \},',
                                 manifest_block, re.M | re.S))

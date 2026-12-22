@@ -113,7 +113,7 @@ def test_case_dir_is_the_only_supported_artifact_root():
 
 def test_report_publishers_preserve_unsupported_claims_for_the_quality_gate():
     """No report publisher may mutate unsupported factual content away."""
-    for rel in ("revai/section_publisher.py", "revai/publish_report_v2.py"):
+    for rel in ("revai/section_publisher.py",):
         src = source(rel)
         assert "scrub_report_indicators(" not in src, rel
         assert "repair_verdict_panel(" not in src, rel

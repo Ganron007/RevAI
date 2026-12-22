@@ -12,10 +12,6 @@ export default defineConfig({
         target: 'http://192.168.77.43:5000',
         changeOrigin: true,
       },
-      '/legacy': {
-        target: 'http://192.168.77.43:5000',
-        changeOrigin: true,
-      },
     },
   },
   build: {

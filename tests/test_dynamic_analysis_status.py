@@ -24,7 +24,6 @@ sys.path.insert(0, str(resolve("revai/v2_lib.py").parent))
 import v2_lib  # noqa: E402
 import report_quality as RQ  # noqa: E402
 import section_publisher as SP  # noqa: E402
-import publish_report_v2 as PR  # noqa: E402
 
 
 def _report_tool_response(markdown):
@@ -438,9 +437,8 @@ def test_gate_flags_a_fabricated_claim_without_rewriting_report_text():
 
 def test_publishers_do_not_rewrite_dynamic_claims_after_generation():
     """The prompt and quality gate own accuracy; publishers keep model prose."""
-    pub = source("revai/publish_report_v2.py")
     sec = source("revai/section_publisher.py")
-    for publisher in (pub, sec):
+    for publisher in (sec,):
         assert "scrub_dynamic_execution_claims" not in publisher
         assert "dynamic_claim_scrub" not in publisher
 
@@ -522,22 +520,6 @@ def test_gate_flags_report_that_omits_recorded_winre_run_and_capture():
 
 
 # ------------------------------------------------------------- scope-aware checks
-def test_full_master_prompt_receives_component_status_and_winre_evidence():
-    prompt = PR.build_prompt_full(
-        {"sha256": "a" * 64, "sample_path": "sample.exe"},
-        verdict=None, deep=None, yara_meta=None, audit=[],
-        dynamic_status={
-            "sentence": "WinRE detonation: sample launch confirmed; "
-                        "Frida runtime: runtime events captured (577).",
-            "frida_static_probe": {"state": "static-only"},
-        },
-        dynamic_evidence="## Dynamic Analysis (WinRE detonation)\n- events: 577",
-    )
-    assert "authoritative execution status" in prompt
-    assert "candidate hooks" in prompt
-    assert "sample launch confirmed" in prompt
-    assert "WinRE runtime record" in prompt
-    assert "events: 577" in prompt
 
 
 def test_gate_catches_winre_contradictions_even_if_other_section_has_caveat():
@@ -882,6 +864,7 @@ def test_the_non_substantive_dynamic_section_is_deterministic(monkeypatch):
     model that could misstate execution. The status sentence is carried
     verbatim in the rendered section.
     """
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     monkeypatch.setattr(
         SP, "_dynamic_status_sentence",
         lambda sha: "Dynamic analysis in this run -- emulation NOT performed; "
@@ -913,6 +896,7 @@ def test_the_dynamic_status_is_injected_into_every_master_section(monkeypatch):
         captured["prompt"] = prompt
         return _report_tool_response("m")
 
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     monkeypatch.setattr(SP, "llm_report", fake_judge)
     monkeypatch.setattr(SP, "_dynamic_status_sentence", lambda sha: "STATUS")
     SP._run_one_section("4. Static Analysis", "ab", {}, {})

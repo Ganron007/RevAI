@@ -116,7 +116,7 @@ def smoke_preflight() -> list[dict]:
 
     required = [
         "intake_v2.py", "quick_scan_v2.py", "deep_dive_v2.py", "deep_dive_agentic.py",
-        "yara_gen_v2.py", "publish_report_v2.py", "audit_pipeline.py", "app.py",
+        "yara_gen_v2.py", "section_publisher.py", "audit_pipeline.py", "app.py",
         "v2_lib.py", "agentic_langgraph.py", "ui/index.html",
     ]
     for rel in required:
@@ -452,7 +452,7 @@ def run_five_agent(key: str, info: dict, sandbox: bool = False, depth: bool = Fa
         post_chain = [
             ("deep_dive", [sys.executable, str(SCRIPTS / "deep_dive_v2.py"), sha], TIMEOUT_AGENT, "deep-dive.json", STAGE_ENV),
             ("yara_gen", [sys.executable, str(SCRIPTS / "yara_gen_v2.py"), sha, "--family", family], TIMEOUT_AGENT, "rule.yar", None),
-            ("publish_report", [sys.executable, str(SCRIPTS / "publish_report_v2.py"), sha], TIMEOUT_AGENT, "REPORT-v2.md", STAGE_ENV),
+            ("publish_report", [sys.executable, str(SCRIPTS / "section_publisher.py"), sha], TIMEOUT_AGENT, "REPORT-MASTER-v3.md", STAGE_ENV),
         ]
         for step_name, argv, timeout, artifact, step_env in post_chain:
             ok, msg, elapsed = run_cmd(step_name, argv, timeout, sandbox=sandbox, env=step_env)

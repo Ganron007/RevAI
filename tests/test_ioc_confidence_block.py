@@ -63,9 +63,9 @@ def test_attach_is_gated_on_iocs_json(tmp_path, monkeypatch):
 
 def test_attach_appends_when_confidence_present(tmp_path, monkeypatch):
     monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
-    monkeypatch.delenv("REVAI_RUN_MODE", raising=False)
-    case = tmp_path / SHA
-    case.mkdir()
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
+    case = tmp_path / SHA / "agentic"
+    case.mkdir(parents=True)
     (case / "iocs.json").write_text(json.dumps({"urls": [], "confidence": BLOCK}))
     md = "# Report\nbody"
     out = attach_ioc_confidence(md, SHA)
@@ -96,8 +96,8 @@ def test_attach_opt_out_env(tmp_path, monkeypatch):
 
 def test_attach_ignores_malformed_iocs(tmp_path, monkeypatch):
     monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path)
-    monkeypatch.delenv("REVAI_RUN_MODE", raising=False)
-    case = tmp_path / SHA
-    case.mkdir()
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
+    case = tmp_path / SHA / "agentic"
+    case.mkdir(parents=True)
     (case / "iocs.json").write_text("{not json")
     assert attach_ioc_confidence("body", SHA) == "body"

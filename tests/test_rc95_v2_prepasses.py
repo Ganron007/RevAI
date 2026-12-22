@@ -27,7 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "revai"))
 
 import section_publisher as SP  # noqa: E402
-import publish_report_v2 as PR  # noqa: E402
 import v2_lib  # noqa: E402
 
 FULL_PATH = ("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
@@ -81,19 +80,6 @@ def test_trailing_sentence_punctuation_survives(case_with_winlogon_path):
         "the redaction must not eat the sentence's period")
 
 
-def test_the_v2_finalize_runs_both_pre_passes():
-    """Wiring pin: the technical and master finalizes call the deterministic
-    transforms BEFORE the bounded retries (re-run 16: the retries were
-    retained and the gates still failed; the deterministic pass fixes the
-    shapes without a single LLM call)."""
-    src = inspect.getsource(PR)
-    assert "markdown = _fix_orphan_tables(markdown)" in src
-    assert "markdown = _strip_unverified_indicators(" in src
-    assert "master_md = _fix_orphan_tables(master_md)" in src
-    assert "master_md = _strip_unverified_indicators(" in src
-    # the pre-passes precede the retry blocks in the source
-    assert src.index("_fix_orphan_tables(markdown)") < src.index(
-        "retry_orphan_table_sections(\n            markdown")
 
 
 def test_pre_pass_removes_every_adjacent_pair():
@@ -107,6 +93,6 @@ def test_pre_pass_removes_every_adjacent_pair():
     md = "## Dynamic Analysis (WinRE detonation)\n\n"
     for _ in range(5):
         md += block + "\n" + block + "\n"
-    fixed = PR._fix_orphan_tables(md)
+    fixed = SP._fix_orphan_tables(md)
     import report_quality as RQ
     assert RQ.count_table_orphans(fixed) == 0

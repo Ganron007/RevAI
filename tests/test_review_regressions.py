@@ -421,14 +421,6 @@ def test_depth_stage_runs_last_after_the_audit():
         assert names.index(must_precede) < names.index("depth_understanding"), (
             f"{must_precede} runs after depth_understanding -- depth mode must "
             f"follow the pipeline it claims to understand: {names}")
-    os.environ["REVAI_DEPTH"] = "1"
-    os.environ["REVAI_LEGACY_PUBLISH_V2"] = "1"
-    try:
-        names_legacy = [s[0] for s in build_stages("a" * 64, None)]
-    finally:
-        os.environ.pop("REVAI_DEPTH", None)
-        os.environ.pop("REVAI_LEGACY_PUBLISH_V2", None)
-    assert names_legacy.index("publish_v2") < names_legacy.index("depth_understanding")
 
 
 def test_the_default_spine_is_the_static_only_order():
@@ -436,18 +428,11 @@ def test_the_default_spine_is_the_static_only_order():
     from pipeline_single import build_stages
     for var in ("REVAI_WINRE_RUN", "REVAI_DEPTH",
                "REVAI_ENABLE_AGENTIC_RECOVERY", "ENABLE_AGENTIC_RECOVERY",
-               "REVAI_ENABLE_ARTIFACT_GEN", "REVAI_LEGACY_PUBLISH_V2"):
+               "REVAI_ENABLE_ARTIFACT_GEN"):
         os.environ.pop(var, None)
     names = [s[0] for s in build_stages("a" * 64, None)]
     assert names == ["quick_scan", "deep_dive", "yara_gen",
                      "publish_v3", "audit"], names
-    os.environ["REVAI_LEGACY_PUBLISH_V2"] = "1"
-    try:
-        legacy_names = [s[0] for s in build_stages("a" * 64, None)]
-    finally:
-        os.environ.pop("REVAI_LEGACY_PUBLISH_V2", None)
-    assert legacy_names == ["quick_scan", "deep_dive", "yara_gen",
-                            "publish_v2", "publish_v3", "audit"], legacy_names
 
 
 def test_the_winre_reorder_puts_detonation_before_the_deep_dive():
@@ -702,8 +687,7 @@ def test_the_dynamic_opt_out_is_one_shared_definition():
     assert "not dynamic_corroboration_enabled()" in src, (
         "winre_dynamic_status should defer to the shared helper")
 
-    rq_path = resolve("revai/report_quality.py")
-    rq_src = rq_path.read_text(encoding="utf-8")
+    rq_src = source("revai/report_quality.py")
     tree = ast.parse(rq_src)
     called = False
     for node in ast.walk(tree):

@@ -823,9 +823,7 @@ def audit_publish(log: Path, deep_mtime: float) -> dict:
     ]
     heads2 = {h: h.lower() in text2.lower() for h in required_heads}
     heads3 = {h: h.lower() in text3.lower() for h in required_heads}
-    legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    )
+    legacy_v2_on = False
     v2_present = any(p.exists() for p in (r2, rv2, tech2))
     j = _load(report_json) or {}
     section_v3_j = _load(log / "section-results-v3.json") or {}
@@ -1027,9 +1025,7 @@ def audit_execution_identity(log: Path, expected_run_id: str | None, *,
         return {"ok": True, "skipped": True,
                 "execution_status_ok": True,
                 "reason": "no execution context (legacy standalone audit)"}
-    legacy_v2_on = os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    )
+    legacy_v2_on = False
     artifacts = {
         "section-results-v3.json": log / "section-results-v3.json",
         "report-technical-v3.json": log / "report-technical-v3.json",
@@ -1636,11 +1632,6 @@ def main():
         "--strict-standard",
         action="store_true",
         help="Tool error/skip = fail (intended for small-sample standard runs).",
-    )
-    ap.add_argument(
-        "--showcase",
-        action="store_true",
-        help="Accepted for compatibility; showcase pack is always written.",
     )
     args = ap.parse_args()
     # The semantic claim review calls the LLM. Running this stage by hand (over

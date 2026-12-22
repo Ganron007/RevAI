@@ -85,11 +85,11 @@ def test_string_refs_skips_the_second_query_when_no_xrefs():
 def test_every_context_query_carries_the_tight_bound():
     """A timeout must reach the client: the shim used to swallow it, and the
     symptom was a hollow success (110 unknown_* names, confidence 0.1)."""
-    from v2_lib import McpGhidraClient
+    from ghidra_sql_client import GhidraSqlClient
     import inspect
-    sig = inspect.signature(McpGhidraClient.ghidra_query)
+    sig = inspect.signature(GhidraSqlClient.ghidra_query)
     assert "timeout" in sig.parameters, (
-        "McpGhidraClient.ghidra_query must forward timeout")
+        "GhidraSqlClient.ghidra_query must forward timeout")
 
     c = _FakeClient()
     cb = _builder(c)
@@ -122,3 +122,16 @@ def test_one_stalled_query_costs_bounded_time_not_the_bulk_default():
     assert calls["n"] == 2, f"{calls['n']} attempts; one retry is the budget"
     assert time.time() - t0 < 5
     assert gsql.QUERY_TIMEOUT >= cbmod.CONTEXT_QUERY_TIMEOUT_S * 4
+
+
+def test_ghidra_sql_client_close_accepts_no_arg_and_session_id():
+    """v2.0.0 live E2E regression: migrated McpGhidraClient callers call c.close()."""
+    from ghidra_sql_client import GhidraSqlClient
+    import threading
+    c = GhidraSqlClient.__new__(GhidraSqlClient)
+    c._servers_lock = threading.Lock()
+    c._servers = {"sid-1": {"gpr": None, "base_url": "http://127.0.0.1:18080"}}
+    c.close()
+    assert "sid-1" in c._servers
+    c.close("sid-1")
+    assert "sid-1" not in c._servers

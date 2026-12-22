@@ -24,8 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
-    McpGhidraClient,
     EvidenceAssembler,
     LOGS_DIR,
     case_dir,
@@ -271,7 +271,7 @@ def load_env_file(path: Path) -> None:
 
 def gather_sql(session_id: str, ida_session_id: str | None) -> dict:
     ghidra_tables = []
-    client = McpGhidraClient()
+    client = get_ghidra_sql_client()
     try:
         for label, sql in [
             ("db_info", DB_INFO_GHIDRA),

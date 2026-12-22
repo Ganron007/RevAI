@@ -113,19 +113,22 @@ React Console / CLI
    |        value re-derived from the sample bytes
    |- 4.7 behavioural_model      [REVAI_ENABLE_BEHAVIOURAL_MODEL=1]
    |        deterministic model of what the sample does -> behavioural_model.json
+   |- 4.8 decoder_verify         [REVAI_ENABLE_DECODER_VERIFY=1, default on]
+   |        sandboxed pure-Python decoder check -> verified_decodings.json
    |- 5.  yara_gen_v2.py         YARA + Sigma generation + IOC pack (iocs.json)
-   |- 6.  publish_report_v2.py   REPORT-MASTER-v2 + REPORT-TECHNICAL-v2 (schema-cited)
-   |- 7.  section_publisher.py   section-wise v3 reports (MASTER-v3 + TECHNICAL-v3)
-   |- 8.  audit_pipeline.py      per-stage + claim-entailment audit
-   |        '- report_quality.py -> hollow, verdict-lock & truly_green gates
-   '- 8.5 depth_understanding    [REVAI_DEPTH=1|full]
+   |- 6.  section_publisher.py   single-pass v3 reports (MASTER-v3 + TECHNICAL-v3)
+   |- 7.  audit_pipeline.py      per-stage + claim-entailment audit
+   |        '- report_quality.py (revai/quality/) -> hollow, verdict-lock & truly_green gates
+   '- 7.5 depth_understanding    [REVAI_DEPTH=1|full]
             post-pipeline depth run -> understanding.json
             (full = domain-node substrate, 14400s ceiling)
 ```
 
-Stages 3, 4.5, 4.6, 4.7 and 8.5 are opt-in and skip themselves when their
+In `v2.0.0`, the core library, HTTP routes, and quality/repair passes are modularized under `revai/core/`, `revai/routes/`, and `revai/quality/`, deployed via `deploy-manifest.json` with stale-file pruning. Legacy `publish_report_v2.py` is retired (see `docs/OPERATE.md` Migration Guide).
+
+Stages 3, 4.5, 4.6, 4.7, and 7.5 are opt-in and skip themselves when their
 variable is unset, so a static-only run executes `intake` -> `quick_scan` ->
-`deep_dive` -> `yara_gen` -> `publish` -> `section` -> `audit`.
+`deep_dive` -> `decoder_verify` -> `yara_gen` -> `section` -> `audit`.
 
 When `REVAI_WINRE_RUN=1` is set, Stage 3 executes remote FlareVM detonation before the deep dive. The resulting dynamic pack (`deep_dive/02-dynamic-pack.json`) is ingested directly into Stage 4 (Deep Dive) so the agent reasons over verified runtime execution (sample process tree, hooked API invocations, external network capture). Sections 5, 6, 7, and 10 of the final reports cite this runtime telemetry with full manifest verification (`RC-74`), proven across both CLI (S1 `0.47%` violation rate; S2 `4/4 ok=True`) and Console UI workflows (`4/4 ok=True`, `92.4%` supported claims on S6) with `enforce`-mode snapshot gating — see [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md).
 

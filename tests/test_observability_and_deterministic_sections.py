@@ -42,8 +42,7 @@ SIX_SECTIONS = [
 
 #: The code that renders them. If a renderer disappears, #12 is broken even if
 #: the reports still look complete -- because the LLM would be authoring them.
-RENDERERS = ("build_deterministic_technical",
-             "build_deterministic_master",
+RENDERERS = (
              "format_what_we_dont_know",
              "attach_dynamic_analysis_section")
 
@@ -71,7 +70,8 @@ def case():
 
 # --------------------------------------------------------------------- #19
 def test_the_graph_endpoint_returns_mermaid_and_the_tool_inventory():
-    app_src = resolve("revai/app.py").read_text(encoding="utf-8", errors="replace")
+    from _layout import source
+    app_src = source("revai/app.py")
     assert '"/api/graph"' in app_src or "'/api/graph'" in app_src, (
         "the Console lost /api/graph -- the observability surface #19 added")
     # and the endpoint must actually call the graph helper, not a stub

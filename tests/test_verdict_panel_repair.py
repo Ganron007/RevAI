@@ -44,7 +44,7 @@ def test_verdict_conflict_is_a_quality_failure_and_does_not_rewrite_draft():
 
 
 def test_publishers_do_not_scrub_claims_or_rewrite_verdict_panels():
-    for path in ("revai/publish_report_v2.py", "revai/section_publisher.py"):
+    for path in ("revai/section_publisher.py",):
         src = source(path)
         assert "scrub_report_indicators(" not in src
         assert "repair_verdict_panel(" not in src

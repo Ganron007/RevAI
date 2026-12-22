@@ -36,7 +36,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "revai"))
 
-import publish_report_v2 as PR  # noqa: E402
 import report_quality as RQ  # noqa: E402
 import section_publisher as SP  # noqa: E402
 from section_publisher import _fix_orphan_tables  # noqa: E402
@@ -159,20 +158,6 @@ def test_a_restored_clsid_candidate_resolves_its_parts():
 # 4. the v2 technical receives the FINAL pre-passes before its gate
 # ---------------------------------------------------------------------------
 
-def test_the_technical_path_runs_the_final_prepasses():
-    """Both reports run the FINAL deterministic pre-passes after ALL repair
-    passes (RC-101's master pattern; the technical was the gap)."""
-    src = inspect.getsource(PR.main)
-    # The master's pass and the technical's pass are both present.
-    assert src.count("_fix_orphan_tables(") >= 2, (
-        "both the master and the technical must run the orphan pre-pass")
-    assert src.count("_strip_unverified_indicators(") >= 2, (
-        "both the master and the technical must run the indicator scrub")
-    # The technical's pass sits before its gate evaluation, not after.
-    tech_pass = src.find("tech_md = _fix_orphan_tables(tech_md)")
-    tech_gate = src.find("q_tech = evaluate_report_markdown(")
-    assert 0 < tech_pass < tech_gate, (
-        "the technical's pre-passes must run BEFORE its quality gate")
 
 
 def test_the_orphan_repair_closes_six_adjacent_pairs():
@@ -191,13 +176,6 @@ def test_the_orphan_repair_closes_six_adjacent_pairs():
 # 5. the missed B1 call site and the guard that must catch its class
 # ---------------------------------------------------------------------------
 
-def test_main_no_longer_reads_the_unbound_slice_helper():
-    """RC-97's refactor left `source_evidence_for` referenced in main's
-    repair retries -- a name bound nowhere (re-run 26's NameError)."""
-    src = inspect.getsource(PR.main)
-    assert "source_evidence_for(" not in src
-    assert src.count("_sliced_source_evidence([section])") >= 3, (
-        "every main-level repair retry slices its own evidence")
 
 
 def test_the_undefined_name_guard_walks_nested_scopes():

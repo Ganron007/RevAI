@@ -380,7 +380,7 @@ def test_a_real_corpus_still_scrubs(tmp_path):
 def test_report_publishers_leave_indicator_claims_for_the_quality_gate():
     from _layout import source
 
-    for rel in ("revai/section_publisher.py", "revai/publish_report_v2.py"):
+    for rel in ("revai/section_publisher.py",):
         src = source(rel)
         assert "scrub_report_indicators(" not in src
         assert "indicator_scrub" not in src

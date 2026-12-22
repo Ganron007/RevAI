@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "receipt_path": "/opt/scripts/.deploy-receipt.json",
+  "protected_prefixes": [
+    "/opt/samples/",
+    "/opt/revai/config/llm.env",
+    "/opt/revai/api_index/api_index.db",
+    "/opt/scripts/logs/",
+    "/opt/scripts/sessions/",
+    "/opt/scripts/api_index/"
+  ],
+  "mappings": [
+    {
+      "name": "pipeline_root",
+      "src": "revai",
+      "dst": "/opt/scripts",
+      "exclude": ["hitl", "ui", "__pycache__", "*.pyc", ".pytest_cache"],
+      "prune": true
+    },
+    {
+      "name": "hitl_helpers",
+      "src": "revai/hitl",
+      "dst": "/opt/revai/hitl",
+      "exclude": ["__pycache__", "*.pyc"],
+      "prune": true
+    },
+    {
+      "name": "ui_bundle",
+      "src": "revai/ui/dist",
+      "dst": "/opt/scripts/ui",
+      "exclude": [],
+      "prune": true,
+      "optional": true
+    },
+    {
+      "name": "tests",
+      "src": "tests",
+      "dst": "/opt/scripts/tests",
+      "exclude": ["__pycache__", "*.pyc", ".pytest_cache"],
+      "prune": true
+    },
+    {
+      "name": "docs",
+      "src": "docs",
+      "dst": "/opt/scripts/docs",
+      "exclude": ["internal", "__pycache__"],
+      "prune": true
+    },
+    {
+      "name": "readme",
+      "src": "README.md",
+      "dst": "/opt/scripts/README.md",
+      "prune": false
+    },
+    {
+      "name": "pytest_ini",
+      "src": "pytest.ini",
+      "dst": "/opt/scripts/pytest.ini",
+      "prune": false
+    },
+    {
+      "name": "op_verify_release",
+      "src": "scripts/verify-release.sh",
+      "dst": "/opt/scripts/verify-release.sh",
+      "prune": false
+    },
+    {
+      "name": "op_winre_llm_env",
+      "src": "scripts/winre-llm-env.sh",
+      "dst": "/opt/scripts/winre-llm-env.sh",
+      "prune": false
+    },
+    {
+      "name": "op_run_watched",
+      "src": "scripts/run-watched.sh",
+      "dst": "/opt/scripts/run-watched.sh",
+      "prune": false
+    },
+    {
+      "name": "op_validate_ghidrasql",
+      "src": "scripts/validate-ghidrasql-sql.py",
+      "dst": "/opt/scripts/validate-ghidrasql-sql.py",
+      "prune": false
+    },
+    {
+      "name": "op_instrument_live_log",
+      "src": "scripts/instrument-live-log.sh",
+      "dst": "/opt/scripts/instrument-live-log.sh",
+      "prune": false
+    }
+  ]
+}

@@ -166,13 +166,12 @@ def test_every_published_markdown_path_redacts():
     a new publisher added later must be added here deliberately.
     """
     for rel, needle in (
-        ("revai/publish_report_v2.py", "redact_model_names"),
         ("revai/section_publisher.py", "redact_model_names"),
         ("revai/audit_pipeline.py", "redact_model_names"),
     ):
         assert needle in source(rel), f"{rel} does not redact model names"
 
-    for rel in ("revai/publish_report_v2.py", "revai/section_publisher.py",
+    for rel in ("revai/section_publisher.py",
                 "revai/audit_pipeline.py"):
         assert "redact_credential_like_values" in source(rel), (
             f"{rel} does not mask credential-shaped values in Markdown")

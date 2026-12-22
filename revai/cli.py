@@ -1,8 +1,7 @@
 """revai-tools CLI.
 
-Implemented: triage, hashes, strings, sections, sec, iocs, scan, map, sinks
-(import-level). Disassembly-backed commands (audit, paths, xrefs, funcs, dis)
-are planned — see docs/PLAN.md.
+Implemented: triage, hashes, strings, sections, sec, iocs, scan, map, sinks,
+audit, compare, api_lookup.
 """
 
 from __future__ import annotations
@@ -10,6 +9,10 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+
+_CLI_DIR = str(Path(__file__).resolve().parent)
+if _CLI_DIR not in sys.path:
+    sys.path.insert(0, _CLI_DIR)
 
 import hashes as hashes_mod
 import iocs as iocs_mod
@@ -27,8 +30,6 @@ import api_lookup as api_lookup_mod
 import binary_diff
 import ioc_confidence
 from output import render
-
-PLANNED = ("paths", "xrefs", "funcs", "dis")
 
 
 def _load_pe(path: str) -> pe_mod.PE:
@@ -296,16 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_json(p)
     p.set_defaults(func=_cmd_api_lookup)
 
-    for name in PLANNED:
-        p = sub.add_parser(name, help="planned — requires disasm backend (milestone 2)")
-        p.add_argument("file", nargs="?")
-        p.set_defaults(func=None, planned=name)
-
     args = ap.parse_args(argv)
-    if getattr(args, "planned", None):
-        print(f"revai-tools: '{args.planned}' is planned — requires the disasm "
-              f"backend (milestone 2). See docs/PLAN.md.")
-        return 2
     try:
         result = args.func(args)
     except elf_macho.FormatNotImplemented as e:

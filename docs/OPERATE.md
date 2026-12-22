@@ -402,7 +402,7 @@ python3 /opt/scripts/deep_dive_agentic.py <sha256>     # the deep dive (one engi
 python3 /opt/scripts/deep_dive_agentic.py <sha256>     # large
 python3 /opt/scripts/agentic_recover_v4.py <sha256>    # optional stage — see below
 python3 /opt/scripts/yara_gen_v2.py --family MyFamily <sha256>
-python3 /opt/scripts/publish_report_v2.py --template full <sha256>
+python3 /opt/scripts/section_publisher.py <sha256>
 python3 /opt/scripts/audit_pipeline.py --mode standard <sha256>
 ```
 
@@ -436,8 +436,7 @@ The Console renders the 11-tile `Stage timeline` (`Intake`, `Quick scan`, `WinRE
 Recovers meaningful names for decompiled functions (`FUN_00401a30` → `parse_http_header`)
 by triaging candidates by **relevance** (not size), walking the call graph bottom-up,
 and asking the LLM to name each function with typed signatures. Enabled per-run with
-`REVAI_ENABLE_AGENTIC_RECOVERY=1` (the legacy `ENABLE_AGENTIC_RECOVERY=1` is honored
-too). It runs between **deep_dive** and **yara_gen** when enabled; in the orchestrator
+`REVAI_ENABLE_AGENTIC_RECOVERY=1`. It runs between **deep_dive** and **yara_gen** when enabled; in the orchestrator
 it is an optional planner tool that skips itself when the flag is off and is never
 required for green.
 
@@ -483,7 +482,7 @@ Tunables (all optional, defaults shown):
 
 | Env | Default | Meaning |
 |---|---|---|
-| `REVAI_ENABLE_AGENTIC_RECOVERY` | off | master switch (legacy `ENABLE_AGENTIC_RECOVERY` honored) |
+| `REVAI_ENABLE_AGENTIC_RECOVERY` | off | master switch |
 | `REVAI_AGENTIC_RECOVERY_MAX_FUNCS` | 200 | analysis budget — top-N candidates (relevance + hybrid slots) |
 | `REVAI_AGENTIC_RECOVERY_TIER_CAP` | 20 | per-tier function cap (bottom-up tiers) |
 | `REVAI_AGENTIC_RECOVERY_WORKERS` | 8 | parallel LLM workers |
@@ -565,9 +564,8 @@ Tunables (all optional, defaults shown):
 | `REVAI_STAGE_TIMEOUT_PUBLISH` | `14400` | maximum seconds for each report-generation stage in scripted and agentic runs. Agentic publish stages record a timeout without restarting the whole non-resumable report generation stage |
 | `REVAI_STAGE_TIMEOUT_AUDIT` | `10800` | maximum seconds for the audit stage. The audit runs the source-bound semantic claim review in sequential batches, so this must cover the whole review: a 7,200 s limit was reached mid-review on a large report and the result was lost |
 | `REVAI_REVIEW_BATCH_BUDGET_S` | `300` | wall-clock budget for ONE claim-review batch (all of the model's internal retry attempts included). A batch that exceeds it is skipped: its claims are recorded `not-reviewed` with a per-claim reason and the review continues, so one stalled batch cannot discard every completed batch. The audit stays red — unreviewed claims never count as supported |
-| `REVAI_LLM_TIMEOUT` | `300` | per-read socket timeout for one LLM request (details in docs/CONFIGURE.md); a timeout earns one same-effort retry, then the documented fallback. The per-call report budget is `REVAI_REPORT_CALL_TIMEOUT_S` |
+| `REVAI_LLM_TIMEOUT` | `300` | per-read socket timeout for one LLM request (details in docs/CONFIGURE.md); a timeout earns one same-effort retry, then the documented fallback |
 | `REVAI_SOURCE_EVIDENCE_MAX_CHARS` | `600000` | the report-evidence corpus budget (chars). RC-73: lowered from 900000 — the provider's 524,288-token context rejects JSON-dense 844k-char prompts (the WinRE dynamic pack's summaries tokenized at ~1.6 chars/token). **Scale it to the configured provider's input limit: the 2026-11-18 provider of record publishes a 262,144-token input limit, so its config-of-record sets 300000** (half, same headroom; 600000 would be ~375,000 tokens at that worst-case tokenization — over the limit, the RC-73 400 class). Raise for providers with larger contexts |
-| `REVAI_REPORT_CALL_TIMEOUT_S` | `900` | wall-clock budget for ONE report-writer call (one section). A section legitimately takes 5-6 minutes; the shared LLM timeout is a per-read socket timeout and does not bound a slow generation |
 | `REVAI_INSUFFICIENT_ALLOWANCE_PCT` | `15` | the claim-entailment `insufficient` allowance, as a percent of reviewed claims (contract decision 2026-10-26). Within-cap `insufficient` claims are itemized in the audit with citation and reason; over the cap the audit records `insufficient-allowance-exceeded` and stays red. `0` restores the 100 %-support bar |
 | `REVAI_STRICT_MD_ENGINE_CITE` | 0 | `1` makes every engine citation in a report mandatory (used for research audits; stricter than the default quality gate) |
 | `REVAI_OLLAMA_URL` | `http://127.0.0.1:11434` | endpoint for the optional r2ai decompilation helper |
@@ -766,8 +764,7 @@ The operator may authorize ONE explicit re-run of the publish stage on
 unchanged evidence for the provider-stub class only:
 
 ```bash
-cd /opt/scripts && REVAI_RUN_MODE=agentic python3 publish_report_v2.py <sha256> \
-  --template full --republish-stub
+cd /opt/scripts && REVAI_RUN_MODE=agentic python3 section_publisher.py <sha256>
 ```
 
 The gate denies the re-run unless `publish-failure.json` records the
@@ -850,6 +847,20 @@ curl -X POST http://<remnux-ip>:5000/api/reset/<sha256>
 ## HITL
 
 Low-confidence findings appear under **Annotate** — Approve / Reject as needed.
+
+## Migration Guide (v1.x -> v2.0.0)
+
+Breaking changes and module layout updates in RevAI `v2.0.0`:
+
+- **Single publisher (v3 only):** `revai/publish_report_v2.py` and the legacy v2 publish opt-in flag are removed. Run `section_publisher.py <sha256>` directly; `stage_orchestrator.py` and `pipeline_single.py` emit `REPORT-MASTER-v3.md` and `REPORT-TECHNICAL-v3.md` exclusively.
+- **Mode-keyed case directories required:** The legacy flat case-directory fallback in `case_dir(sha)` is removed. Always pass an explicit mode (`agentic`, `scripted`, or `ui`) or set `REVAI_RUN_MODE`.
+- **Removed compatibility shims:** `McpGhidraClient` (use `ghidra_sql_client.get_ghidra_sql_client()`), unprefixed `ENABLE_AGENTIC_RECOVERY` (use `REVAI_ENABLE_AGENTIC_RECOVERY`), `audit_pipeline.py --showcase`, `REVAI_AGENTIC_ENGINE=custom` (LangGraph is the sole engine), and the `/legacy` Jinja redirect route are removed.
+- **Removed dead CLI stubs:** `revai-tools` planned exit-2 stubs (`paths`, `xrefs`, `funcs`, `dis`) are removed.
+- **Modular package layout:**
+  - `revai/v2_lib.py` is now a slim facade over `revai/core/{evidence_pack,llm_transport,tool_manifest,report_defs}.py`.
+  - `revai/app.py` is now a Flask app factory registering Blueprints under `revai/routes/{samples,stages,orchestrator,evidence,annotations,hitl,winre,settings}.py`.
+  - `revai/report_quality.py` is now a slim facade over `revai/quality/{gates,ioc_verify}.py`; deterministic report repairs live in `revai/quality/repairs.py`.
+- **Manifest-driven deploy:** `scripts/deploy.sh` reads `deploy-manifest.json`, writes `/opt/scripts/.deploy-receipt.json`, and prunes stale files from prior receipts without touching protected runtime paths (`/opt/samples/`, `/opt/revai/config/llm.env`, `/opt/revai/api_index/api_index.db`).
 
 ## More
 

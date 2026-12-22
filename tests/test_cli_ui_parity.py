@@ -23,7 +23,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
-from _layout import code_files, resolve  # noqa: E402
+from _layout import code_files, resolve, source  # noqa: E402
 
 #: Feature-shaped: a gate whose VALUE changes what the pipeline does, as opposed
 #: to where a binary lives or how long a tool may run.
@@ -78,7 +78,7 @@ def _feature_gates() -> set[str]:
 
 
 def test_every_feature_gate_is_reachable_from_the_console_or_exempt():
-    app = resolve("revai/app.py").read_text(encoding="utf-8", errors="replace")
+    app = source("revai/app.py")
     # 2026-11-07 review: the original check accepted the gate's literal string
     # ANYWHERE in app.py — a STAGE_DETAILS prose mention satisfied it while
     # get_stage_env never translated the flag (REVAI_ENABLE_BEHAVIOURAL_MODEL
@@ -109,7 +109,7 @@ def test_every_feature_gate_is_reachable_from_the_console_or_exempt():
 
 def test_depth_mode_is_runnable_from_the_console():
     """The specific defect: depth_agent.py appeared nowhere in app.py."""
-    app = resolve("revai/app.py").read_text(encoding="utf-8", errors="replace")
+    app = source("revai/app.py")
     assert "depth_agent.py" in app, (
         "the Console has no depth stage: the CLI runs it and the UI silently "
         "cannot -- the exact parity gap this file exists for")
@@ -119,14 +119,14 @@ def test_depth_mode_is_runnable_from_the_console():
 
 
 def test_the_depth_button_sets_its_own_gate():
-    app = resolve("revai/app.py").read_text(encoding="utf-8", errors="replace")
+    app = source("revai/app.py")
     assert "REVAI_DEPTH=1" in app, (
         "the Console's depth stage must set REVAI_DEPTH=1 itself; requiring the "
         "operator to also export it by hand is the parity gap")
 
 
 def test_the_two_new_gates_round_trip_through_run_config():
-    app = resolve("revai/app.py").read_text(encoding="utf-8", errors="replace")
+    app = source("revai/app.py")
     for key in ('"ti_enrich"', '"depth_ceiling_seconds"'):
         assert key in app, f"{key} is not persisted from the Console"
     assert "REVAI_TI_ENRICH" in app and "REVAI_DEPTH_CEILING_SECONDS" in app, (

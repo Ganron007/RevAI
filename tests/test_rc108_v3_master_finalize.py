@@ -24,7 +24,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "revai"))
 
-import publish_report_v2 as PR  # noqa: E402
 import section_publisher as SP  # noqa: E402
 from report_quality import count_table_orphans  # noqa: E402
 from section_publisher import _fix_orphan_tables  # noqa: E402
@@ -48,13 +47,6 @@ def test_the_v3_master_runs_the_final_prepasses_after_its_repair():
         "the pre-passes must precede the post-repair quality evaluation")
 
 
-def test_all_three_report_paths_run_the_final_prepasses():
-    """Every publish path runs the FINAL deterministic pre-passes after
-    ALL of its repair passes: v2 master, v2 technical, v3 master."""
-    v2 = inspect.getsource(PR.main)
-    assert v2.count("_fix_orphan_tables(") >= 2, "v2 master + v2 technical"
-    v3 = inspect.getsource(SP.run_section_based_publish)
-    assert "_fix_orphan_tables(" in v3, "v3 master"
 
 
 def test_the_orphan_repair_closes_the_rerun28_shape():

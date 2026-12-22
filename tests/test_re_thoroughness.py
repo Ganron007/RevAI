@@ -297,7 +297,7 @@ def test_ghidra_decompile_falls_back_to_ghidrasql_pseudocode(monkeypatch):
 
     monkeypatch.setattr(v2_lib, "GHIDRA_RPC_MCP", "/nonexistent/ghidra_rpc_mcp.py")
     monkeypatch.setattr(v2_lib, "load_session_for_id", lambda sid: {"sha256": "c" * 64, "sample_path": "/tmp/s03.exe"})
-    monkeypatch.setattr(v2_lib, "McpGhidraClient", _FakeClient)
+    monkeypatch.setattr(v2_lib, "get_ghidra_sql_client", _FakeClient)
 
     res = v2_lib.ghidra_decompile("ghidra-pe-" + "c" * 64, "FUN_00404410")
     assert res["decompilation"]["source"] == "ghidrasql.pseudocode"
@@ -639,7 +639,8 @@ def test_review_fixes_duplicate_short_hex_appendix_and_winre_dump_paths(tmp_path
     import report_quality, v2_lib, behavioural_model, entailment as E, deep_dive_agentic
 
     # 1. No duplicate function definitions for attach_function_recovery in v2_lib.py
-    tree = ast.parse(resolve("revai/v2_lib.py").read_text(encoding="utf-8"))
+    from _layout import source
+    tree = ast.parse(source("revai/v2_lib.py"))
     defs = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "attach_function_recovery"]
     assert len(defs) == 1
 

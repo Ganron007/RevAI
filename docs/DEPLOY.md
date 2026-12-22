@@ -41,10 +41,10 @@ See [`CONFIGURE.md`](CONFIGURE.md) for the full variable reference.
 ```
 
 This command:
-- Copies `revai/*` to `/opt/scripts/` (flat — includes `skills/`, `prompts/`, `recovery/` and `signatures/`).
+- Syncs all runtime modules (`revai/core/`, `revai/routes/`, `revai/quality/`, `skills/`, `prompts/`, `recovery/`, `signatures/`), `tests/`, `docs/`, and operator tools to `/opt/scripts/` using **`deploy-manifest.json`**, writes `/opt/scripts/.deploy-receipt.json`, and **prunes stale files** left over from prior deploys.
 - Builds the React Console UI via npm (`revai/ui`) and deploys it to `/opt/scripts/ui/`.
-- Copies every `tests/*.py` to `/opt/scripts/tests/` — the helpers (`_layout.py`, `conftest.py`) ship too, or VM collection aborts.
-- Copies `docs/` to `/opt/scripts/docs/`, so the VM runs the same documentation checks the repo does.
+- Ships every `tests/*.py` and test helper (`_layout.py`, `conftest.py`) to `/opt/scripts/tests/`.
+- Ships `docs/` to `/opt/scripts/docs/`, so the VM runs the same documentation checks the repo does.
 - Installs the operator tools — `run-watched.sh`, `instrument-live-log.sh`, `validate-ghidrasql-sql.py`, `winre-llm-env.sh`, `verify-release.sh` — to `/opt/scripts/`.
 - Deploys the bundled API lookup index to `/opt/revai/api_index/`; an index already on the VM is preserved unless `REVAI_FORCE_API_INDEX=1`.
 - Writes the pipeline commit to `/opt/revai/config/REVAI_COMMIT` (the provenance banner every artifact carries).

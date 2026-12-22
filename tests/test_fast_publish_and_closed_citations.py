@@ -19,17 +19,6 @@ import stage_orchestrator as so  # noqa: E402
 import v2_lib  # noqa: E402
 
 
-def test_legacy_publish_v2_gated_by_env(monkeypatch):
-    sha = "a" * 64
-    monkeypatch.delenv("REVAI_LEGACY_PUBLISH_V2", raising=False)
-    names_default = [n for n, _, _ in ps.build_stages(sha, None)]
-    assert "publish_v2" not in names_default
-    assert "publish_v3" in names_default
-
-    monkeypatch.setenv("REVAI_LEGACY_PUBLISH_V2", "1")
-    names_legacy = [n for n, _, _ in ps.build_stages(sha, None)]
-    assert "publish_v2" in names_legacy
-    assert "publish_v3" in names_legacy
 
 
 def test_stage_orchestrator_skips_run_publish_by_default(monkeypatch, tmp_path):
@@ -168,22 +157,6 @@ def test_rc38_iocs_provenance_fails_closed_on_ungrounded_ioc(tmp_path):
     assert res["ungrounded"][0]["value"] == "invented-not-in-evidence.invalid"
 
 
-def test_v2_still_graded_when_present_or_opted_in(monkeypatch, tmp_path):
-    sha = "d" * 64
-    case_root = tmp_path / sha
-    case_root.mkdir(parents=True)
-    (case_root / "REPORT-MASTER-v2.md").write_text("# short\n")
-    monkeypatch.delenv("REVAI_LEGACY_PUBLISH_V2", raising=False)
-    q_present = rq.evaluate_sha_publish_quality(tmp_path, sha, case_root=case_root)
-    assert q_present["checks"]["master_v2"].get("skipped") is not True
-    assert q_present["checks"]["master_v2"]["ok"] is False
-
-    case_empty = tmp_path / ("e" * 64)
-    case_empty.mkdir(parents=True)
-    monkeypatch.setenv("REVAI_LEGACY_PUBLISH_V2", "1")
-    q_opt = rq.evaluate_sha_publish_quality(tmp_path, "e" * 64, case_root=case_empty)
-    assert q_opt["checks"]["master_v2"].get("skipped") is not True
-    assert q_opt["checks"]["master_v2"]["ok"] is False
 
 
 def test_app_reports_endpoint_handles_v3_only_case(monkeypatch, tmp_path):

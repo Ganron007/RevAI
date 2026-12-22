@@ -283,19 +283,6 @@ def test_summarize_row_preserves_full_paths_and_frida_bytes_written(tmp_path, mo
     assert long_guid in pub_manifest, pub_manifest
 
 
-def test_deterministic_sections_cite_raw_locked_from_verdict():
-    import publish_report_v2 as pub
-
-    sections = pub._master_deterministic_sections_map(
-        {"sha256": SHA, "sample_path": "s.vir"},
-        {"verdict": "malicious", "locked_from": "Suspicious", "score": 30},
-        {"verdict": "malicious", "confidence": 90, "summary": "ok"},
-        None,
-        {},
-        reason="test",
-    )
-    assert "- verdict: Suspicious " in sections["2. Classification"]
-    assert "- **verdict:** Suspicious " in sections["Executive Summary"]
 
 
 def test_upx_unpack_isolates_output_dir(tmp_path, monkeypatch):

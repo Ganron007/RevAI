@@ -222,9 +222,10 @@ fi
 echo ""
 echo "--- Pipeline files ---"
 for f in intake_v2.py quick_scan_v2.py deep_dive_v2.py deep_dive_agentic.py \
-         yara_gen_v2.py publish_report_v2.py section_publisher.py audit_pipeline.py \
+         yara_gen_v2.py section_publisher.py audit_pipeline.py \
          stage_orchestrator.py pipeline_single.py report_quality.py \
-         app.py v2_lib.py agentic_langgraph.py v2_validate.py; do
+         app.py v2_lib.py agentic_langgraph.py v2_validate.py \
+         core/tool_manifest.py routes/samples.py quality/gates.py; do
   if [[ -e "/opt/scripts/$f" ]]; then ok "$f deployed"; else fail "$f not deployed — run ./scripts/deploy.sh"; fi
 done
 if [[ -e /opt/scripts/ui/index.html ]]; then

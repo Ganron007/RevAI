@@ -69,8 +69,8 @@ revai_tools_sec · revai_tools_sinks · revai_tools_audit
 
 The split is deliberate: the checklist already covers the static scanners, so the
 agent's inventory is the SQL-first RE core plus the extras that benefit from the
-model choosing when to call them. `REVAI_AGENTIC_ENGINE=custom` binds the whole
-26-tool registry to the loop.
+model choosing when to call them. (The legacy custom engine alias was retired in
+`v2.0.0`; `langgraph` is the sole agentic engine.)
 
 `load_skill` is bound to the agent graph as well as the registry. The deep-dive
 prompt instructs the model to load a procedure before doing the work it covers,

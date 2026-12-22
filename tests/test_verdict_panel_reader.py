@@ -86,7 +86,8 @@ def test_the_reader_does_not_match_prose_about_verdicts():
 def test_the_verdict_vocabulary_matches_the_verdict_engine():
     """Two lists of what a verdict can be is how they drift apart."""
     hs = _reader()
-    src = resolve("revai/v2_lib.py").read_text(encoding="utf-8", errors="replace")
+    from _layout import source
+    src = source("revai/v2_lib.py")
     # calibrate_verdict's accepted set, read from the engine rather than restated
     for word in ("malicious", "suspicious", "benign", "unknown"):
         assert word in src, (

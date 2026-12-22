@@ -139,10 +139,14 @@ def test_the_corpus_cap_is_env_configurable(monkeypatch):
     monkeypatch.setenv("REVAI_SOURCE_EVIDENCE_MAX_CHARS", "400000")
     import importlib
     import v2_lib
-    importlib.reload(v2_lib)
+    import core.evidence_pack as _ep
+    importlib.reload(_ep)
+    v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS = _ep.REPORT_SOURCE_EVIDENCE_MAX_CHARS
     assert v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS == 400000
     monkeypatch.setenv("REVAI_SOURCE_EVIDENCE_MAX_CHARS", "")
-    importlib.reload(v2_lib)
+    importlib.reload(_ep)
+    v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS = _ep.REPORT_SOURCE_EVIDENCE_MAX_CHARS
     assert v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS == 600000
-    importlib.reload(v2_lib)
+    importlib.reload(_ep)
+    v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS = _ep.REPORT_SOURCE_EVIDENCE_MAX_CHARS
     assert v2_lib.REPORT_SOURCE_EVIDENCE_MAX_CHARS == 600000

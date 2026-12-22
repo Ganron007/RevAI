@@ -53,9 +53,38 @@ def resolve(relpath: str) -> Path:
     return candidates[0]  # let the caller raise with the canonical path
 
 
+_SPLIT_SUBDIRS: dict[str, tuple[str, ...]] = {
+    "v2_lib.py": ("core",),
+    "app.py": ("routes",),
+    "report_quality.py": ("quality",),
+    "section_publisher.py": ("quality/repairs.py",),
+}
+
+
 def source(relpath: str) -> str:
-    """Read a module's text through :func:`resolve`."""
-    return resolve(relpath).read_text(errors="replace")
+    """Read a module's text through :func:`resolve`.
+
+    For v2.0.0 decomposed facades (`v2_lib.py`, `app.py`, `report_quality.py`,
+    `section_publisher.py`), appends their own submodule `.py` files so
+    contract tests inspect the real implementation without pulling unrelated
+    sibling files.
+    """
+    path = resolve(relpath)
+    text = path.read_text(errors="replace")
+    subdirs = _SPLIT_SUBDIRS.get(path.name)
+    if subdirs:
+        parts = [text]
+        for sub in subdirs:
+            target = path.parent / sub
+            if target.is_file():
+                parts.append(target.read_text(errors="replace"))
+            elif target.is_dir():
+                for py in sorted(target.glob("*.py")):
+                    if py.name == "__init__.py":
+                        continue
+                    parts.append(py.read_text(errors="replace"))
+        return "\n\n".join(parts)
+    return text
 
 
 def add_module_dir(relpath: str) -> None:
@@ -77,14 +106,18 @@ def code_files() -> list[Path]:
     catch -- the flat VM deploy has no such directory -- so enumeration goes
     through here instead of through a hand-written path.
 
-    Repo layout: <root>/revai/*.py. Flat layout: <root>/*.py (the deployed
-    scripts), which is where resolve() lands for any revai/<name>.py.
+    Repo layout: <root>/revai/*.py plus <root>/revai/{core,routes,quality}/**/*.py.
+    Flat layout: <root>/*.py plus <root>/{core,routes,quality}/**/*.py.
     """
     root = ROOT
-    repo_dir = root / "revai"
-    if repo_dir.is_dir():
-        return sorted(p for p in repo_dir.glob("*.py") if p.is_file())
-    return sorted(p for p in root.glob("*.py") if p.is_file())
+    subpkgs = ("core", "routes", "quality")
+    base = root / "revai" if (root / "revai").is_dir() else root
+    files: list[Path] = [p for p in base.glob("*.py") if p.is_file()]
+    for pkg in subpkgs:
+        sub = base / pkg
+        if sub.is_dir():
+            files.extend(p for p in sub.rglob("*.py") if p.is_file() and "__pycache__" not in p.parts)
+    return sorted(set(files))
 
 
 def bash_is_usable() -> bool:

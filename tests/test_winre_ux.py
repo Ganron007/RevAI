@@ -289,9 +289,8 @@ def test_a_small_dynamic_pack_renders_whole(tmp_path):
 # (a permanent shape error also fails the retry, so nothing is papered
 # over), and the response body is captured for diagnosis.
 def test_http400_retry_contract_is_in_the_loop():
-    import inspect
-    import v2_lib
-    src = inspect.getsource(v2_lib)
+    from _layout import source
+    src = source("revai/v2_lib.py")
     assert "retrying once" in src and "capacity error" in src, (
         "the 400-once retry must be in the llm_judge loop")
     assert "http_status not in {408, 425, 429}" in src
@@ -303,9 +302,8 @@ def test_http400_retry_contract_is_in_the_loop():
 
 
 def test_http400_retry_is_bounded_to_one():
-    import inspect
-    import v2_lib
-    src = inspect.getsource(v2_lib)
+    from _layout import source
+    src = source("revai/v2_lib.py")
     # The retry sets the same flag the same-effort retry uses, so a second
     # 400 on the same request breaks instead of looping.
     seg = src[src.find("if http_status == 400 and not same_effort_retry_done"):]

@@ -350,12 +350,8 @@ def build_stages(sha: str, intake_cmd: list[str] | None) -> list[tuple[str, list
     stages.append(("deep_dive", [sys.executable, str(SCRIPTS / "deep_dive_agentic.py"), sha],
                    _stage_timeout("REVAI_STAGE_TIMEOUT_DEEP_DIVE", 14400)))
     # Optional v4 function-recovery stage (opt-in, between deep dive and yara).
-    # Gated by REVAI_ENABLE_AGENTIC_RECOVERY=1 (legacy ENABLE_AGENTIC_RECOVERY
-    # honored). Never required for green -- recovery output feeds the reports.
-    _rec_enabled = (
-        os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY")
-        or os.environ.get("ENABLE_AGENTIC_RECOVERY", "0")
-    ).strip().lower() in ("1", "true", "yes")
+    # Gated by REVAI_ENABLE_AGENTIC_RECOVERY=1.
+    _rec_enabled = os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in ("1", "true", "yes")
     if _rec_enabled:
         stages.append((
             "function_recovery",
@@ -385,11 +381,6 @@ def build_stages(sha: str, intake_cmd: list[str] | None) -> list[tuple[str, list
           if os.environ.get("REVAI_ENABLE_BEHAVIOURAL_MODEL", "").strip().lower()
           in ("1", "true", "yes", "on") else []),
         ("yara_gen", [sys.executable, str(SCRIPTS / "yara_gen_v2.py"), sha], 1800),
-        *([("publish_v2",
-            [sys.executable, str(SCRIPTS / "publish_report_v2.py"), sha, "--template", "full"],
-            _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400))]
-          if os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower()
-          in ("1", "true", "yes", "on") else []),
         ("publish_v3", [sys.executable, str(SCRIPTS / "section_publisher.py"), sha],
          _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400)),
         ("audit", [sys.executable, str(SCRIPTS / "audit_pipeline.py"), sha, "--mode", "single"],

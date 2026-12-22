@@ -28,7 +28,16 @@ Evidence blocks below are copied from the real EVIDENCE-BUNDLE.md headings.
 from __future__ import annotations
 
 import json
+import os
 import sys
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _v2_run_mode(monkeypatch):
+    monkeypatch.setenv('REVAI_RUN_MODE', 'agentic')
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent

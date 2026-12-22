@@ -18,8 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
 from ioc_confidence import annotate as annotate_ioc_confidence  # noqa: E402
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
-    McpGhidraClient,
     audit_write,
     case_dir,
     goodware_fp_scan,
@@ -89,7 +89,7 @@ def collect_strings(session_id: str, ida_id: str | None, verdict: dict | None,
     sql_g = "SELECT content FROM strings WHERE length(content) >= 8 ORDER BY length(content) DESC LIMIT 80"
     # Ghidra may be down (e.g. analyzeHeadless died) — never abort yara_gen.
     try:
-        client = McpGhidraClient()
+        client = get_ghidra_sql_client()
         try:
             r = client.ghidra_query(session_id, sql_g, max_rows=80)
             for row in r.get("rows") or []:

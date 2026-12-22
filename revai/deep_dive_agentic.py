@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
-    McpGhidraClient,
     LOGS_DIR,
     case_dir,
     calibrate_verdict,
@@ -772,7 +772,7 @@ class ToolRegistry:
         sql = (args.get("sql") or "").strip()
         if not sql:
             return {"error": "ghidra_query requires non-empty args.sql"}
-        client = McpGhidraClient()
+        client = get_ghidra_sql_client()
         try:
             return client.ghidra_query(session_id, sql, max_rows=args.get("max_rows", 200))
         finally:
@@ -950,7 +950,7 @@ def _seed_signal_extractors(history: list, findings: dict, session: dict, sha: s
         ghidra_sid = session.get("ghidra_session_id") or session.get("session_id")
         if not ghidra_sid:
             return
-        client = McpGhidraClient()
+        client = get_ghidra_sql_client()
         try:
             aa = extract_anti_analysis(client, ghidra_sid)
             dr = extract_dynamic_resolve(client, ghidra_sid)
@@ -1326,8 +1326,7 @@ def _run_payload_sql_pass(payload_path: str, *, sha: str, tools_raw: dict,
     # Same enable gate as the recovery stage: the SQL engines are its
     # substrate, so an operator that disabled recovery does not get surprise
     # server startups from the deep dive.
-    enabled = (os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY")
-               or os.environ.get("ENABLE_AGENTIC_RECOVERY", "")).strip().lower()
+    enabled = (os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY") or "").strip().lower()
     if enabled not in ("1", "true", "yes", "on"):
         record["ok"] = True
         record["skipped_reason"] = "not_applicable:REVAI_ENABLE_AGENTIC_RECOVERY off"
@@ -2656,11 +2655,13 @@ def langgraph_helpers() -> dict:
 
 def agentic_deep_dive(sha: str, max_steps: int = MAX_STEPS) -> dict:
     engine = (os.environ.get("REVAI_AGENTIC_ENGINE") or "langgraph").strip().lower()
-    if engine not in ("langgraph", "custom"):
+    if engine == "custom":
+        raise ValueError("REVAI_AGENTIC_ENGINE=custom was retired in v2.0.0; use langgraph")
+    if engine != "langgraph":
         print(f"[deep_dive_agentic] unknown engine={engine!r}; using langgraph", flush=True)
         engine = "langgraph"
 
-    if engine == "langgraph":
+    if True:
         # RC-53 (plan #20): REVAI_DEEP_DIVE_GRAPH=1 switches this dive to the
         # DOMAIN-NODE mode of the SAME substrate — agentic_langgraph already
         # implements the domain graph behind REVAI_DOMAIN_GRAPH (the #26
@@ -2712,7 +2713,7 @@ def main():
     ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
     ap.add_argument(
         "--engine",
-        choices=("langgraph", "custom"),
+        choices=("langgraph",),
         default=None,
         help="Override REVAI_AGENTIC_ENGINE (default: langgraph)",
     )

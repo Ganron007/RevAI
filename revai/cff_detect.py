@@ -11,7 +11,8 @@ import json
 import time
 import os
 sys.path.insert(0, "/opt/scripts")
-from v2_lib import McpGhidraClient, SESSIONS_DIR  # noqa
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
+from v2_lib import SESSIONS_DIR  # noqa
 
 # Step 1: get functions (top 50 by size, since CFF targets are usually big)
 SQL_FUNCS = """
@@ -53,7 +54,7 @@ print(f"cff_detect: session_id={SID}")
 marker_dir = "/opt/samples/logs/cff-detector"
 os.makedirs(marker_dir, exist_ok=True)
 
-c = McpGhidraClient()
+c = get_ghidra_sql_client()
 try:
     # Step 1
     funcs = c.ghidra_query(SID, SQL_FUNCS)

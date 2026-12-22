@@ -9,7 +9,16 @@ for the dynamic gates to misparse. With a detonation the LLM path is
 unchanged.
 """
 import json
+import os
 import sys
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _v2_run_mode(monkeypatch):
+    monkeypatch.setenv('REVAI_RUN_MODE', 'agentic')
+
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -76,63 +85,7 @@ def test_the_renderer_quotes_the_status_and_cites_it():
     assert "# 5. Behavioral Analysis" in master
 
 
-# ------------------------------------------------------------- technical v2
-def _fake_llm_recording_titles(monkeypatch, import_name):
-    import importlib
-    mod = importlib.import_module(import_name)
-    requested: list[str] = []
-
-    def fake(prompt, **kwargs):
-        head = prompt.split("Rules", 1)[0]
-        titles = [t for t in mod.TECHNICAL_REPORT_SECTIONS if f"- {t}" in head]
-        requested.extend(titles)
-        body = "\n\n".join(
-            f"## {t}\n\nGrounded analysis of {t.split('. ', 1)[-1]} explains "
-            "the observed artifact, its source and the limits of the finding. "
-            "The import table is small and the strings are listed in the "
-            "evidence appendix."
-            for t in titles)
-        return structured_tool_response(body), {"markdown": body}
-
-    monkeypatch.setattr(mod, "llm_report_structured", fake)
-    return requested
-
-
-def test_no_detonation_renders_section5_without_an_llm_call(monkeypatch):
-    import publish_report_v2 as pub
-    requested = _fake_llm_recording_titles(monkeypatch, "publish_report_v2")
-    md, audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE",
-        dynamic_status=_record(winre_ran=None)["status"])
-    assert "5. Behavioral & Dynamic Analysis" not in requested, requested
-    assert "No runtime-analysis mechanism observed this sample" in md
-    assert _STATUS_SENTENCE in md
-    assert any(a.get("deterministic") for a in audits)
-    assert not errors, errors
-
-
-def test_a_detonation_keeps_the_llm_path_for_section5(monkeypatch):
-    import publish_report_v2 as pub
-    requested = _fake_llm_recording_titles(monkeypatch, "publish_report_v2")
-    md, _audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE",
-        dynamic_status=_record(winre_ran=True)["status"])
-    assert "5. Behavioral & Dynamic Analysis" in requested, requested
-    assert "No runtime-analysis mechanism observed this sample" not in md
-    assert not errors, errors
-
-
-def test_an_unknown_status_defaults_to_the_llm_path(monkeypatch):
-    import publish_report_v2 as pub
-    requested = _fake_llm_recording_titles(monkeypatch, "publish_report_v2")
-    _md, _audits, errors = pub.generate_technical_chunked(
-        {"sha256": SHA, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE",
-        dynamic_status=None)
-    assert "5. Behavioral & Dynamic Analysis" in requested, requested
-    assert not errors, errors
+# ------------------------------------------------------------- technical v2 (retired in v2.0.0)
 
 
 # ------------------------------------------------------------------- gates

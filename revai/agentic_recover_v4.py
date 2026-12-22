@@ -30,8 +30,8 @@ V4_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(V4_ROOT))
 sys.path.insert(0, V2_SCRIPTS)
 
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
-    McpGhidraClient,
     case_dir,
     audit_write,
     ensure_pipeline_runtime_env,
@@ -78,9 +78,8 @@ def _env_float(name: str, legacy: str, default: float) -> float:
 
 
 def recovery_enabled() -> bool:
-    """Gated by REVAI_ENABLE_AGENTIC_RECOVERY=1 (legacy ENABLE_AGENTIC_RECOVERY honored)."""
-    return (os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY") or os.environ.get(
-        "ENABLE_AGENTIC_RECOVERY", "0")).strip().lower() in (
+    """Gated by REVAI_ENABLE_AGENTIC_RECOVERY=1."""
+    return os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
 
@@ -571,7 +570,7 @@ def main():
         print(f"[agentic_recover_v4] not_applicable (no ghidra project) -> {recovery_path}")
         return
 
-    client = McpGhidraClient()
+    client = get_ghidra_sql_client()
     try:
         audit_write(sha, {"source": "agentic_recover_v4", "phase": "start", "model": model})
 

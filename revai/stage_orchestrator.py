@@ -551,10 +551,7 @@ class StageRunner:
 
         Skips (rc=0, skipped=True) unless REVAI_ENABLE_AGENTIC_RECOVERY=1.
         """
-        enabled = (
-            os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY")
-            or os.environ.get("ENABLE_AGENTIC_RECOVERY", "0")
-        ).strip().lower() in ("1", "true", "yes")
+        enabled = os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in ("1", "true", "yes")
         if not enabled:
             print("[orchestrator] run_function_recovery skipped (env not set)", flush=True)
             return {"ok": True, "rc": 0, "skipped": True, "sha256": self.sha, "tool": "run_function_recovery"}
@@ -751,71 +748,25 @@ class StageRunner:
                 "rc": out.get("rc", 1), "tool": "run_winre_dynamic"}
 
     def run_publish(self) -> dict:
-        if os.environ.get("REVAI_LEGACY_PUBLISH_V2", "").strip().lower() not in (
-            "1", "true", "yes", "on"
-        ):
-            skipped = {
-                "ok": True,
-                "rc": 0,
-                "skipped": True,
-                "tool": "run_publish",
-                "elapsed_s": 0.0,
-                "sha256": self.sha,
-                "reason": "REVAI_LEGACY_PUBLISH_V2 disabled (v3-only default)",
-            }
-            self.events.append({
-                "type": "tool_result",
-                "tool": "run_publish",
-                "rc": 0,
-                "ok": True,
-                "skipped": True,
-                "elapsed_s": 0.0,
-                "ts": _utc(),
-            })
-            return skipped
-        guard = self._report_failure_guard("run_publish")
-        if guard is not None:
-            return guard
-        blocked = self._claim_report_stage("run_publish")
-        if blocked is not None:
-            return blocked
-        preflight = self._prepare_publish("run_publish")
-        if preflight is not None:
-            self._mark_report_terminal("run_publish", preflight)
-            return preflight
-        hitl = os.environ.get("REVAI_HITL_VERDICT", "").strip().lower() in ("1", "true", "yes")
-        v = _verdicts(self.sha)
-        if hitl and v.get("conflict"):
-            entry = {
-                "type": "hitl_stop",
-                "tool": "run_publish",
-                "reason": f"quick={v['quick']} deep={v['deep']}",
-                "ts": _utc(),
-            }
-            self.events.append(entry)
-            stopped = {
-                "ok": False, "skipped": True, "hitl": True, "rc": 1,
-                "failure_reason": "hitl_verdict_conflict",
-                **entry,
-            }
-            self._mark_report_terminal("run_publish", stopped)
-            return stopped
-        prereq = self._ensure_yara_artifacts()
-        if prereq is not None:
-            self._mark_report_terminal("run_publish", prereq)
-            return prereq
-        out = self._run(
-            "run_publish",
-            [
-                sys.executable, str(SCRIPTS / "publish_report_v2.py"),
-                self.sha, "--template", "full",
-            ],
-            _stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400),
-            retry_timeouts=False,
-        )
-        if not out.get("ok"):
-            self._mark_report_terminal("run_publish", out)
-        return out
+        skipped = {
+            "ok": True,
+            "rc": 0,
+            "skipped": True,
+            "tool": "run_publish",
+            "elapsed_s": 0.0,
+            "sha256": self.sha,
+            "reason": "legacy v2 publisher retired in v2.0.0 (v3 single-pass sole publisher)",
+        }
+        self.events.append({
+            "type": "tool_result",
+            "tool": "run_publish",
+            "rc": 0,
+            "ok": True,
+            "skipped": True,
+            "elapsed_s": 0.0,
+            "ts": _utc(),
+        })
+        return skipped
 
     def run_section_publish(self) -> dict:
         guard = self._report_failure_guard("run_section_publish")
@@ -1395,9 +1346,7 @@ def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
         "1", "true", "yes",
     )
     function_recovery_on = (
-        (os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY")
-         or os.environ.get("ENABLE_AGENTIC_RECOVERY", "0"))
-        .strip().lower() in ("1", "true", "yes")
+        os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in ("1", "true", "yes")
     )
     try:
         from depth_agent import depth_requested

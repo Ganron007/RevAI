@@ -27,12 +27,12 @@ def test_the_publish_timeout_covers_26_llm_calls():
 
 def test_both_publish_stages_share_the_knob():
     src = (resolve("revai/pipeline_single.py")).read_text(encoding="utf-8")
-    assert src.count('_stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH"') == 2, (
-        "publish_v2 and publish_v3 must both honour the knob")
+    assert src.count('_stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH"') == 1, (
+        "publish_v3 must honour the knob (publish_v2 retired in v2.0.0)")
     orchestrator = (resolve("revai/stage_orchestrator.py")).read_text(
         encoding="utf-8")
     assert orchestrator.count(
-        '_stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400)') == 2
+        '_stage_timeout("REVAI_STAGE_TIMEOUT_PUBLISH", 14400)') == 1
 
 
 def test_the_env_override_still_wins(monkeypatch):

@@ -16,10 +16,16 @@ import json
 import re
 from typing import Any
 
-from citation_syntax import (
-    is_disassembly_listing_line,
-    strip_citation_annotations,
-)
+if __package__:
+    from revai.citation_syntax import (
+        is_disassembly_listing_line,
+        strip_citation_annotations,
+    )
+else:
+    from citation_syntax import (
+        is_disassembly_listing_line,
+        strip_citation_annotations,
+    )
 
 BLOCK_KINDS = (
     "observation",

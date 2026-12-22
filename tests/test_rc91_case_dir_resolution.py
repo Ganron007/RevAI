@@ -103,24 +103,23 @@ def test_an_ambiguous_mode_never_guesses(_logs_dir, capsys):
     assert "cannot be inferred" in capsys.readouterr().err
 
 
-def test_no_mode_dirs_at_all_still_uses_the_flat_dir(_logs_dir):
-    """A genuinely legacy flat layout is the one correct flat answer."""
-    assert v2_lib.case_dir(SHA) == _logs_dir / SHA
 
 
 # ------------------------------------------------------- 3. loud empty results
-def test_a_missing_case_dir_is_named_not_silent(_logs_dir, capsys):
+def test_a_missing_case_dir_is_named_not_silent(_logs_dir, capsys, monkeypatch):
+    # v2.0.0: flat fallback is retired; with an explicit mode on an empty root,
+    # the absence of artifacts is reported loudly on stderr (never silent).
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     md = v2_lib.build_section_row_manifest(SHA, "4. Static Code Analysis")
     assert md == "", md
     err = capsys.readouterr().err
-    assert "case directory does not exist" in err, err
-    # No mode directory exists, so the flat path is what was read -- and the
-    # message names exactly that, which is the point.
-    assert str(_logs_dir / SHA) in err, err
+    assert "none were found" in err, err
+    assert str(_logs_dir / SHA / "agentic") in err, err
 
 
-def test_absent_artifacts_are_named_not_silent(_logs_dir, capsys):
+def test_absent_artifacts_are_named_not_silent(_logs_dir, capsys, monkeypatch):
     """The case dir exists but the artifacts do not: still not a bare empty."""
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     (_logs_dir / SHA / "agentic").mkdir(parents=True)
     md = v2_lib.build_section_row_manifest(SHA, "4. Static Code Analysis")
     assert md == "", md
@@ -129,8 +128,9 @@ def test_absent_artifacts_are_named_not_silent(_logs_dir, capsys):
     assert "artifacts are absent" in err, err
 
 
-def test_the_frontier_names_the_same_failures(_logs_dir, capsys):
+def test_the_frontier_names_the_same_failures(_logs_dir, capsys, monkeypatch):
     """The frontier had the identical silent-empty defect."""
+    monkeypatch.setenv("REVAI_RUN_MODE", "agentic")
     (_logs_dir / SHA / "agentic").mkdir(parents=True)
     out = v2_lib.build_section_frontier(
         SHA, "4. Static Code Analysis", "## 4. Static Code Analysis\n")

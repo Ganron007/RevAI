@@ -552,46 +552,8 @@ def _section_doc(locator: str) -> dict:
     }]}}
 
 
-def test_unresolved_citations_are_reported_for_a_section(tmp_path):
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    (case / "deep_dive").mkdir(parents=True)
-    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
-        "yara": {"matches": [{"rule": "domain"}]},
-    }), encoding="utf-8")
-    bad = PUB._unresolved_citations(_section_doc("rule=absent"), case)
-    good = PUB._unresolved_citations(_section_doc("rule=domain"), case)
-    assert len(bad) == 1, bad
-    assert bad[0]["locator"] == "rule=absent", bad
-    assert bad[0]["source"] == "yara", bad
-    assert good == [], good
 
 
-def test_a_citation_repair_is_kept_only_when_it_resolves_more(tmp_path, monkeypatch):
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    (case / "deep_dive").mkdir(parents=True)
-    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
-        "yara": {"matches": [{"rule": "domain"}]},
-    }), encoding="utf-8")
-
-    original = _section_doc("rule=absent")
-
-    # A repair that fixes the citation is kept.
-    monkeypatch.setattr(PUB, "llm_report_structured",
-                        lambda *a, **k: ({}, _section_doc("rule=domain")))
-    parsed, remaining = PUB.repair_section_citations(
-        "p", original, case, section_only=True, heading_level=2, label="t")
-    assert remaining == 0
-    assert parsed["document"]["sections"][0]["blocks"][0]["row_or_rule"] == "rule=domain"
-
-    # A repair that is no better must not replace the original.
-    monkeypatch.setattr(PUB, "llm_report_structured",
-                        lambda *a, **k: ({}, _section_doc("rule=still_absent")))
-    parsed2, remaining2 = PUB.repair_section_citations(
-        "p", original, case, section_only=True, heading_level=2, label="t")
-    assert parsed2 is original
-    assert remaining2 == 1
 
 
 # --------------------------------------------------------------------------
@@ -625,65 +587,12 @@ def _rc89_case(tmp_path) -> Path:
     return case
 
 
-def test_the_correction_note_lists_the_paths_that_exist(tmp_path):
-    """A mis-cited field must be answered with the real sibling paths."""
-    import publish_report_v2 as PUB
-    case = _rc89_case(tmp_path)
-    note = PUB._citation_correction_note([
-        {"source": "malcat", "query": "deep_dive/01-tools-raw.json",
-         "locator": "$.malcat.file_summary.size", "status": "unresolved-row",
-         "reason": "absent"},
-        {"source": "floss", "query": "quick_scan/00-tools-raw.json",
-         "locator": "$.floss.static_strings", "status": "unresolved-row",
-         "reason": "absent"},
-    ], case)
-    assert "$.malcat.file_summary.file_size" in note, note
-    assert "$.floss.strings" in note, note
-    assert "$.floss.string_count" in note, note
-    # The invented spellings are named as absent, never offered as valid.
-    assert "`$.malcat.file_summary.size` does not exist" in note, note
-    assert "not on this list does not exist" in note, note
 
 
-def test_an_invented_intermediate_node_is_answered_by_its_real_parent(tmp_path):
-    r"""`$.frida_trace.frida_coverage.*` must resolve to `$.frida_trace.*`.
-
-    The writer invented a `frida_coverage` (and separately a `hook_coverage`)
-    node that does not exist; the fields sit directly on `frida_trace`.
-    """
-    import publish_report_v2 as PUB
-    case = _rc89_case(tmp_path)
-    paths = PUB._existing_locator_paths(
-        "frida", "deep_dive/02-dynamic-pack.json",
-        "$.frida_trace.frida_coverage.frida_endpoint_count", case)
-    assert "$.frida_trace.endpoint_count" in paths, paths
-    assert not any("frida_coverage" in p for p in paths), paths
 
 
-def test_an_out_of_range_index_is_answered_with_the_real_length(tmp_path):
-    """A CSV row number used as a JSON index gets the artifact's real size."""
-    import publish_report_v2 as PUB
-    case = _rc89_case(tmp_path)
-    paths = PUB._existing_locator_paths(
-        "procmon", "deep_dive/02-dynamic-pack.json",
-        "procmon_sample_events[82577]", case)
-    assert paths and "list of 70 items" in paths[0], paths
-    assert "0..69" in paths[0], paths
 
 
-def test_locator_hints_fail_open_when_the_artifact_is_unreadable(tmp_path):
-    """A missing artifact must not break the correction note."""
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    case.mkdir(parents=True)
-    note = PUB._citation_correction_note([
-        {"source": "malcat", "query": "deep_dive/01-tools-raw.json",
-         "locator": "$.malcat.file_summary.size", "status": "unresolved-row",
-         "reason": "absent"},
-    ], case)
-    # The failure is still reported; only the hint block is absent.
-    assert "$.malcat.file_summary.size" in note, note
-    assert "does not exist. The paths that DO exist" not in note, note
 
 
 # --------------------------------------------------------------------------
@@ -953,33 +862,6 @@ def test_an_unknown_source_is_still_rejected(tmp_path):
 # RC-22 (2026-10-26, run a16be1aa): a single-section technical chunk that
 # returns nothing must be retried once, not silently lost.
 # --------------------------------------------------------------------------
-def test_a_failed_single_section_chunk_is_retried_once(monkeypatch):
-    import publish_report_v2 as pub
-    from _report_fixtures import structured_tool_response
-
-    prompts: list[str] = []
-
-    def fake_llm(prompt, **kwargs):
-        prompts.append(prompt)
-        head = prompt.split("Rules", 1)[0]
-        titles = [t for t in pub.TECHNICAL_REPORT_SECTIONS if f"- {t}" in head]
-        if "## RETRY" not in prompt:
-            raise RuntimeError("HTTP Error 500: Internal Server Error")
-        body = "\n\n".join(
-            f"## {t}\n\nGrounded analysis of {t.split('. ', 1)[-1]} explains "
-            "the observed artifact, its source and the limits of the finding. "
-            "The file has one section. The import table is small."
-            for t in titles)
-        return structured_tool_response(body)
-
-    monkeypatch.setattr(pub, "llm_report", fake_llm)
-    md, _audits, _errors = pub.generate_technical_chunked(
-        {"sha256": "b" * 64, "sample_path": "/x", "project_name": "p"},
-        {}, {}, {}, [], "EVIDENCE")
-
-    assert any("## RETRY" in p for p in prompts), \
-        "a failed single-section chunk was not retried"
-    assert md.strip(), "the retry did not recover any section"
 
 
 # --------------------------------------------------------------------------
@@ -1065,63 +947,10 @@ def _verdict_section(markdown: str) -> dict:
                             "row_or_rule": "$.malcat.file_summary.type"}]}]}}
 
 
-def test_a_contradictory_verdict_in_a_section_is_repaired(tmp_path, monkeypatch):
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    (case / "deep_dive").mkdir(parents=True)
-    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
-        "malcat": {"file_summary": {"type": "PE32"}},
-    }), encoding="utf-8")
-    original = _verdict_section(
-        "# 1. Executive Summary\n\nThe package is vendor-signed. "
-        "Verdict: benign SDK component; no further triage needed.\n")
-    corrected = _verdict_section(
-        "# 1. Executive Summary\n\nThe package is vendor-signed. "
-        "The locked report verdict is suspicious.\n")
-    monkeypatch.setattr(PUB, "llm_report_structured", lambda *a, **k: ({}, corrected))
-    parsed, remaining = PUB.repair_section_citations(
-        "p", original, case, section_only=True, heading_level=2, label="t",
-        expected_verdict="suspicious")
-    assert parsed is corrected, "the verdict repair was not kept"
-    assert remaining == 0
 
 
-def test_a_verdict_repair_that_still_contradicts_is_rejected(tmp_path, monkeypatch):
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    (case / "deep_dive").mkdir(parents=True)
-    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
-        "malcat": {"file_summary": {"type": "PE32"}},
-    }), encoding="utf-8")
-    original = _verdict_section(
-        "# 1. Executive Summary\n\nVerdict: benign SDK component.\n")
-    still_bad = _verdict_section(
-        "# 1. Executive Summary\n\nVerdict: benign SDK component.\n")
-    monkeypatch.setattr(PUB, "llm_report_structured", lambda *a, **k: ({}, still_bad))
-    parsed, _remaining = PUB.repair_section_citations(
-        "p", original, case, section_only=True, heading_level=2, label="t",
-        expected_verdict="suspicious")
-    assert parsed is original, "a still-contradictory repair was kept"
 
 
-def test_a_consistent_section_costs_no_extra_call(tmp_path, monkeypatch):
-    import publish_report_v2 as PUB
-    case = tmp_path / "logs" / SHA / "scripted"
-    (case / "deep_dive").mkdir(parents=True)
-    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
-        "malcat": {"file_summary": {"type": "PE32"}},
-    }), encoding="utf-8")
-    section = _verdict_section(
-        "# 1. Executive Summary\n\nThe locked report verdict is suspicious.\n")
-    called = []
-    monkeypatch.setattr(PUB, "llm_report_structured",
-                        lambda *a, **k: called.append(1) or ({}, section))
-    parsed, remaining = PUB.repair_section_citations(
-        "p", section, case, section_only=True, heading_level=2, label="t",
-        expected_verdict="suspicious")
-    assert parsed is section
-    assert remaining == 0
-    assert not called, "a consistent section triggered a repair call"
 
 
 # --------------------------------------------------------------------------
@@ -1739,22 +1568,6 @@ def test_listing_lines_with_long_byte_dumps_and_missing_mnemonics():
 # panel (rendered moments later) stated the right verdict. The master path
 # already rendered the panel BEFORE its lock (RC-42); the technical path now
 # does the same.
-def test_technical_verdict_panel_must_render_before_the_verdict_lock():
-    """Order pin: in the technical path, ensure_verdict_panel precedes the
-    cross_stage_verdict_lock call. The master path has had this since RC-42;
-    re-run 8 proved the technical path still locked before rendering."""
-    pub = open(_layout_path(), encoding="utf-8").read()
-    panel_calls = [i for i in range(len(pub))
-                   if pub.startswith("tech_md = ensure_verdict_panel(tech_md", i)]
-    lock_call = pub.find("tech_verdict_lock = cross_stage_verdict_lock(")
-    assert lock_call != -1
-    assert panel_calls, "the technical path never renders the verdict panel"
-    # The panel render immediately before the lock (the write-path render
-    # after it is idempotent and stays).
-    pre_lock = [i for i in panel_calls if i < lock_call]
-    assert pre_lock, (
-        "ensure_verdict_panel must run BEFORE the technical verdict lock — "
-        "the lock ran on a panel-less report and read 'unknown' (re-run 8)")
 
 
 def _layout_path() -> str:
@@ -1762,18 +1575,6 @@ def _layout_path() -> str:
     return _p.__file__
 
 
-def test_panel_before_lock_makes_the_extractor_see_the_verdict():
-    """The mechanism: without a panel the extractor returns None ("unknown");
-    after ensure_verdict_panel it returns the published label — so the lock
-    must run on the panel-bearing report."""
-    import publish_report_v2 as _p
-    from v2_lib import ensure_verdict_panel, infer_publish_verdict_from_markdown
-    md = "# Technical Report — sample\n\nSome cited analysis body.\n"
-    before = infer_publish_verdict_from_markdown(md)
-    after = infer_publish_verdict_from_markdown(
-        ensure_verdict_panel(md, "malicious"))
-    assert before in (None, "unknown"), before
-    assert after == "malicious", after
 
 # ---------------------------------------------------------------- RC-82-d
 # Re-run 5 (2026-11-19): 8 unresolved-rows, all `source: emulation_oracle,

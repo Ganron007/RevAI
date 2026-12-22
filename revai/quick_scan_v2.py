@@ -23,11 +23,11 @@ from steering import (  # noqa: E402
     record_steering,
     steering_block,
 )
+from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
     LOGS_DIR,
     case_dir,
     TOOL_MANIFEST,
-    McpGhidraClient,
     audit_write,
     cap_rows_for_prompt,
     capa_analyze,
@@ -137,7 +137,7 @@ def load_ghidra_imports_sidecar(sha: str) -> list[dict]:
         return []
 
 
-def gather_ghidra(client: McpGhidraClient, session_id: str, sha: str) -> list:
+def gather_ghidra(client, session_id: str, sha: str) -> list:
     out = []
     for key, label, sql in GHIDRA_EVIDENCE:
         try:
@@ -426,7 +426,7 @@ def main():
     ida_id = session.get("ida_session_id")
 
     def run_ghidra():
-        c = McpGhidraClient()
+        c = get_ghidra_sql_client()
         try:
             return gather_ghidra(c, session_id, args.sha256)
         finally:

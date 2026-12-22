@@ -55,7 +55,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from v2_lib import case_dir
+if __package__:
+    from revai.core.evidence_pack import case_dir
+else:
+    from core.evidence_pack import case_dir
 
 # Paths (must match mcp_ghidra.py conventions)
 SESSIONS_DIR = Path("/opt/samples/sessions")
@@ -387,14 +390,16 @@ class GhidraSqlClient:
             "sha256": sha,
         }
 
-    def close(self, session_id: str) -> None:
-        """Drop one session's claim on its server.
+    def close(self, session_id: str | None = None) -> None:
+        """Drop one session's claim on its server (no-op when session_id is omitted).
 
         Deliberately does NOT kill the server: since 2026-09-28 the server is
         owned process-wide (`_SHARED_SERVERS`) and shared by every session and
         thread, so killing it here took away a server other in-flight queries
         were using. `close_all()` tears it down once at process exit.
         """
+        if session_id is None:
+            return
         with self._servers_lock:
             entry = self._servers.pop(session_id, None)
         if entry is None:
