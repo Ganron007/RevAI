@@ -2504,8 +2504,7 @@ def _semantic_review_batch(batch: list[dict], *,
             # The reviewer fails closed on malformed structured output below,
             # but transient HTTP 5xx/transport failures and Agnes aborts should
             # use the client's bounded retry budget without disabling Thinking.
-            prompt, max_retries=3, timeout_s=600, max_tokens_override=8192,
-            temperature_override=0.0, budget_s=budget_s,
+            prompt, max_retries=3, budget_s=budget_s,
             tools=[_CLAIM_REVIEW_TOOL],
             tool_choice={"type": "function", "function": {
                 "name": "submit_claim_reviews"}},

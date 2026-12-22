@@ -35,9 +35,12 @@ dist/
 
 # Secrets / config with real keys (never commit these)
 config/*.env
+config/*.env.*
 config/llm.env
 secrets/
 *.env
+*.env.*
+!*.env.template
 
 # Pipeline output directories
 samples/

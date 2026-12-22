@@ -553,7 +553,7 @@ def agent_graph_mermaid() -> dict:
             "model": os.environ.get("REVAI_LLM_MODEL") or "configured-llm",
             "api_key": os.environ.get("REVAI_LLM_API_KEY") or "not-used",
             "base_url": (os.environ.get("REVAI_LLM_API_URL") or "http://127.0.0.1").rstrip("/"),
-            "temperature": 0.0,
+            "temperature": get_llm_temperature(),
         })
         agent = create_react_agent(model, tools=[placeholder], prompt="")
         graph = agent.get_graph()
