@@ -1369,20 +1369,66 @@ _REPORT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def sanitize_report_markdown(markdown: str) -> str:
-    """Strip control characters a published report must never carry.
+    """Strip control characters and formatting artifacts a published report
+    must never carry (post-audit hygiene).
 
-    Applied at the write boundary of every published markdown artifact, on top
-    of the source-side fix (the IoC extractors no longer emit control
-    characters), so a value that reaches the report through ANY other artifact
-    path is still cleaned. Citation integrity is preserved because the source
-    fix makes every downstream copy of an indicator -- iocs.json, the row
-    manifests, the writer prompt, the citation -- clean before this boundary
-    ever sees it; the boundary cannot desynchronize a citation from its
-    manifest for artifacts produced by the fixed pipeline.
+    * Removes C0/DEL control characters (RC-47).
+    * Neutralizes leaked JSONPath / raw-artifact comment lines that look like
+      Markdown H1 headings (e.g. `# $.malcat.file_summary`,
+      `# deep_dive/01-tools-raw.json`) outside fenced code blocks.
+    * Closes unclosed Markdown table divider/row lines missing a trailing `|`.
     """
     if not markdown:
         return markdown
-    return _REPORT_CONTROL_RE.sub("", markdown)
+    cleaned = _REPORT_CONTROL_RE.sub("", markdown)
+    out_lines: list[str] = []
+    in_fence = False
+    for line in cleaned.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+        if not in_fence:
+            if re.match(r"^#\s+(?:\$\.|deep_dive/|quick_scan/)", stripped):
+                # Convert leaked JSONPath/artifact comment heading to a plain note line.
+                out_lines.append("`" + stripped[2:].strip() + "`")
+                continue
+            if stripped.startswith("|") and not line.rstrip().endswith("|") and stripped.count("|") >= 2:
+                out_lines.append(line.rstrip() + " |")
+                continue
+        out_lines.append(line)
+    # Normalize mismatched pipe counts inside contiguous Markdown table blocks.
+    norm_lines: list[str] = []
+    idx = 0
+    in_fence = False
+    while idx < len(out_lines):
+        ln = out_lines[idx]
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            norm_lines.append(ln)
+            idx += 1
+            continue
+        if not in_fence and ln.lstrip().startswith("|") and ln.rstrip().endswith("|"):
+            block = [ln]
+            j = idx + 1
+            while j < len(out_lines) and out_lines[j].lstrip().startswith("|") and out_lines[j].rstrip().endswith("|"):
+                block.append(out_lines[j])
+                j += 1
+            if len(block) >= 2 and re.fullmatch(r"[\s|:-]+", block[1]):
+                expected_pipes = block[0].count("|")
+                for bi, bl in enumerate(block):
+                    pc = bl.count("|")
+                    if pc < expected_pipes:
+                        pad = " --- |" if bi == 1 else "  |"
+                        block[bi] = bl.rstrip() + pad * (expected_pipes - pc)
+            norm_lines.extend(block)
+            idx = j
+            continue
+        norm_lines.append(ln)
+        idx += 1
+    suffix = "\n" if cleaned.endswith("\n") else ""
+    return "\n".join(norm_lines) + suffix
 
 
 def prepend_verdict_calibration_note(

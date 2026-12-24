@@ -134,6 +134,7 @@ _GENERIC_TOKENS = {
     "advapi32.dll", "ntdll", "ntdll.dll", "msvcrt", "msvcrt.dll",
     "gdi32", "gdi32.dll", "ole32", "ole32.dll", "shell32", "shell32.dll",
     "ws2_32", "ws2_32.dll", "vcruntime140.dll", "ucrtbase.dll",
+    "crypt32", "crypt32.dll", "sechost.dll", "rpcrt4.dll", "bcrypt.dll",
     "exitprocess", "loadlibrarya", "loadlibraryw", "loadlibraryexa",
     "loadlibraryexw", "getprocaddress", "virtualalloc", "virtualprotect",
     "virtualfree", "createthread", "createprocessa", "createprocessw",
@@ -161,7 +162,30 @@ _GENERIC_MARKERS = (
     "this program cannot be run in dos mode", "<?xml", "manifestversion",
     "assemblyidentity", "requestedexecutionlevel", "urn:schemas-microsoft-com",
     "mscoree", ".net framework", "all rights reserved",
+    "ftp@example.com", "example.com", "curl.haxx.se",
+    "application/octet-stream", "text/plain", "text/html",
+    "no_proxy", "http_proxy", "all_proxy", "no error",
+    "()*+,-./", "0123456789", "c2345678",
+    "software\\classes", "system\\currentcontrolset\\control\\session manager",
+    "digicert.com", "ocsp.", "crl.", "sectigo.com", "verisign.com",
+    "globalsign.com", "letsencrypt.org", "lencr.org",
+    "ecs.office.com", "g.live.com", "clients.config.office.net",
+    "slscr.update.microsoft.com", "tzres.dll", "winsock2\\parameters",
+    "xx.cpp", "libgcj_s.dll", "this program must be run under win32",
 )
+
+_GENERIC_OS_DLLS = {
+    "kernel32.dll", "advapi32.dll", "ws2_32.dll", "user32.dll", "ntdll.dll",
+    "msvcrt.dll", "shell32.dll", "ole32.dll", "gdi32.dll", "crypt32.dll",
+    "oleaut32.dll", "shlwapi.dll", "wininet.dll", "winhttp.dll", "comctl32.dll",
+}
+
+_GENERIC_REG_EXACT = {
+    "software\\classes",
+    "system\\currentcontrolset\\control\\session manager",
+}
+
+_ASCII_RUN_RE = re.compile(r"[\x21-\x7e]{6,}")
 
 # Single CamelCase token with an optional A/W/Ex suffix: the shape of a
 # Windows API / runtime function name. Bare API names are import-surface
@@ -169,12 +193,37 @@ _GENERIC_MARKERS = (
 _API_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]{4,39}(ExA|ExW|Ex|A|W)?$")
 
 
+def _is_packed_garbage(s: str) -> bool:
+    """Reject packed/table noise like '()*+,-./C' or 'C2345678C9:;<=>?@AB'."""
+    t = s.strip()
+    if len(t) < 6:
+        return True
+    # High punctuation density (>45% non-alnum) with no URL/path separator structure
+    if not any(ch in t for ch in ("\\", "://", " ")):
+        non_alnum = sum(1 for ch in t if not ch.isalnum())
+        if non_alnum / max(1, len(t)) > 0.45:
+            return True
+    # Short x86 opcode fragments (e.g. 'VSQRPh 0', 'QQj jg.F', 'w&RPh|,8')
+    if len(t) <= 12 and not any(ch in t for ch in ("\\", "://")) and sum(1 for ch in t if ch.isupper()) >= 3 and " " in t:
+        return True
+    # Monotonic ASCII table runs (5+ consecutive +1 chars)
+    seq = 1
+    for i in range(1, len(t)):
+        if ord(t[i]) == ord(t[i - 1]) + 1:
+            seq += 1
+            if seq >= 5:
+                return True
+        else:
+            seq = 1
+    return False
+
+
 def is_generic_rule_string(s: str) -> bool:
     """True for strings too common to support a detection condition."""
     t = s.strip().lower()
     if not t:
         return True
-    if t in _GENERIC_TOKENS:
+    if t in _GENERIC_TOKENS or t in _GENERIC_OS_DLLS or t in _GENERIC_REG_EXACT:
         return True
     if s.strip().startswith("?"):  # MSVC-mangled C++ symbols (?...@@ / ??...@@)
         return True
@@ -182,7 +231,18 @@ def is_generic_rule_string(s: str) -> bool:
         return True
     if _API_NAME_RE.match(s.strip()):  # AllocateAndInitializeSid, SleepEx, ...
         return True
+    if _is_packed_garbage(s):
+        return True
     return any(m in t for m in _GENERIC_MARKERS)
+
+
+def _rule_severity_for_verdict(verdict_label: str | None) -> str:
+    low = str(verdict_label or "").strip().lower()
+    if "malicious" in low:
+        return "high"
+    if "benign" in low or "clean" in low or "legitimate" in low:
+        return "informational"
+    return "low"
 
 
 def distinctive_strings(strings: list[str], limit: int = 12) -> list[str]:
@@ -207,15 +267,18 @@ def _yara_string_literal(value: object) -> str:
 
 def build_yara_rule(family: str, sha256: str, strings: list[str],
                     imphash: str | None = None,
-                    sample_path: Path | None = None) -> str:
+                    sample_path: Path | None = None,
+                    verdict_label: str | None = None) -> str:
     name = f"CADRE_v2_{slugify(family)}_{sha256[:12]}"
     _prov = revai_provenance()
+    severity = _rule_severity_for_verdict(verdict_label)
+    is_benign = severity == "informational"
     chosen = distinctive_strings(strings)
     degraded = False
     if not chosen and not imphash:
-        # No distinctive strings and no imphash: keep an honest weak rule
-        # rather than silently emitting a near-universal one.
-        chosen = strings[:12]
+        # No distinctive strings and no imphash: do NOT stuff generic/garbage
+        # strings into a rule condition; emit an honest low-confidence stub.
+        chosen = []
         degraded = True
     is_elf = False
     if sample_path is not None and sample_path.is_file():
@@ -231,7 +294,9 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
         # yara-x validates pe.imphash() only with the module imported (verified 2026-08-09)
         lines.append('import "pe"')
     desc = f"RevAI v2 auto rule for {family}"
-    if degraded:
+    if is_benign:
+        desc += " (informational: benign/legitimate sample — not a malware hunt rule)"
+    elif degraded:
         desc += " (low-confidence: no distinctive strings)"
     lines += [
         f"rule {name} {{",
@@ -242,8 +307,8 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
         "        revai = true",
         f'        revai_commit = "{_yara_string_literal(_prov["commit"])}"',
         f'        revai_engine = "{_yara_string_literal(_prov["engine"])}"',
-        '        severity = "high"',
-        '        confidence = "low"' if degraded else '        confidence = "medium"',
+        f'        severity = "{severity}"',
+        '        confidence = "low"' if (degraded or is_benign) else '        confidence = "medium"',
     ]
     if chosen:
         lines.append("    strings:")
@@ -315,26 +380,65 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
     _loopback_re = re.compile(
         r"(?i)^(?:https?://)?(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?:[:/]|$)")
 
-    def _clean(matches: list[str], *, exclude_ext: bool = False) -> list[str]:
+    def _clean(matches: list[str], *, exclude_ext: bool = False,
+               exclude_os_dlls: bool = False, exclude_generic_reg: bool = False,
+               exclude_generic_net: bool = False, validate_ipv4: bool = False) -> list[str]:
         seen: set[str] = set()
         out = []
         for m in matches:
             m = _ctrl_re.sub("", m).strip().strip(".,;:()[]{}'\"")
+            if "://" in m:
+                m = re.sub(r"(?i)(\.(?:com|net|org|edu|gov|io|co|kr|jp|de|ru|uk|info|biz|technology|tech))0[A-Za-z]?$", r"\1", m)
             if len(m) < 4:
                 continue
             if _loopback_re.match(m):
                 continue
+            if validate_ipv4:
+                _parts = m.split(".")
+                if len(_parts) != 4:
+                    continue
+                try:
+                    _nums = [int(p) for p in _parts]
+                except ValueError:
+                    continue
+                if not all(0 <= n <= 255 for n in _nums):
+                    continue
+                if _nums[0] == 0 or (_nums[1] == 0 and _nums[2] == 0 and _nums[3] == 0 and _nums[0] <= 12):
+                    continue
+            low = m.lower()
+            if exclude_os_dlls and low in _GENERIC_OS_DLLS:
+                continue
+            if exclude_generic_reg and low in _GENERIC_REG_EXACT:
+                continue
+            if exclude_generic_net:
+                _net_host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].rstrip(".")
+                if (
+                    _net_host in (
+                        "example.com", "www.example.com", "curl.haxx.se",
+                        "ecs.office.com", "g.live.com", "clients.config.office.net",
+                        "slscr.update.microsoft.com", "ctldl.windowsupdate.com",
+                        "dns.msftncsi.com", "digicert.com",
+                    )
+                    or _net_host.startswith(("ocsp.", "crl."))
+                    or _net_host.endswith((
+                        ".digicert.com", ".sectigo.com", ".globalsign.com",
+                        ".verisign.com", ".letsencrypt.org", ".lencr.org",
+                        ".in-addr.arpa", ".ip6.arpa", ".local",
+                    ))
+                    or low == "ftp@example.com"
+                ):
+                    continue
             if exclude_ext:
-                if m.lower().endswith(_FILE_EXTS):
+                if low.endswith(_FILE_EXTS):
                     continue
                 # CamelCase TLD segments (e.g. tpClass.tpcFlags, struct.fieldName)
                 # are C++/RTTI/code identifiers, never valid DNS TLDs.
                 tld = m.rsplit(".", 1)[-1]
                 if re.search(r"[a-z][A-Z]", tld):
                     continue
-            if m.lower() in seen:
+            if low in seen:
                 continue
-            seen.add(m.lower())
+            seen.add(low)
             out.append(m)
         return out[:50]
 
@@ -353,11 +457,11 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                        f"@{((verdict or {}).get('confidence') or '')}",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "hashes": hashes,
-        "domains": _clean([m.group(0) for m in domain_re.finditer(joined)], exclude_ext=True),
-        "ips": _clean([m.group(0) for m in ip_re.finditer(joined)]),
-        "urls": _clean([m.group(0) for m in url_re.finditer(joined)]),
-        "files": _clean([m.group(0) for m in file_re.finditer(joined)]),
-        "registry_keys": _clean([m.group(0) for m in reg_re.finditer(joined)]),
+        "domains": _clean([m.group(0) for m in domain_re.finditer(joined)], exclude_ext=True, exclude_generic_net=True),
+        "ips": _clean([m.group(0) for m in ip_re.finditer(joined)], validate_ipv4=True),
+        "urls": _clean([m.group(0) for m in url_re.finditer(joined)], exclude_generic_net=True),
+        "files": _clean([m.group(0) for m in file_re.finditer(joined)], exclude_os_dlls=True),
+        "registry_keys": _clean([m.group(0) for m in reg_re.finditer(joined)], exclude_generic_reg=True),
         "mutexes": _clean([m.group(0) for m in mutex_re.finditer(joined)]),
         "source": ["verdict.key_evidence", "verdict.iocs", "floss/xor cache", "ghidra/ida strings"],
         "note": "Deterministic regex extraction; analyst review before sharing (incident-response practice: "
@@ -365,14 +469,20 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
     }
 
 
-def build_sigma_rule(family: str, sha256: str, strings: list[str]) -> str:
+def build_sigma_rule(family: str, sha256: str, strings: list[str],
+                     verdict_label: str | None = None) -> str:
     title = f"RevAI v2: {family} activity"
     rule_id = slugify(family) + "_" + sha256[:12]
     _prov = revai_provenance()
-    distinctive = [s for s in strings if 12 <= len(s) <= 80][:3]
+    severity = _rule_severity_for_verdict(verdict_label)
+    _reg_shape = re.compile(r"(?i)^(?:hklm|hkcu|hkcr|hku|hkey_|software\\|system\\currentcontrolset\\)")
+    distinctive = [
+        s for s in distinctive_strings(strings, limit=24)
+        if 12 <= len(s) <= 80 and not _reg_shape.search(s.strip())
+    ][:3]
     selection = []
     for s in distinctive:
-        esc = s.replace("\\", "\\\\").replace('"', '\\"')[:50]
+        esc = s.replace("\\", "\\\\").replace('"', '\\"')[:80]
         selection.append(f'            CommandLine|contains: "*{esc}*"')
     if not selection:
         selection.append(f'            Hashes|contains: "{sha256}"')
@@ -380,7 +490,7 @@ def build_sigma_rule(family: str, sha256: str, strings: list[str]) -> str:
     return f"""title: "{title}"
 id: {rule_id}
 status: experimental
-level: high
+level: {severity}
 description: "Auto-generated Sigma rule for {family} (sha256 prefix {sha256[:12]})"
 author: RevAI yara_gen_v2
 date: {datetime.now(timezone.utc).strftime("%Y/%m/%d")}
@@ -455,9 +565,12 @@ def main():
 
     hitl_checkpoint("yara_gen_v2", "pre_emit", {"string_count": len(strings), "family": family})
 
+    verdict_label = (verdict or {}).get("verdict")
     rule = build_yara_rule(family, args.sha256, strings,
-                           imphash=imphash, sample_path=sample_path)
-    sigma = build_sigma_rule(family, args.sha256, strings)
+                           imphash=imphash, sample_path=sample_path,
+                           verdict_label=verdict_label)
+    sigma = build_sigma_rule(family, args.sha256, strings,
+                             verdict_label=verdict_label)
 
     yargen_meta = run_yargen(sample_path, family) if args.yargen else {"skipped": True}
 
@@ -475,6 +588,27 @@ def main():
 
     # Gap #10: structured IOC pack (hashes/domains/ips/urls/files/registry/mutexes).
     iocs = extract_iocs(args.sha256, sample_path, verdict, strings)
+    # Enrich registry_keys from verified persistence strings in 01-tools-raw.json
+    # and winre_runtime_leads.json (e.g. Services\Lcss, ShellExecuteHooks, Winlogon).
+    try:
+        _pers_re = re.compile(
+            r"(?i)(?:(?:HK(?:LM|CU|CR|U)|HKEY_[A-Z_]+)\\[A-Za-z0-9_\\ .{}-]{6,}|"
+            r"(?:SYSTEM\\CurrentControlSet\\Services|SOFTWARE\\Microsoft\\Windows(?: NT)?\\CurrentVersion\\"
+            r"(?:Explorer\\ShellExecuteHooks|Winlogon\\Notify|Run(?:Once)?))\\[A-Za-z0-9_\\ .{}-]*)"
+        )
+        _seen_rk = {r.lower() for r in iocs.get("registry_keys") or []}
+        for _jf in (case / "winre_runtime_leads.json", case / "deep_dive" / "01-tools-raw.json", case / "quick_scan" / "00-tools-raw.json"):
+            if not _jf.is_file():
+                continue
+            _raw_txt = _jf.read_text(encoding="utf-8", errors="replace")
+            for _m in _pers_re.finditer(_raw_txt):
+                _val = _m.group(0).replace("\\\\", "\\").strip(" \t,;\"'")
+                if _val.lower() not in _seen_rk and _val.lower() not in _GENERIC_REG_EXACT:
+                    _seen_rk.add(_val.lower())
+                    iocs.setdefault("registry_keys", []).append(_val)
+        iocs["registry_keys"] = (iocs.get("registry_keys") or [])[:50]
+    except Exception:
+        pass
     # revai-tools IOC extension (fail-open): wallets + defanged output.
     try:
         rt = revai_tools_iocs(sample_path)

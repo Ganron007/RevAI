@@ -369,6 +369,9 @@ def _domain_guidance(key: str, unpack_present: bool) -> str:
         lines.append(
             "- If anti-analysis, packing, high entropy, encoded strings/blobs, or obfuscation appear, call `load_skill('obfuscation-recognition')` first, then inspect the flagged functions' decompilation/instructions and run `z3_solve`/`angr_analyze` if MBA or CFF is present."
         )
+        lines.append(
+            "- Whenever XOR, RC4, AES, stackstring, base64, or custom decoding appears in decompiled code or FLOSS/capa signals, emit a structured `decoder_hypotheses` list in your finding JSON (`algorithm`, `source_va`, `key_hint`, `input_ref`, `expected_kind`) so `decoder_verify.py` (RE-3) can execute and verify deterministically."
+        )
     else:
         lines.append(
             "- Imports and strings alone are LEADS, not proof. Trace matching strings/imports through `xrefs` / `string_refs` / `call_edges` to their calling functions, then DECOMPILE/DISASSEMBLE those callers (`ghidra_decompile`, `ghidrasql` `pseudocode`, `ida_query` `instructions`, or `r2_decompile`) and verify API semantics with `api_lookup`."

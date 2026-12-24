@@ -85,9 +85,52 @@ def _valid_ip(ip: str) -> bool:
     if len(parts) != 4:
         return False
     try:
-        return all(0 <= int(p) <= 255 for p in parts)
+        nums = [int(p) for p in parts]
     except ValueError:
         return False
+    if not all(0 <= n <= 255 for n in nums):
+        return False
+    # Reject obvious PE/manifest version quads (e.g. 6.0.0.0, 1.0.0.0, 0.x.x.x).
+    if nums[0] == 0 or (nums[2] == 0 and nums[3] == 0 and nums[1] == 0 and nums[0] <= 12):
+        return False
+    return True
+
+
+def _strip_asn1_url_tail(url: str) -> str:
+    # Strip trailing ASN.1 DER tag/length artifacts appended to cert URLs
+    # (e.g. http://whale.naver.com0, http://ocsp.digicert.com0A).
+    return re.sub(r"(?i)(\.(?:com|net|org|edu|gov|io|co|kr|jp|de|ru|uk|info|biz|technology|tech))0[A-Za-z]?$", r"\1", url)
+
+
+_GENERIC_DOMAINS = frozenset({
+    "example.com", "microsoft.com", "windows.com", "google.com", "curl.haxx.se",
+    "digicert.com", "sectigo.com", "globalsign.com", "verisign.com", "letsencrypt.org",
+    "ecs.office.com", "g.live.com", "clients.config.office.net",
+    "slscr.update.microsoft.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
+})
+_NOISE_DOMAIN_SUFFIXES = (
+    ".digicert.com", ".sectigo.com", ".globalsign.com", ".verisign.com",
+    ".letsencrypt.org", ".lencr.org", ".in-addr.arpa", ".ip6.arpa", ".local",
+)
+
+
+def _is_noise_domain(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return (
+        not h
+        or h in _GENERIC_DOMAINS
+        or h.startswith(("ocsp.", "crl."))
+        or h.endswith(_NOISE_DOMAIN_SUFFIXES)
+    )
+_GENERIC_EMAILS = frozenset({"ftp@example.com"})
+_GENERIC_REG_EXACT = frozenset({
+    "software\\classes",
+    "system\\currentcontrolset\\control\\session manager",
+})
+
+
+def _url_host_lower(url: str) -> str:
+    return url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].strip().lower()
 
 
 def extract_iocs(data: bytes) -> dict[str, list[str]]:
@@ -101,9 +144,13 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
     seen: dict[str, set[str]] = {k: set() for k in iocs}
 
     for u in _URL_RE.findall(text):
-        d = _defang_url(_strip_control_chars(u.strip(".,;")))
-        if _LOOPBACK_HOST_RE.match(u):
+        u_clean = _strip_asn1_url_tail(_strip_control_chars(u.strip(".,;")))
+        if _LOOPBACK_HOST_RE.match(u_clean):
             continue
+        _uhost = _url_host_lower(u_clean)
+        if _uhost in ("example.com", "www.example.com", "curl.haxx.se") or _is_noise_domain(_uhost):
+            continue
+        d = _defang_url(u_clean)
         if d not in seen["urls"]:
             seen["urls"].add(d)
             iocs["urls"].append(d)
@@ -114,7 +161,10 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
                 seen["ips"].add(d)
                 iocs["ips"].append(d)
     for e in _EMAIL_RE.findall(text):
-        d = _defang_email(_strip_control_chars(e))
+        e_clean = _strip_control_chars(e)
+        if e_clean.lower() in _GENERIC_EMAILS:
+            continue
+        d = _defang_email(e_clean)
         if d not in seen["emails"]:
             seen["emails"].add(d)
             iocs["emails"].append(d)
@@ -130,16 +180,17 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
             iocs["wallets_eth"].append(e)
     for r in _REGKEY_RE.findall(text):
         r = _strip_control_chars(r).strip(" \t,;")
-        if not r or r in seen["registry_keys"]:
+        if not r or r.lower() in _GENERIC_REG_EXACT or r in seen["registry_keys"]:
             continue
         seen["registry_keys"].add(r)
         iocs["registry_keys"].append(r)
     for d in _DOMAIN_RE.findall(text):
         low = d.lower()
-        if low in ("example.com", "microsoft.com", "windows.com", "google.com"):
+        if _is_noise_domain(low):
             continue
         if not low.endswith((".com", ".net", ".org", ".io", ".ru", ".cn", ".xyz",
-                             ".info", ".biz", ".top", ".cc", ".us", ".de", ".uk")):
+                             ".info", ".biz", ".top", ".cc", ".us", ".de", ".uk",
+                             ".technology", ".tech", ".online", ".site", ".store")):
             continue
         if low in seen["domains"]:
             continue

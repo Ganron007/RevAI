@@ -1539,6 +1539,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
     report_markdown = attach_analysis_scripts(report_markdown, sha)
     report_markdown = attach_capability_coverage(report_markdown, sha)
     report_markdown = attach_behavioural_model(report_markdown, sha)
+    report_markdown = _attach_pe_sieve_summary(report_markdown, sha)
     report_markdown = _fix_orphan_tables(report_markdown)
     report_markdown = _strip_unverified_indicators(report_markdown, sha)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
@@ -1559,6 +1560,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
             report_markdown, _cal_data)
     if expected_master_verdict:
         report_markdown = ensure_verdict_panel(report_markdown, expected_master_verdict)
+    report_markdown = sanitize_report_markdown(report_markdown)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
     master_verdict_lock = cross_stage_verdict_lock(
         infer_publish_verdict_from_markdown(report_markdown),
@@ -2188,6 +2190,51 @@ def _finalize_technical(sha: str, technical_report: dict,
         "quality": q,
         "ok": bool(q.get("ok")),
     }
+
+
+def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
+    """Ensure REPORT-MASTER-v3.md surfaces pe_sieve_summary in Section 5."""
+    if not report_markdown or not sha:
+        return report_markdown
+    low = report_markdown.lower()
+    if "pe-sieve" in low or "pe_sieve" in low:
+        return report_markdown
+    case = case_dir(sha)
+    ps = None
+    src_file = None
+    for fname in ("winre_runtime_leads.json", "dynamic-analysis-status.json"):
+        fp = case / fname
+        if not fp.is_file():
+            continue
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        cand = doc.get("pe_sieve_summary") if isinstance(doc, dict) else None
+        if isinstance(cand, dict) and (
+            cand.get("scan_reports_count")
+            or cand.get("modified")
+            or cand.get("dumped_files")
+        ):
+            ps = cand
+            src_file = fname
+            break
+    if not ps:
+        return report_markdown
+    dumped = len(ps.get("dumped_files") or [])
+    line = (
+        f"- **pe-sieve memory scan:** scanned={int(ps.get('scanned') or 0)}, "
+        f"modified={int(ps.get('modified') or 0)} "
+        f"(patched={int(ps.get('patched') or 0)}, "
+        f"implanted_shc={int(ps.get('implanted_shc') or 0)}), "
+        f"dumped_files={dumped} "
+        f"(source: {src_file[:-5]}, query_or_table: {src_file}, row_or_rule: $.pe_sieve_summary)"
+    )
+    m = re.search(r"(?im)^(##\s+(?:5\.\s*)?Behavioral[^\n]*\n)", report_markdown)
+    if m:
+        pos = m.end()
+        return report_markdown[:pos] + "\n" + line + "\n" + report_markdown[pos:]
+    return report_markdown.rstrip() + f"\n\n### pe-sieve Memory Scan\n\n{line}\n"
 
 
 def ensure_v3_input_manifest(sha: str, context: dict, mode_dir: Path) -> dict:

@@ -794,12 +794,27 @@ class ToolRegistry:
             return {"error": "function_addr required"}
         line_offset = int(args.get("line_offset") or 0)
         max_lines = int(args.get("max_lines") or 250)
-        return ghidra_decompile(
+        # Normalize address so "0x4013a0", "0x004013a0", and "4199328" share a cache key.
+        raw_addr = str(function_addr).strip()
+        try:
+            norm_addr = hex(int(raw_addr, 0))
+        except ValueError:
+            norm_addr = raw_addr.lower()
+        cache = session.setdefault("_ghidra_decompile_cache", {})
+        ckey = (session_id, norm_addr, line_offset, max_lines)
+        if ckey in cache:
+            cached = dict(cache[ckey])
+            cached["cached"] = True
+            return cached
+        res = ghidra_decompile(
             session_id,
             function_addr,
             line_offset=line_offset,
             max_lines=max_lines,
         )
+        if isinstance(res, dict):
+            cache[ckey] = res
+        return res
 
     def _capa_analyze(self, args, session):
         # Size-aware timeout inside capa_analyze; optional override
@@ -1442,6 +1457,32 @@ def _decompile_payload(payload_path: str, engine: str, tools_raw: dict,
         })
         return
     funcs = decomp.get("decompilations") or {}
+    # Fallback: when Malcat's deep decompile view returns empty OR contains
+    # license-gated "PERSONAL use only!" stubs, populate real bodies via r2_decompile.
+    _has_usable = any(
+        isinstance(v, dict)
+        and str(v.get("decompilation") or "").strip()
+        and "personal use only" not in str(v.get("decompilation") or "").lower()
+        for v in funcs.values()
+    ) if isinstance(funcs, dict) else False
+    if not funcs or not _has_usable:
+        try:
+            stub_addrs = [
+                hex(int(fn["ea"])) for fn in (decomp.get("functions") or [])[:15]
+                if isinstance(fn, dict) and fn.get("ea") is not None
+            ]
+            r2_res = r2_decompile(payload_path, function_addrs=stub_addrs or None)
+            if isinstance(r2_res, dict) and r2_res.get("functions"):
+                synth: dict[str, dict] = {}
+                for k, v in (r2_res.get("functions") or {}).items():
+                    body = v.get("pseudocode") or v.get("disasm") or v.get("code") or "" if isinstance(v, dict) else str(v)
+                    if body:
+                        synth[str(k)] = {"name": (v.get("name") if isinstance(v, dict) else str(k)) or str(k), "decompilation": body, "engine": "r2_fallback"}
+                if synth:
+                    decomp["decompilations"] = synth
+                    funcs = synth
+        except Exception:
+            pass
     ok = bool(funcs)
     chars = sum(len(str((v or {}).get("decompilation") or ""))
                 for v in funcs.values() if isinstance(v, dict))

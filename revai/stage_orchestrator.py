@@ -641,6 +641,7 @@ class StageRunner:
         a missing driver, failed detonation or uncorrelated evidence is a tool
         failure; it must not produce a green dynamic run using stale evidence.
         """
+        t_winre = time.monotonic()
         guard = self._report_failure_guard("run_winre_dynamic")
         if guard is not None:
             return guard
@@ -735,10 +736,12 @@ class StageRunner:
                         leads_path.write_text(json.dumps(_ld, indent=2, ensure_ascii=False), encoding="utf-8")
             except Exception as exc:
                 out["feedback_ingestion"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        _winre_elapsed = round(time.monotonic() - t_winre, 2)
         self.events.append({
             "type": "tool_result", "tool": "run_winre_dynamic",
             "rc": out.get("rc"), "ok": bool(out.get("ok")),
             "state": out.get("state"),
+            "elapsed_s": _winre_elapsed,
             "pack_present": out.get("pack_present"),
             "run_id": out.get("run_id"),
             "pack_correlation": out.get("pack_correlation"),
@@ -747,7 +750,8 @@ class StageRunner:
             "ts": _utc(),
         })
         return {**out, "ok": bool(out.get("ok")),
-                "rc": out.get("rc", 1), "tool": "run_winre_dynamic"}
+                "rc": out.get("rc", 1), "tool": "run_winre_dynamic",
+                "elapsed_s": _winre_elapsed}
 
     def run_publish(self) -> dict:
         skipped = {
@@ -839,16 +843,17 @@ class StageRunner:
 
     def run_decoder_verify(self) -> dict:
         """RE-3: sandboxed pure-Python decoder verification node before YARA gen."""
+        t_dec = time.monotonic()
         try:
             from decoder_verify import decoder_verify_enabled, run_for_case
         except Exception as exc:
-            return {"ok": True, "skipped": True, "tool": "run_decoder_verify", "reason": str(exc)}
+            return {"ok": True, "skipped": True, "tool": "run_decoder_verify", "reason": str(exc), "elapsed_s": round(time.monotonic() - t_dec, 2)}
         if not decoder_verify_enabled():
-            out = {"ok": True, "rc": 0, "skipped": True, "tool": "run_decoder_verify", "reason": "REVAI_ENABLE_DECODER_VERIFY=0"}
+            out = {"ok": True, "rc": 0, "skipped": True, "tool": "run_decoder_verify", "reason": "REVAI_ENABLE_DECODER_VERIFY=0", "elapsed_s": round(time.monotonic() - t_dec, 2)}
             self.events.append({"type": "tool_result", **out, "ts": _utc()})
             return out
         res = run_for_case(self.sha)
-        out = {"ok": bool(res.get("ok")), "rc": 0 if res.get("ok") else 1, "skipped": bool(res.get("skipped")), "tool": "run_decoder_verify", "result": res.get("result")}
+        out = {"ok": bool(res.get("ok")), "rc": 0 if res.get("ok") else 1, "skipped": bool(res.get("skipped")), "tool": "run_decoder_verify", "result": res.get("result"), "elapsed_s": round(time.monotonic() - t_dec, 2)}
         self.events.append({"type": "tool_result", **out, "ts": _utc()})
         return out
 
@@ -1684,8 +1689,12 @@ Use tools. Do not claim success without check_quality.ok=true.
         "run_winre_dynamic",
         "run_deep_dive_agentic",
         "run_function_recovery",
+        "run_decoder_verify",
+        "run_artifact_gen",
+        "behavioural_model",
     }
     _publish_stages = {"run_publish", "run_section_publish"}
+    _audit_stages = {"run_audit"}
     re_seconds = round(
         sum(
             float(e.get("elapsed_s") or 0.0)
@@ -1702,8 +1711,18 @@ Use tools. Do not claim success without check_quality.ok=true.
         ),
         2,
     )
+    audit_seconds = round(
+        sum(
+            float(e.get("elapsed_s") or 0.0)
+            for e in events
+            if e.get("type") == "tool_result" and e.get("tool") in _audit_stages
+        ),
+        2,
+    )
+    _wall_elapsed = round(time.monotonic() - t0, 1)
     _total_re_pub = re_seconds + publish_seconds
     re_share_pct = round((re_seconds / _total_re_pub) * 100.0, 2) if _total_re_pub > 0 else 0.0
+    true_re_share_pct = round((re_seconds / _wall_elapsed) * 100.0, 2) if _wall_elapsed > 0 else 0.0
 
     trace = {
         "schema": "v6.3.orchestrator.langgraph_react",
@@ -1724,10 +1743,12 @@ Use tools. Do not claim success without check_quality.ok=true.
         "run_config": run_profile(),
         "started_at": started_at,
         "finished_at": _utc(),
-        "elapsed_s": round(time.monotonic() - t0, 1),
+        "elapsed_s": _wall_elapsed,
         "re_seconds": re_seconds,
         "publish_seconds": publish_seconds,
+        "audit_seconds": audit_seconds,
         "re_share_pct": re_share_pct,
+        "true_re_share_pct": true_re_share_pct,
         "stages_run": stages_run,
         "events": events,
         "final_status": final_status,

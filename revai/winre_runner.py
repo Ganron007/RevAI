@@ -659,36 +659,201 @@ def ingest_winre_feedback(
             "attributed_writes": [],
         }
 
+    # Filter reverse-DNS / multicast / PKI CRL / OS harness noise out of c2_endpoints.
+    _noise_exact = {
+        "ecs.office.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
+        "g.live.com", "mobile.events.data.microsoft.com",
+        "clients.config.office.net", "officeclient.microsoft.com",
+        "slscr.update.microsoft.com",
+    }
+    _noise_suffixes = (
+        ".in-addr.arpa", ".ip6.arpa", ".local",
+        ".c.lencr.org", ".lencr.org", ".digicert.com",
+        ".sectigo.com", ".globalsign.com", ".verisign.com", ".letsencrypt.org",
+    )
+    def _is_noise_endpoint(ep: str) -> bool:
+        low = str(ep or "").strip().lower()
+        if not low:
+            return True
+        host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        if host in _noise_exact:
+            return True
+        if host.startswith(("ocsp.", "crl.", "224.", "239.", "ff02::", "127.")):
+            return True
+        if host.endswith(_noise_suffixes):
+            return True
+        return False
+
+    def _is_noise_path(val: str) -> bool:
+        low = str(val or "").strip().lower()
+        return (
+            not low
+            or ("\\temp\\frida-" in low and "symsrv.dll" in low)
+            or low.endswith("\\tzres.dll")
+            or "winsock2\\parameters" in low
+            or "frida-agent" in low
+        )
+
+    if isinstance(leads.get("c2_endpoints"), list):
+        leads["c2_endpoints"] = [
+            e for e in leads["c2_endpoints"] if not _is_noise_endpoint(e)
+        ]
+    for _pk in ("dropped_files", "frida_decoded_strings"):
+        if isinstance(leads.get(_pk), list):
+            leads[_pk] = [p for p in leads[_pk] if not _is_noise_path(p)]
+
+    # Harvest pe-sieve process_<pid>/ scan & dump reports when correlation.json
+    # did not already populate pe_sieve_summary / unpacked_dumps.
+    dyn_mem_root = pack_root / "dynamic" / "memory"
+    pe_sieve_summary: dict = (
+        dict(leads.get("pe_sieve_summary"))
+        if isinstance(leads.get("pe_sieve_summary"), dict)
+        else {"scanned": 0, "modified": 0, "patched": 0, "implanted_shc": 0, "scan_reports_count": 0, "dumped_files": []}
+    )
+    unpacked_list: list[dict] = list(leads.get("unpacked_dumps") or [])
+    seen_rel = {str(x.get("path") or "").replace("\\", "/").lstrip("/") for x in unpacked_list if isinstance(x, dict)}
+    if dyn_mem_root.is_dir():
+        report_paths = list(sorted(dyn_mem_root.rglob("scan_report.json")))
+        root_pe_sieve = dyn_mem_root / "pe_sieve_report.json"
+        if root_pe_sieve.is_file():
+            report_paths.append(root_pe_sieve)
+        parsed_reports = 0
+        for sr_path in report_paths:
+            try:
+                sr_raw = json.loads(sr_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(sr_raw, dict) or not sr_raw:
+                continue
+            sr = sr_raw.get("scan_report") if isinstance(sr_raw.get("scan_report"), dict) else sr_raw
+            scanned_blk = sr.get("scanned") if isinstance(sr.get("scanned"), dict) else {}
+            if not scanned_blk:
+                continue
+            parsed_reports += 1
+            pe_sieve_summary["scanned"] = max(
+                int(pe_sieve_summary.get("scanned") or 0),
+                int(scanned_blk.get("total") or 0),
+            )
+            mod = scanned_blk.get("modified") or {}
+            if isinstance(mod, dict):
+                pe_sieve_summary["modified"] = max(
+                    int(pe_sieve_summary.get("modified") or 0),
+                    int(mod.get("total") or 0),
+                )
+                pe_sieve_summary["patched"] = max(
+                    int(pe_sieve_summary.get("patched") or 0),
+                    int(mod.get("patched") or 0),
+                )
+                pe_sieve_summary["implanted_shc"] = max(
+                    int(pe_sieve_summary.get("implanted_shc") or 0),
+                    int(mod.get("implanted_shc") or 0),
+                )
+        pe_sieve_summary["scan_reports_count"] = max(
+            int(pe_sieve_summary.get("scan_reports_count") or 0),
+            parsed_reports,
+        )
+        for dr_path in sorted(dyn_mem_root.rglob("dump_report.json")):
+            try:
+                dr = json.loads(dr_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            for item in (dr.get("dumps") or []):
+                if not isinstance(item, dict):
+                    continue
+                fname = str(item.get("dump_file") or "").strip()
+                if not fname or "frida-agent" in fname.lower():
+                    continue
+                fpath = dr_path.parent / fname
+                if not fpath.is_file():
+                    continue
+                rel = fpath.relative_to(pack_root).as_posix()
+                if rel in seen_rel:
+                    continue
+                seen_rel.add(rel)
+                unpacked_list.append({
+                    "path": rel,
+                    "va": item.get("module"),
+                    "source_tool": "pe_sieve",
+                    "size_bytes": fpath.stat().st_size,
+                    "is_shellcode": bool(item.get("is_shellcode")),
+                })
+        # Also pick up minidump (.dmp) metadata if present inside process_<pid>/
+        for dmp_path in sorted(dyn_mem_root.rglob("*.dmp")):
+            if not dmp_path.is_file():
+                continue
+            rel = dmp_path.relative_to(pack_root).as_posix()
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            unpacked_list.append({
+                "path": rel,
+                "va": None,
+                "source_tool": "pe_sieve",
+                "size_bytes": dmp_path.stat().st_size,
+            })
+    leads["unpacked_dumps"] = unpacked_list
+
     if target_case_dir is None:
         from v2_lib import case_dir as _cd
         target_case_dir = _cd(sha)
     case = Path(target_case_dir)
     unpack_dir = case / "unpack"
+    _MAX_COPY_BYTES = 64 * 1024 * 1024
     staged_dumps: list[dict] = []
+    dumped_files_meta: list[dict] = list(pe_sieve_summary.get("dumped_files") or [])
+    seen_df = {str(x.get("relative_path") or x.get("path") or "") for x in dumped_files_meta if isinstance(x, dict)}
     for item in leads.get("unpacked_dumps") or []:
         if not isinstance(item, dict) or not item.get("path"):
             continue
         rel = str(item["path"]).replace("\\", "/").lstrip("/")
+        if "frida-agent" in rel.lower():
+            continue
         src = pack_root / rel
         if not src.is_file():
             continue
-        actual_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+        sz = src.stat().st_size
+        if sz <= 0:
+            continue
+        h = hashlib.sha256()
+        with src.open("rb") as _fh:
+            for _chunk in iter(lambda: _fh.read(1 << 20), b""):
+                h.update(_chunk)
+        actual_sha = h.hexdigest()
         expected_sha = str(item.get("sha256") or "").strip().lower()
         if expected_sha and actual_sha != expected_sha:
             continue
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-        dest = unpack_dir / src.name
-        shutil.copy2(src, dest)
-        staged_dumps.append({
-            "path": str(dest),
-            "relative_path": f"unpack/{src.name}",
+        entry_meta = {
+            "path": str(src),
+            "relative_path": f"unpack/{src.name}" if sz <= _MAX_COPY_BYTES else rel,
             "sha256": actual_sha,
+            "size_bytes": sz,
             "va": item.get("va"),
             "source_tool": item.get("source_tool") or "unpack_artifact",
-        })
+        }
+        if sz <= _MAX_COPY_BYTES:
+            unpack_dir.mkdir(parents=True, exist_ok=True)
+            dest = unpack_dir / src.name
+            shutil.copy2(src, dest)
+            entry_meta["path"] = str(dest)
+            staged_dumps.append(entry_meta)
+        else:
+            entry_meta["copy_skipped"] = f"exceeds_{_MAX_COPY_BYTES}_bytes"
+            staged_dumps.append(entry_meta)
+        if entry_meta["relative_path"] not in seen_df:
+            seen_df.add(entry_meta["relative_path"])
+            dumped_files_meta.append({
+                "name": src.name,
+                "relative_path": entry_meta["relative_path"],
+                "size_bytes": sz,
+                "sha256": actual_sha,
+                "va": item.get("va"),
+                "source_tool": entry_meta["source_tool"],
+            })
+    pe_sieve_summary["dumped_files"] = dumped_files_meta
 
     out_doc = {
         **leads,
+        "pe_sieve_summary": pe_sieve_summary,
         "staged_dumps": staged_dumps,
         "ingested_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -702,10 +867,23 @@ def ingest_winre_feedback(
     (case / RUNTIME_LEADS_ARTIFACT).write_text(
         json.dumps(out_doc, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    # Surface pe_sieve_summary in dynamic-analysis-status.json so both
+    # REPORT-MASTER-v3.md and REPORT-TECHNICAL-v3.md cite pe-sieve findings.
+    das_path = case / "dynamic-analysis-status.json"
+    if das_path.is_file():
+        try:
+            das = json.loads(das_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(das, dict):
+                das["pe_sieve_summary"] = pe_sieve_summary
+                das["staged_dumps_count"] = len(staged_dumps)
+                das_path.write_text(json.dumps(das, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
     return {
         "ok": True,
         "run_id": pack_run_id,
         "staged_dumps": staged_dumps,
+        "pe_sieve_summary": pe_sieve_summary,
         "leads": out_doc,
         "leads_path": str(case / RUNTIME_LEADS_ARTIFACT),
     }
@@ -718,6 +896,14 @@ def format_runtime_leads_prompt_block(leads: dict | None, *, domain: str | None 
     if domain and domain not in RUNTIME_LEADS_DOMAINS:
         return ""
     sections = []
+    ps = leads.get("pe_sieve_summary")
+    if isinstance(ps, dict) and (ps.get("modified") or ps.get("dumped_files") or ps.get("scan_reports_count")):
+        sections.append(
+            f"pe-sieve memory scan: scanned={ps.get('scanned', 0)}, "
+            f"modified={ps.get('modified', 0)} "
+            f"(patched={ps.get('patched', 0)}, implanted_shc={ps.get('implanted_shc', 0)}), "
+            f"dumped_files={len(ps.get('dumped_files') or [])}"
+        )
     if leads.get("staged_dumps") or leads.get("unpacked_dumps"):
         dumps = leads.get("staged_dumps") or leads.get("unpacked_dumps") or []
         sections.append("Unpacked dumps (treat as primary image): " + ", ".join(

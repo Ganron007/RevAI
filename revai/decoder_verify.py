@@ -238,8 +238,88 @@ def _persist_output(case_dir: Path, payload: dict[str, Any]) -> Path:
     return out_path
 
 
+def detect_xor_pe_overlay_hypothesis(sample_path: Path) -> dict[str, Any] | None:
+    """Detect single-byte XOR-encoded embedded PE payloads in PE overlays / post-cert tails.
+
+    Pure static byte inspection — never executes the sample. Returns a ready
+    hypothesis dict compatible with `run_decoder_verification()` when found.
+    """
+    try:
+        import struct as _struct
+        data = Path(sample_path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 0x200 or data[:2] != b"MZ":
+        return None
+    # Locate end of PE sections and end of Authenticode security directory (if any).
+    try:
+        e_lfanew = _struct.unpack_from("<I", data, 0x3C)[0]
+        if data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+            return None
+        num_sec = _struct.unpack_from("<H", data, e_lfanew + 6)[0]
+        opt_size = _struct.unpack_from("<H", data, e_lfanew + 20)[0]
+        opt_off = e_lfanew + 24
+        magic = _struct.unpack_from("<H", data, opt_off)[0]
+        dd_off = opt_off + (112 if magic == 0x20B else 96)
+        sec_end = 0
+        sec_tbl = opt_off + opt_size
+        for i in range(num_sec):
+            off = sec_tbl + i * 40
+            raw_size, raw_ptr = _struct.unpack_from("<II", data, off + 16)
+            sec_end = max(sec_end, raw_ptr + raw_size)
+        cert_end = 0
+        if dd_off + 40 <= len(data):
+            cert_off, cert_sz = _struct.unpack_from("<II", data, dd_off + 32)
+            if cert_off and cert_sz:
+                cert_end = cert_off + cert_sz
+    except Exception:
+        return None
+
+    scan_start = max(sec_end, cert_end)
+    if scan_start <= 0 or len(data) - scan_start < 1024:
+        return None
+    tail = data[scan_start:]
+    # Probe single-byte XOR keys (1..255) for an MZ header followed by XOR'd "This program"
+    # within the first 256 bytes of the embedded PE stub.
+    stub_needle = b"This program"
+    for pos in range(0, min(len(tail) - 128, 65536)):
+        key = tail[pos] ^ ord("M")
+        if key == 0:
+            continue
+        if (tail[pos + 1] ^ key) != ord("Z"):
+            continue
+        xored_stub = bytes(b ^ key for b in tail[pos:pos + 128])
+        if stub_needle in xored_stub:
+            blob = tail[pos:pos + 256 * 1024]
+            decoded_full = bytes(b ^ key for b in blob)
+            decoded_sha = hashlib.sha256(decoded_full).hexdigest()
+            return {
+                "algorithm": "xor",
+                "source_va": f"overlay+{hex(scan_start + pos)}",
+                "post_cert_overlay": bool(cert_end and (scan_start + pos) >= cert_end),
+                "overlay_offset": scan_start + pos,
+                "overlay_bytes": len(tail) - pos,
+                "key_hex": f"{key:02x}",
+                "decoded_prefix_sha256": decoded_sha,
+                "input_hex": blob[:4096].hex(),
+            }
+    return None
+
+
+def _build_overlay_xor_decoder_script(key_hex: str) -> str:
+    return (
+        "import binascii, hashlib, json, re, sys\n"
+        f"KEY = binascii.unhexlify({key_hex!r})\n"
+        "data = open(sys.argv[1], 'rb').read()\n"
+        "out = bytes(b ^ KEY[i % len(KEY)] for i, b in enumerate(data))\n"
+        "is_pe = out[:2] == b'MZ'\n"
+        "strs = [m.decode('ascii', 'ignore') for m in re.findall(rb'[\\x20-\\x7e]{6,100}', out)][:25]\n"
+        "print(json.dumps({'decoded_outputs': strs or ['MZ' if is_pe else ''], 'is_pe': is_pe, 'byte_len': len(out), 'decoded_sha256': hashlib.sha256(out).hexdigest()}))\n"
+    )
+
+
 def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
-    """Orchestrator entrypoint: emit verified_decodings.json from hypothesis spec if present."""
+    """Orchestrator entrypoint: emit verified_decodings.json from hypothesis spec or deterministic XOR-PE overlay probe."""
     if not decoder_verify_enabled():
         return {"ok": True, "skipped": True, "reason": "REVAI_ENABLE_DECODER_VERIFY=0"}
     if case_dir is None:
@@ -248,6 +328,42 @@ def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
     root = Path(case_dir)
     hyp_path = root / STAGE_DIRNAME / "hypothesis.json"
     if not hyp_path.is_file():
+        # Deterministic fallback: probe sample binary for post-cert / overlay XOR-encoded PE.
+        sample_path = None
+        for _meta_p in (root / "execution-context.json", root / "deep_dive" / "01-tools-raw.json"):
+            if _meta_p.is_file():
+                try:
+                    _md = json.loads(_meta_p.read_text(encoding="utf-8", errors="replace"))
+                    _sp = _md.get("sample_path") or _md.get("_sample_path")
+                    if _sp and Path(str(_sp)).is_file():
+                        sample_path = Path(str(_sp))
+                        break
+                except Exception:
+                    pass
+        if sample_path is None:
+            try:
+                from v2_lib import load_session
+                _sess = load_session(sha)
+                if _sess.get("sample_path") and Path(_sess["sample_path"]).is_file():
+                    sample_path = Path(_sess["sample_path"])
+            except Exception:
+                pass
+        auto_hyp = detect_xor_pe_overlay_hypothesis(sample_path) if sample_path else None
+        if auto_hyp:
+            rec = run_decoder_verification(
+                root,
+                algorithm="xor",
+                source_va=str(auto_hyp["source_va"]),
+                input_bytes=bytes.fromhex(auto_hyp["input_hex"]),
+                decoder_source=_build_overlay_xor_decoder_script(auto_hyp["key_hex"]),
+                sha256=sha,
+            )
+            rec["key_hex"] = auto_hyp["key_hex"]
+            rec["post_cert_overlay"] = auto_hyp["post_cert_overlay"]
+            rec["overlay_bytes"] = auto_hyp["overlay_bytes"]
+            rec["auto_detected"] = True
+            _persist_output(root, rec)
+            return {"ok": bool(rec.get("verified")), "result": rec}
         payload = {
             "schema": "revai-verified-decodings/v1",
             "sha256": sha,

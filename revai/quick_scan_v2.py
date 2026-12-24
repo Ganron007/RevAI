@@ -934,13 +934,32 @@ def main():
                 flush=True,
             )
     # V5.11: never allow high-confidence benign/clean when capa or floss incomplete.
+    # Post-audit refinement: a recoverable floss fallback (salvaged strings > 0)
+    # does NOT force `suspicious` when strong benign provenance exists (verified
+    # vendor Authenticode OR vendor PDB/RTTI with zero malicious capa/YARA hits).
     v_label = (verdict.get("verdict") or "").strip().lower()
     benignish = any(x in v_label for x in ("benign", "clean", "legitimate"))
     capa_incomplete = not tool_result_ok(capa, tool_name="capa")[0]
     floss_incomplete = (
         floss_applies and not tool_result_ok(floss, tool_name="floss")[0]
     )
-    if benignish and (capa_incomplete or floss_incomplete or not tool_gate.get("ok")):
+    floss_salvaged = bool(
+        isinstance(floss, dict)
+        and floss.get("salvaged")
+        and int(floss.get("string_count") or 0) > 0
+    )
+    _malcat_meta = ((malcat or {}).get("file_summary") or {}).get("metadata") or {}
+    _pdb_or_sig = str(_malcat_meta) + " " + str((malcat or {}).get("signature") or "")
+    _has_benign_prov = bool(
+        isinstance(ti_enrich, dict)
+        and (ti_enrich.get("verified_signer") or ti_enrich.get("known_good"))
+    ) or any(tok in _pdb_or_sig.lower() for tok in ("valid signature", "authenticode", "jenkins", "naver", "microsoft"))
+    _family_hits = [
+        m.get("rule") for m in ((yara or {}).get("matches") or [])
+        if isinstance(m, dict) and str(m.get("rule") or "").startswith("CADRE_")
+    ]
+    floss_hold = floss_incomplete and not (floss_salvaged and _has_benign_prov and not _family_hits)
+    if benignish and (capa_incomplete or floss_hold or not tool_gate.get("ok")):
         verdict["incomplete_tooling"] = True
         verdict["accuracy_hold"] = {
             "reason": "benign_blocked_incomplete_capa_floss",
@@ -973,6 +992,24 @@ def main():
         }
     # V5.12.8b — high-signal YARA (CADRE_*/family) cannot clear as clean
     apply_yara_family_verdict_gate(verdict, yara)
+    # Deterministic post-Authenticode-certificate XOR-encoded PE overlay floor:
+    # a trojanized signed binary carrying a hidden XOR'd PE past its cert table
+    # (e.g. NAVER Whale Updater drop) MUST NEVER be downgraded to suspicious/benign.
+    try:
+        from decoder_verify import detect_xor_pe_overlay_hypothesis
+        _ov = detect_xor_pe_overlay_hypothesis(Path(sample)) if sample else None
+        if _ov and _ov.get("post_cert_overlay"):
+            verdict["overlay_pe_evidence"] = _ov
+            verdict["verdict"] = "malicious"
+            verdict["confidence"] = max(int(verdict.get("confidence") or 0), 85)
+            verdict["score"] = max(float(verdict.get("score") or 0), 85.0)
+            print(
+                f"[quick_scan_v2] OVERLAY_PE_FLOOR: post-cert XOR-0x{_ov['key_hex']} PE "
+                f"at {_ov['source_va']} ({_ov['overlay_bytes']}B) -> malicious",
+                flush=True,
+            )
+    except Exception:
+        pass
     if (verdict.get("accuracy_hold") or {}).get("yara_family_block"):
         print(
             f"[quick_scan_v2] ACCURACY_HOLD: YARA family gate → {verdict.get('verdict')} "

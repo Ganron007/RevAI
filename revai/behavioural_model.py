@@ -230,7 +230,13 @@ def build_behavioural_model(sha: str, logs_dir: Path | None = None,
     model = {
         "engine": "behavioural-model",
         "sha256": sha,
-        "objective": str(iocs.get("family") or iocs.get("note") or "")[:200],
+        "objective": (
+            str(iocs.get("family") or "").strip()
+            or str(iocs.get("verdict") or "").strip()
+            or str((cov or {}).get("verdict") or "").strip()
+            or str(iocs.get("note") or "").strip()
+            or "malware behavior modeling (no family attribution emitted)"
+        )[:200],
         "capabilities": capabilities,
         "objects": objects,
         "observations": observations,

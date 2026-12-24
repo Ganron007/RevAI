@@ -16,6 +16,9 @@ import _layout  # noqa: E402
 
 def test_repo_layout_imports_cleanly():
     """Modules under revai/{core,routes,quality}/ import under repo package layout."""
+    if not (_layout.ROOT / "revai" / "__init__.py").is_file():
+        import pytest
+        pytest.skip("flat deployed layout has no top-level revai/ package")
     code = (
         "import revai.v2_lib as v, revai.report_quality as rq, revai.app as a;"
         "assert hasattr(v, 'TOOL_MANIFEST') and hasattr(v, 'malcat_analyze');"

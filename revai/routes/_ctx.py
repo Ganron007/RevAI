@@ -63,9 +63,13 @@ UI_DIST = Path(os.environ.get("CADRE_UI_DIST", str(SCRIPTS_DIR / "ui")))
 
 
 if not (UI_DIST / "index.html").is_file():
-    _local = Path(__file__).resolve().parent / "ui"
-    if (_local / "index.html").is_file():
-        UI_DIST = _local
+    for _cand in (
+        Path(__file__).resolve().parent.parent / "ui",
+        Path(__file__).resolve().parent / "ui",
+    ):
+        if (_cand / "index.html").is_file():
+            UI_DIST = _cand
+            break
 
 
 STAGE_TIMEOUT_S = int(os.environ.get("STAGE_TIMEOUT_S", "14400"))

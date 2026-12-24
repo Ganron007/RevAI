@@ -851,6 +851,34 @@ def _capa_rule_fields(v: dict) -> tuple[list, list, str | None]:
     return (attack or []), (mbc or []), ns
 
 
+def _apply_attack_guardrails(rule_name: str, attack: list) -> list:
+    """Fix known noisy/incorrect capa->ATT&CK mappings observed in v2.0.0 audit:
+    - 'contain obfuscated stackstrings' mapped to T1027.005 (Indicator Removal
+      from Tools) -> remap to T1027 (Obfuscated Files or Information).
+    - 'accept command line arguments' mapped to T1059 (Command and Scripting
+      Interpreter) -> strip (parsing argv is not a scripting interpreter).
+    """
+    low = str(rule_name or "").strip().lower()
+    if not isinstance(attack, list):
+        return attack or []
+    cleaned: list = []
+    for entry in attack:
+        if not isinstance(entry, dict):
+            cleaned.append(entry)
+            continue
+        tid = str(entry.get("id") or "").strip().upper()
+        if "accept command line arguments" in low and tid.startswith("T1059"):
+            continue
+        if "stackstring" in low and tid == "T1027.005":
+            fixed = dict(entry)
+            fixed["id"] = "T1027"
+            fixed["subtechnique"] = ""
+            cleaned.append(fixed)
+            continue
+        cleaned.append(entry)
+    return cleaned
+
+
 def _normalize_capa_rules(payload: dict) -> dict:
     """Normalize capa / capa-rs / malcat-capa JSON into {name: {attack, mbc}}."""
     rules = payload.get("rules")
@@ -862,7 +890,7 @@ def _normalize_capa_rules(payload: dict) -> dict:
                 continue
             attack, mbc, ns = _capa_rule_fields(v)
             out[str(k)] = {
-                "attack": attack,
+                "attack": _apply_attack_guardrails(str(k), attack),
                 "mbc": mbc,
                 "namespace": ns,
             }
@@ -879,7 +907,7 @@ def _normalize_capa_rules(payload: dict) -> dict:
                 continue
             attack, mbc, ns = _capa_rule_fields(item)
             out[str(name)] = {
-                "attack": attack,
+                "attack": _apply_attack_guardrails(str(name), attack),
                 "mbc": mbc,
                 "namespace": ns,
             }
@@ -895,7 +923,7 @@ def _normalize_capa_rules(payload: dict) -> dict:
                 continue
             attack, mbc, ns = _capa_rule_fields(item)
             out[str(name)] = {
-                "attack": attack,
+                "attack": _apply_attack_guardrails(str(name), attack),
                 "mbc": mbc,
                 "namespace": ns,
             }
@@ -972,8 +1000,10 @@ _PE_IMPORT_SIGNALS = (
     ("ShellExecute", "shell_execute", ["T1106"]),
     ("LoadLibrary", "load_library", ["T1129"]),
     ("GetProcAddress", "get_proc_address", ["T1129"]),
-    ("VirtualProtect", "change_memory_protection", ["T1055"]),
-    ("VirtualAlloc", "allocate_memory", ["T1055"]),
+    # Bare VirtualProtect / VirtualAlloc are routine memory APIs (CRT/JIT/UPX);
+    # do NOT map them to T1055 without cross-process injection APIs.
+    ("VirtualProtect", "change_memory_protection", []),
+    ("VirtualAlloc", "allocate_memory", []),
 )
 
 
@@ -1520,13 +1550,17 @@ def _collect_floss_strings(
     """
     def _iter_strings(items):
         for item in items or []:
+            if item is None:
+                continue
             if isinstance(item, dict):
                 s = item.get("string") or item.get("s") or ""
             else:
                 s = str(item)
+            if not s:
+                continue
             s = s.strip()
             if len(s) >= 6:
-                yield s[:200]
+                yield s[:512] if "://" in s else s[:200]
 
     per_category: dict[str, int] = {}
     ioc_hits: list[str] = []
@@ -1560,6 +1594,8 @@ def _collect_floss_strings(
                 filler.append(s)
         per_category[cat] = n
 
+    if not isinstance(data, dict):
+        data = {}
     inner = data.get("strings")
     if isinstance(inner, dict):
         for cat in priority_categories:
@@ -1708,35 +1744,53 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
         return _strings_fallback(f"floss error: {e}")
 
     dt = round(time.time() - t0, 2)
-    if proc.returncode == 0 and (proc.stdout or "").strip():
+    def _parse_floss(stdout_text: str, active_profile: str) -> dict | None:
         try:
-            data = json.loads(proc.stdout)
+            data = json.loads(stdout_text)
         except Exception as e:
             return _strings_fallback(f"floss json parse failed: {e}")
         strings, per_category, total, ioc_stats = _collect_floss_strings(
             data, max_strings=max_strings
         )
         if total <= 0:
-            return _strings_fallback("floss returned zero strings")
+            return None
         return {
             "floss_ok": True,
             "string_count": total,
             "strings_sampled": len(strings),
             "strings": strings,
             "per_category": per_category,
-            # Dropped-indicator counts are recorded rather than inferred: a
-            # truncated indicator set must be visible in the artifact, because
-            # "we sampled 300 of 907 strings" says nothing about whether the
-            # evidence the report needs was among them.
             **ioc_stats,
             "raw_key_total": len(data) if isinstance(data, dict) else 0,
-            "floss_profile": profile,
+            "floss_profile": active_profile,
             "floss_language": "none",
             "duration_s": dt,
             "size_bytes": size,
-            "static_only": profile == "static" or size > floss_limit,
+            "static_only": active_profile == "static" or size > floss_limit,
             "size_exceeded_deobfuscate_limit": size > floss_limit,
         }
+
+    if proc.returncode == 0 and (proc.stdout or "").strip():
+        parsed = _parse_floss(proc.stdout, profile)
+        if parsed is not None:
+            return parsed
+        return _strings_fallback("floss returned zero strings")
+    # Retry once with --only static when full/stack floss crashes (e.g. FLOSS
+    # 3.x TypeError: 'NoneType' on UPX/resource-heavy PEs) before falling back
+    # to strings(1).
+    if proc.returncode != 0 and profile != "static":
+        print(f"[floss_extract] {profile} failed (rc={proc.returncode}); retrying with --only static", flush=True)
+        try:
+            retry_proc = subprocess.run(
+                ["floss", "--language", "none", "--only", "static", "--json", sample_path],
+                capture_output=True, text=True, timeout=min(floss_timeout, 120),
+            )
+            if retry_proc.returncode == 0 and (retry_proc.stdout or "").strip():
+                parsed = _parse_floss(retry_proc.stdout, "static")
+                if parsed is not None:
+                    return parsed
+        except Exception:
+            pass
     return _strings_fallback(
         f"floss rc={proc.returncode}:{(proc.stderr or '')[-200:]}"
     )
@@ -2016,12 +2070,14 @@ def malcat_analyze(sample_path: str, views: list[str] | None = None,
 def _revai_tools_run(subcmd: str, sample_path: str, timeout: int) -> dict:
     """Run the revai-tools CLI (ships in this repo next to v2_lib.py);
     fail-open (recorded, never gates)."""
-    cli = Path(__file__).resolve().parent / "cli.py"
+    _here = Path(__file__).resolve().parent
+    _pkg_root = _here.parent if (_here.parent / "cli.py").is_file() else _here
+    cli = _pkg_root / "cli.py"
     try:
         proc = subprocess.run(
             [sys.executable, str(cli), subcmd, str(sample_path), "--json"],
             capture_output=True, text=True, timeout=timeout,
-            cwd=str(Path(__file__).resolve().parent),
+            cwd=str(_pkg_root),
         )
     except subprocess.TimeoutExpired:
         return {"error": f"revai_tools_{subcmd}: timeout", "fail_open": True,
@@ -3876,9 +3932,12 @@ def signature_match(func_name: str, imports: list | None = None,
 
     sig_dirs = [
         # Explicit operator overrides remain first. In both the source tree
-        # (`revai/v2_lib.py`) and the flat VM deployment (`/opt/scripts/v2_lib.py`),
-        # the shipped databases are siblings of this module.
+        # (`revai/core/tool_manifest.py` -> `revai/`) and the flat VM deployment
+        # (`/opt/scripts/core/tool_manifest.py` -> `/opt/scripts/`), the shipped
+        # databases sit in the pipeline root (parent of `core/`), with a legacy
+        # fallback to this file's directory.
         Path("/opt/revai/signatures"),
+        Path(__file__).resolve().parent.parent / "signatures",
         Path(__file__).resolve().parent / "signatures",
         Path(__file__).resolve().parent.parent / "v4-deploy" / "signatures",
     ]

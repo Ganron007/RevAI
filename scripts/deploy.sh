@@ -189,6 +189,7 @@ if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --verify HEAD
         _revai_commit="${_revai_commit}-dirty"
     fi
     printf '%s\n' "$_revai_commit" | sudo tee /opt/revai/config/REVAI_COMMIT >/dev/null
+    sudo rm -f /opt/scripts/.revai_commit
     ok "Recorded REVAI_COMMIT=$_revai_commit"
 else
     warn "git metadata unavailable - report provenance will show commit unknown"

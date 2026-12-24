@@ -386,6 +386,58 @@ def load_call_edges(client, session_id: str) -> list[dict]:
     ).get("rows", [])
 
 
+_BOILERPLATE_FUNC_PREFIXES = (
+    "__security_init_cookie", "__security_check_cookie", "crt_", "_crt",
+    "_rtc_", "__tmain", "__scrt_", "_atexit", "atexit_", "guard_",
+    "curl_", "llist_", "mbedtls_", "openssl_", "ssl_", "evp_", "crypto_",
+    "zlib_", "inflate", "deflate", "adler32", "crc32_",
+)
+
+
+def is_boilerplate_function(name: str) -> bool:
+    """Return True for CRT startup / statically linked library boilerplate
+    that should not consume LLM function-recovery budget."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    return low.startswith(_BOILERPLATE_FUNC_PREFIXES)
+
+
+def resolve_unpacked_recovery_target(case_root: Path) -> str | None:
+    """Return an unpacked PE path from deep_dive payload_feedback/payload_sql or
+    winre_runtime_leads.json when the sample wrapper had few/no functions."""
+    tr_path = case_root / "deep_dive" / "01-tools-raw.json"
+    if tr_path.is_file():
+        try:
+            tr = json.loads(tr_path.read_text(encoding="utf-8", errors="replace"))
+            for key in ("payload_sql", "payload_feedback"):
+                blk = tr.get(key) if isinstance(tr, dict) else None
+                if isinstance(blk, dict):
+                    cand = str(blk.get("payload_path") or blk.get("unpacked_path") or "").strip()
+                    if cand and Path(cand).is_file():
+                        return cand
+        except Exception:
+            pass
+    wrl_path = case_root / "winre_runtime_leads.json"
+    if wrl_path.is_file():
+        try:
+            wrl = json.loads(wrl_path.read_text(encoding="utf-8", errors="replace"))
+            for item in (wrl.get("staged_dumps") or []):
+                if not isinstance(item, dict):
+                    continue
+                cand = str(item.get("path") or "").strip()
+                if cand and Path(cand).is_file() and "frida-agent" not in cand.lower():
+                    try:
+                        head = Path(cand).read_bytes()[:4096]
+                        if head[:2] == b"MZ":
+                            return cand
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    return None
+
+
 def triage_functions(funcs: list[dict], metrics: dict[str, dict],
                      sig_db: SignatureDB) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     """Classify functions, match signatures, return (to_analyze, signatures, contexts).
@@ -412,8 +464,19 @@ def triage_functions(funcs: list[dict], metrics: dict[str, dict],
         }
         contexts[addr] = ctx
 
+        # Skip known CRT / static-library boilerplate before spending LLM calls.
+        fname = str(f.get("name") or "")
+        if is_boilerplate_function(fname):
+            signatures[addr] = {
+                "name": fname,
+                "score": 0.9,
+                "matched_rules": ["boilerplate_filter"],
+                "notes": "skipped CRT/static-library boilerplate",
+            }
+            continue
+
         # Direct name lookup (e.g. already-imported APIs)
-        sig = sig_db.match_by_name(f.get("name", ""))
+        sig = sig_db.match_by_name(fname)
         if not sig:
             sig = sig_db.match(f, ctx)
         if sig:
@@ -581,6 +644,12 @@ def main():
                 session_id, "SELECT count(*) as c FROM funcs", max_rows=1
             )["rows"][0]["c"])
         except (FileNotFoundError, RuntimeError):
+            all_funcs = []
+            total_funcs = 0
+        # If the wrapper yielded <=5 functions (e.g. UPX stub even when
+        # upx_probe reported is_packed=false), check for an unpacked PE payload.
+        _unpacked_target = resolve_unpacked_recovery_target(case_dir(sha)) if total_funcs <= 5 else None
+        if total_funcs == 0 and not _unpacked_target:
             # gpr_path exists but Ghidra never created a program (raw/script
             # formats whose import silently failed) — honest not-applicable.
             recovery = {
@@ -609,6 +678,15 @@ def main():
             })
             print(f"[agentic_recover_v4] not_applicable (no ghidra program) -> {recovery_path}")
             return
+        if _unpacked_target:
+            print(f"[agentic_recover_v4] wrapper has {total_funcs} functions; unpacked payload target detected: {_unpacked_target}", file=sys.stderr, flush=True)
+            sample_path = _unpacked_target
+            audit_write(sha, {
+                "source": "agentic_recover_v4",
+                "phase": "unpacked_target_detected",
+                "unpacked_payload_path": _unpacked_target,
+                "wrapper_total_funcs": total_funcs,
+            })
         if total_funcs > args.max_funcs:
             audit_write(sha, {
                 "source": "agentic_recover_v4",
