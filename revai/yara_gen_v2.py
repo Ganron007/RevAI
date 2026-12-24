@@ -594,15 +594,15 @@ def main():
         _pers_re = re.compile(
             r"(?i)(?:(?:HK(?:LM|CU|CR|U)|HKEY_[A-Z_]+)\\[A-Za-z0-9_\\ .{}-]{6,}|"
             r"(?:SYSTEM\\CurrentControlSet\\Services|SOFTWARE\\Microsoft\\Windows(?: NT)?\\CurrentVersion\\"
-            r"(?:Explorer\\ShellExecuteHooks|Winlogon\\Notify|Run(?:Once)?))\\[A-Za-z0-9_\\ .{}-]*)"
+            r"(?:Explorer\\ShellExecuteHooks|Winlogon\\Notify|Run(?:Once)?))(?:\\[A-Za-z0-9_\\ .{}-]*)?)"
         )
         _seen_rk = {r.lower() for r in iocs.get("registry_keys") or []}
         for _jf in (case / "winre_runtime_leads.json", case / "deep_dive" / "01-tools-raw.json", case / "quick_scan" / "00-tools-raw.json"):
             if not _jf.is_file():
                 continue
-            _raw_txt = _jf.read_text(encoding="utf-8", errors="replace")
+            _raw_txt = _jf.read_text(encoding="utf-8", errors="replace").replace("\\\\", "\\")
             for _m in _pers_re.finditer(_raw_txt):
-                _val = _m.group(0).replace("\\\\", "\\").strip(" \t,;\"'")
+                _val = _m.group(0).strip(" \t,;\"'")
                 if _val.lower() not in _seen_rk and _val.lower() not in _GENERIC_REG_EXACT:
                     _seen_rk.add(_val.lower())
                     iocs.setdefault("registry_keys", []).append(_val)
