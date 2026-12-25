@@ -3514,6 +3514,14 @@ _SAMPLE_PROC_MON_OP_PRIORITY = {
 }
 
 
+def _is_frida_harness_path(path: Any) -> bool:
+    """True for Frida's own injected files (agent DLL / its temp symsrv copy)."""
+    low = str(path or "").strip().lower()
+    if "\\temp\\frida-" not in low:
+        return False
+    return ("symsrv.dll" in low) or ("frida-agent" in low)
+
+
 def _load_sample_procmon_events(dyn: Path, sample_pid: Any, *,
                                 limit: int = 100) -> dict[str, Any]:
     """Select traceable Procmon rows belonging to the sample process tree.
@@ -3576,11 +3584,7 @@ def _load_sample_procmon_events(dyn: Path, sample_pid: Any, *,
                 # Procmon attributes Frida's injected agent writes to the
                 # instrumented PID. Keep a traceable representative row, but
                 # never report it as a malware drop or file write.
-                is_frida_agent = (
-                    "frida-agent.dll" in lowered_path
-                    and "\\frida-" in lowered_path
-                    and "\\temp\\" in lowered_path
-                )
+                is_frida_agent = _is_frida_harness_path(lowered_path)
                 if is_frida_agent:
                     if not excluded:
                         excluded = {
@@ -3706,6 +3710,8 @@ def _format_sample_procmon_events(pack: dict) -> list[str]:
         )
     for event in events:
         if not isinstance(event, dict):
+            continue
+        if _is_frida_harness_path(event.get("path")):
             continue
         locator = (
             "[source: procmon, query_or_table: procmon.csv, "

@@ -1561,6 +1561,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
     if expected_master_verdict:
         report_markdown = ensure_verdict_panel(report_markdown, expected_master_verdict)
     report_markdown = _upgrade_truncated_urls(report_markdown, sha)
+    report_markdown = _strip_frida_harness_noise(report_markdown)
     report_markdown = sanitize_report_markdown(report_markdown)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
     master_verdict_lock = cross_stage_verdict_lock(
@@ -2155,6 +2156,7 @@ def _finalize_technical(sha: str, technical_report: dict,
     if _expected_verdict:
         tech_md = ensure_verdict_panel(tech_md, _expected_verdict)
     tech_md = _upgrade_truncated_urls(tech_md, sha)
+    tech_md = _strip_frida_harness_noise(tech_md)
     technical_verdict_lock = cross_stage_verdict_lock(
         infer_publish_verdict_from_markdown(tech_md),
         quick_verdict=_expected_verdict,
@@ -2250,6 +2252,24 @@ def _upgrade_truncated_urls(report_markdown: str, sha: str) -> str:
         return m.group(0)
 
     return _URL_LITERAL_RE.sub(_repl, report_markdown)
+
+
+def _strip_frida_harness_noise(report_markdown: str) -> str:
+    """Drop Frida-harness file rows (`...\\Temp\\frida-*\\symsrv.dll`).
+
+    Procmon attributes Frida's own injected hook DLL opens to the instrumented
+    PID; they are harness instrumentation, never sample behavior. Keep them out
+    of the published reports even if an older dynamic pack still carries them.
+    """
+    if not report_markdown:
+        return report_markdown
+    kept: list[str] = []
+    for line in report_markdown.splitlines(keepends=True):
+        low = line.lower()
+        if "\\temp\\frida-" in low and ("symsrv.dll" in low or "frida-agent" in low):
+            continue
+        kept.append(line)
+    return "".join(kept)
 
 
 def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:

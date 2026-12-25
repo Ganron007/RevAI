@@ -228,6 +228,17 @@ def _is_packed_garbage(s: str) -> bool:
     # Short x86 opcode fragments (e.g. 'VSQRPh 0', 'QQj jg.F', 'w&RPh|,8')
     if len(t) <= 12 and not any(ch in t for ch in ("\\", "://")) and sum(1 for ch in t if ch.isupper()) >= 3 and " " in t:
         return True
+    # Short no-space binary fragments (e.g. "t'QQhh0B", ":/tbPPj/R",
+    # "8[uqQQj%P", "<itk<ntA<g"): punctuation-heavy random bytes, not prose.
+    if (
+        len(t) <= 14
+        and not any(ch in t for ch in ("\\", "://", " "))
+        and (
+            any(ch in t for ch in "'`[]{}<>|^~")
+            or sum(1 for ch in t if not ch.isalnum()) >= 2
+        )
+    ):
+        return True
     # Monotonic ASCII table runs (5+ consecutive +1 chars)
     seq = 1
     for i in range(1, len(t)):

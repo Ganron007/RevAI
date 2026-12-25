@@ -289,6 +289,42 @@ def test_upgrade_truncated_urls_replaces_only_prefix_with_complete_url(
         "revai/section_publisher.py")
 
 
+def test_frida_harness_procmon_rows_excluded_from_evidence_and_reports():
+    import importlib
+
+    import section_publisher as sp
+
+    try:
+        ep = importlib.import_module("revai.core.evidence_pack")
+    except ModuleNotFoundError:
+        ep = importlib.import_module("core.evidence_pack")
+    noise_path = "C:\\Users\\Flare-VM\\AppData\\Local\\Temp\\frida-abc\\x86\\symsrv.dll"
+    assert ep._is_frida_harness_path(noise_path) is True
+    assert ep._is_frida_harness_path("C:\\Windows\\System32\\evil.dll") is False
+    lines = ep._format_sample_procmon_events({"procmon_sample_events": [
+        {"row": 1, "pid": 2, "operation": "CreateFile", "path": noise_path,
+         "result": "SUCCESS", "detail": ""},
+        {"row": 2, "pid": 2, "operation": "CreateFile",
+         "path": "C:\\Windows\\System32\\evil.dll", "result": "SUCCESS", "detail": ""},
+    ]})
+    body = "\n".join(lines)
+    assert "symsrv.dll" not in body
+    assert "evil.dll" in body
+    md = f"keep me\n- `CreateFile` `{noise_path}` (result=SUCCESS)\nkeep2\n"
+    out = sp._strip_frida_harness_noise(md)
+    assert "symsrv.dll" not in out
+    assert "keep me" in out and "keep2" in out
+
+
+def test_yara_gen_filters_short_punctuation_fragments():
+    import yara_gen_v2 as yg
+
+    for junk in ("t'QQhh0B", ":/tbPPj/R", "8[uqQQj%P", "<itk<ntA<g"):
+        assert yg.is_generic_rule_string(junk) is True, junk
+    assert yg.is_generic_rule_string("rifaien2-%s.exe") is False
+    assert yg.is_generic_rule_string("http://wecan.hasthe.technology/upload") is False
+
+
 def test_reconcile_deep_verdict_syncs_verdict_json_when_deep_is_more_severe(
     monkeypatch, tmp_path
 ):
