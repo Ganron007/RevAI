@@ -90,8 +90,8 @@ def _valid_ip(ip: str) -> bool:
         return False
     if not all(0 <= n <= 255 for n in nums):
         return False
-    # Reject obvious PE/manifest version quads (e.g. 6.0.0.0, 1.0.0.0, 0.x.x.x).
-    if nums[0] == 0 or (nums[2] == 0 and nums[3] == 0 and nums[1] == 0 and nums[0] <= 12):
+    # Reject obvious PE/manifest version quads (e.g. 6.0.0.0, 1.0.0.0, 5.1.0.0, 0.x.x.x).
+    if nums[0] == 0 or (nums[2] == 0 and nums[3] == 0 and nums[0] <= 12):
         return False
     return True
 

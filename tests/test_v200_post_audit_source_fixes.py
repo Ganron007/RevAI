@@ -60,6 +60,12 @@ def test_iocs_provenance_grounds_defanged_urls_and_stays_strict(tmp_path):
     assert [u["value"] for u in res["ungrounded"]] == ["http[:]//invented[.]example[.]invalid/x"]
 
 
+def test_iocs_valid_ip_rejects_manifest_version_quads():
+    assert iocs_mod._valid_ip("5.1.0.0") is False
+    assert iocs_mod._valid_ip("6.0.0.0") is False
+    assert iocs_mod._valid_ip("192.168.1.1") is True
+
+
 def test_iocs_extract_rejects_binary_noise_and_replacement_urls():
     data = (
         b"\xf0V.iO\xbc"
