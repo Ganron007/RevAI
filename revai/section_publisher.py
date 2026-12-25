@@ -2106,6 +2106,7 @@ def _finalize_technical(sha: str, technical_report: dict,
     tech_md = attach_analysis_scripts(tech_md, sha)
     tech_md = attach_capability_coverage(tech_md, sha)
     tech_md = attach_behavioural_model(tech_md, sha)
+    tech_md = _attach_pe_sieve_summary(tech_md, sha)
     tech_md = attach_dynamic_analysis_section(
         tech_md, sha,
         expected_run_id=str((tools_results.get("_execution_context") or {}).get(
@@ -2193,11 +2194,12 @@ def _finalize_technical(sha: str, technical_report: dict,
 
 
 def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
-    """Ensure REPORT-MASTER-v3.md surfaces pe_sieve_summary in Section 5."""
+    """Ensure BOTH v3 reports surface the live pe_sieve_summary in Section 5."""
     if not report_markdown or not sha:
         return report_markdown
-    low = report_markdown.lower()
-    if "pe-sieve" in low or "pe_sieve" in low:
+    # A passing mention of the tool (`Frida/pe-sieve lead list`) is not the
+    # live summary. Only skip when the real summary line is already present.
+    if re.search(r"(?i)pe[-_ ]sieve\s+memory\s+scan", report_markdown):
         return report_markdown
     case = case_dir(sha)
     ps = None
@@ -2221,13 +2223,23 @@ def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
             break
     if not ps:
         return report_markdown
-    dumped = len(ps.get("dumped_files") or [])
+    dumped = [d for d in (ps.get("dumped_files") or []) if isinstance(d, dict)]
+    names: list[str] = []
+    for d in dumped:
+        nm = str(d.get("name") or Path(str(d.get("relative_path") or "")).name).strip()
+        if nm and nm not in names:
+            names.append(nm)
+    dumped_note = ""
+    if names:
+        shown = ", ".join(names[:6])
+        more = f" (+{len(names) - 6} more)" if len(names) > 6 else ""
+        dumped_note = f" [{shown}{more}]"
     line = (
         f"- **pe-sieve memory scan:** scanned={int(ps.get('scanned') or 0)}, "
         f"modified={int(ps.get('modified') or 0)} "
         f"(patched={int(ps.get('patched') or 0)}, "
         f"implanted_shc={int(ps.get('implanted_shc') or 0)}), "
-        f"dumped_files={dumped} "
+        f"dumped_files={len(dumped)}{dumped_note} "
         f"(source: {src_file[:-5]}, query_or_table: {src_file}, row_or_rule: $.pe_sieve_summary)"
     )
     m = re.search(r"(?im)^(##\s+(?:5\.\s*)?Behavioral[^\n]*\n)", report_markdown)

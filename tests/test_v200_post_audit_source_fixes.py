@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
-from _layout import resolve  # noqa: E402
+from _layout import resolve, source  # noqa: E402
 
 sys.path.insert(0, str(resolve("revai/entailment.py").parent))
 import entailment as E  # noqa: E402
@@ -112,3 +113,105 @@ def test_collect_strings_reads_unpacked_payload_strings(monkeypatch, tmp_path):
     strings = yg.collect_strings("sess", None, None, sha)
     assert "http://wecan.hasthe.technology/upload" in strings
     assert "http://wecan.hasthe.techno" not in strings
+
+
+def test_iocs_provenance_grounds_json_escaped_registry_key(tmp_path):
+    dd = tmp_path / "deep_dive"
+    dd.mkdir()
+    (dd / "01-tools-raw.json").write_text(json.dumps({
+        "raw": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Lcss\\Start",
+    }), encoding="utf-8")
+    (tmp_path / "iocs.json").write_text(json.dumps({
+        "registry_keys": [
+            "SYSTEM\\CurrentControlSet\\Services\\Lcss",
+            "SYSTEM\\CurrentControlSet\\Services\\Invented",
+        ],
+    }), encoding="utf-8")
+    res = rq.verify_iocs_provenance(tmp_path)
+    assert res["ok"] is False
+    assert [u["value"] for u in res["ungrounded"]] == [
+        "SYSTEM\\CurrentControlSet\\Services\\Invented"
+    ]
+
+
+def test_behavioural_model_clipping_keeps_indicator_tokens_whole():
+    import behavioural_model as BM
+
+    long_obs = (
+        "ghidra_decompile 0x402754 (FUN_00402754, VA 4204372): calls "
+        "FUN_00401c00 install check; loops 4 drop paths with GetFileAttributesW "
+        "and calls FUN_0040293c on missing files; RegQueryValueExW(HKLM\\...\\Services\\Lcss, L\"Start"
+    )
+    model = {
+        "capabilities": [{
+            "title": "Persistence",
+            "provenance": "observed",
+            "determination": long_obs,
+        }],
+        "observations": [{
+            "domain": "persistence",
+            "engine": "ghidra_decompile",
+            "table": "",
+            "text": long_obs,
+        }],
+    }
+    out = BM.format_behavioural_model(model)
+    assert not re.search(r"HKLM\\\.\.\.\\Se(?![A-Za-z])", out), out
+    assert "..." in out
+
+
+def test_report_defs_evidence_clip_does_not_split_registry_path():
+    import importlib
+
+    try:
+        rd = importlib.import_module("revai.core.report_defs")
+    except ModuleNotFoundError:
+        rd = importlib.import_module("core.report_defs")
+    long_obs = (
+        "ghidra_decompile 0x402754 (FUN_00402754, VA 4204372): calls "
+        "FUN_00401c00 install check; loops 4 drop paths with GetFileAttributesW "
+        "and calls FUN_0040293c on missing files; RegQueryValueExW(HKLM\\...\\Services\\Lcss, L\"Start"
+    )
+    clipped = rd._clip_evidence_text(long_obs, 200)
+    assert len(clipped) <= 200
+    assert clipped.endswith("...")
+    assert not re.search(r"HKLM\\\.\.\.\\Se(?![A-Za-z])", clipped), clipped
+
+
+def test_pe_sieve_summary_attached_even_with_passing_tool_mention(tmp_path):
+    import section_publisher as sp
+
+    sha = "c" * 64
+    case = tmp_path / sha
+    case.mkdir()
+    (case / "winre_runtime_leads.json").write_text(json.dumps({
+        "pe_sieve_summary": {
+            "scanned": 36, "modified": 14, "patched": 6, "implanted_shc": 8,
+            "scan_reports_count": 3,
+            "dumped_files": [{"name": "3550000.shc", "relative_path": "unpack/3550000.shc"}],
+        }
+    }), encoding="utf-8")
+    md = (
+        "# Master\n\n## 5. Behavioral Analysis\n\n"
+        "runtime: WINRE Frida/pe-sieve lead list of runtime-resolved APIs.\n"
+    )
+    import unittest.mock as mock
+    with mock.patch.object(sp, "case_dir", return_value=case):
+        out = sp._attach_pe_sieve_summary(md, sha)
+        again = sp._attach_pe_sieve_summary(out, sha)
+    assert "pe-sieve memory scan:" in out
+    assert "scanned=36, modified=14" in out
+    assert "implanted_shc=8" in out
+    assert "3550000.shc" in out
+    assert "row_or_rule: $.pe_sieve_summary" in out
+    assert again == out  # no duplicate when the real summary is present
+    # The technical assembly calls the same attachment helper.
+    assert "tech_md = _attach_pe_sieve_summary(tech_md, sha)" in source(
+        "revai/section_publisher.py")
+
+
+def test_entailment_registers_winre_runtime_leads_source():
+    for alias in ("winre_runtime_leads", "winre_runtime_leads.json"):
+        assert "winre_runtime_leads.json" in E._SOURCE_ARTIFACTS[alias]
+    assert "winre_runtime_leads.json" in E._EVIDENCE_ARTIFACTS
+    assert "winre_runtime_leads.json" in E._PRIMARY_EVIDENCE_ARTIFACTS

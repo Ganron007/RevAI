@@ -1402,6 +1402,11 @@ def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
             evidence_files.append(rel)
             corpus_parts.append(p.read_text(encoding="utf-8", errors="replace"))
     corpus_low = "\n".join(corpus_parts).lower()
+    # Evidence artifacts are JSON files: a registry path appears in the raw
+    # text with doubled backslashes (`SYSTEM\\CurrentControlSet\\...`) while
+    # iocs.json stores the unescaped path (`SYSTEM\CurrentControlSet\...`).
+    # Search both spellings so a real, evidence-present key is grounded.
+    corpus_unescaped = corpus_low.replace("\\\\", "\\")
     ungrounded: list[dict[str, str]] = []
     checked = 0
     for key in ("ips", "domains", "urls", "emails", "registry_keys", "file_paths", "mutexes"):
@@ -1420,7 +1425,12 @@ def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
                 continue
             if loc and str(loc).strip():
                 continue
-            if val.lower() not in corpus_low and _undefang_ioc_value(val) not in corpus_low:
+            _val_low = val.lower()
+            _val_undefang = _undefang_ioc_value(val)
+            if not any(
+                cand in corpus_low or cand in corpus_unescaped
+                for cand in (_val_low, _val_undefang)
+            ):
                 ungrounded.append({"kind": key, "value": val, "reason": "not_in_raw_corpus"})
     return {
         "ok": not ungrounded,

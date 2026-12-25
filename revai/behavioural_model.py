@@ -303,6 +303,34 @@ def validate_model_citations(model: dict, case_root: Path | None = None,
     return {"citations_total": total, "citations_resolved": resolved}
 
 
+_CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[.;,])\s+")
+
+
+def _clip_text_safe(value: object, limit: int) -> str:
+    """Clip evidence text to `limit` WITHOUT cutting inside an indicator token.
+
+    A hard `text[:limit]` split a registry path (`HKLM\\...\\Services\\Lcss`)
+    into `HKLM\\...\\Se`, which the published report then carried as an invented
+    indicator (`master_v3:report:unverified_iocs:1`). Prefer a clause boundary,
+    else a whitespace boundary, so every kept token is complete.
+    """
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    ellipsis = "..."
+    budget = max(1, limit - len(ellipsis))
+    window = text[:budget]
+    cut = ""
+    for m in reversed(list(_CLAUSE_BOUNDARY_RE.finditer(window))):
+        if m.start() >= max(1, budget // 2):
+            cut = window[:m.start()]
+            break
+    if not cut:
+        cut = window.rsplit(" ", 1)[0] if " " in window else window
+    cut = cut.rstrip(" ,;:")
+    return (cut + ellipsis) if cut else window
+
+
 def format_behavioural_model(model: dict) -> str:
     """The model as a report section. Deterministic; nothing is inferred."""
     if not model or not model.get("capabilities"):
@@ -335,7 +363,7 @@ def format_behavioural_model(model: dict) -> str:
             prov_md = "**unknown**"
         det = " ".join(str(c.get("determination") or "").split())
         if len(det) > 220:
-            det = det[:217] + "..."
+            det = _clip_text_safe(det, 220)
         if not det:
             det = "not examined to a determination"
         flags = []
@@ -359,7 +387,7 @@ def format_behavioural_model(model: dict) -> str:
             txt = " ".join(str(o.get("text") or "").split())
             txt = re.sub(r"^\s*[a-z_0-9]+\s+[a-z_0-9 /-]+?\s*:\s*", "", txt)
             if len(txt) > 200:
-                txt = txt[:197] + "..."
+                txt = _clip_text_safe(txt, 200)
             lines.append(f"| {o['domain']} | {src} | {txt} |")
 
     objs = model.get("objects") or {}

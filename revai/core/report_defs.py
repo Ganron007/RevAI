@@ -1047,6 +1047,33 @@ def deterministic_ioc_section_md(sha: str, *,
             "victim-specific data from ransom notes and similar artefacts.", ""]
     return "\n".join(out)
 
+_EVIDENCE_CLAUSE_RE = re.compile(r"(?<=[.;,])\s+")
+
+
+def _clip_evidence_text(value: object, limit: int = 200) -> str:
+    """Clip a capability evidence item without splitting an indicator token.
+
+    `str(e)[:200]` cut `HKLM\\...\\Services\\Lcss` into `HKLM\\...\\Se`, and the
+    deterministic Behavioural Model table published that fragment as an invented
+    indicator. Cut at a clause/word boundary instead.
+    """
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    ellipsis = "..."
+    budget = max(1, limit - len(ellipsis))
+    window = text[:budget]
+    cut = ""
+    for m in reversed(list(_EVIDENCE_CLAUSE_RE.finditer(window))):
+        if m.start() >= max(1, budget // 2):
+            cut = window[:m.start()]
+            break
+    if not cut:
+        cut = window.rsplit(" ", 1)[0] if " " in window else window
+    cut = cut.rstrip(" ,;:")
+    return (cut + ellipsis) if cut else window
+
+
 def _capability_provenance(status: str, evidence_n: int, truncated: bool,
                            contradicts: bool) -> str:
     """How a capability determination was reached -- from the record, not prose.
@@ -1133,7 +1160,7 @@ def build_capability_coverage(sha: str, logs_dir: Path | None = None) -> dict:
                 # anything -- measured on packed_rook_native, where the evasion
                 # region reported "no sample was provided" while the pipeline
                 # had plainly examined one.
-                "evidence_items": [str(e)[:200]
+                "evidence_items": [_clip_evidence_text(e, 200)
                                    for e in (r.get("evidence") or [])[:8]],
                 "tool_calls_used": r.get("tool_calls_used"),
                 "format": r.get("format"),

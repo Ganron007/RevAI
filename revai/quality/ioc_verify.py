@@ -732,6 +732,7 @@ _EVIDENCE_FILES = (
     "deep_dive/agentic_deep_dive.json",
     "quick_scan/00-tools-raw.json",
     "dynamic-analysis-status.json",
+    "winre_runtime_leads.json",
     # The YARA-generation stage records the sample's imphash and emitted rule
     # metadata here. Reports cite that artifact for exact hashes and detection
     # claims, so excluding it made the scrubber replace a valid imphash with an
