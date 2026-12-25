@@ -16,7 +16,7 @@ import _layout  # noqa: E402
 
 def test_repo_layout_imports_cleanly():
     """Modules under revai/{core,routes,quality}/ import under repo package layout."""
-    if not (_layout.ROOT / "revai" / "__init__.py").is_file():
+    if _layout.resolve("revai/__init__.py").parent.name != "revai":
         import pytest
         pytest.skip("flat deployed layout has no top-level revai/ package")
     code = (
