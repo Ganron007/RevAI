@@ -233,7 +233,7 @@ def test_prepare_unpacked_recovery_session_registers_queryable_session(
     dump_sha = "f" * 64
     sid = f"ghidra-unpacked-{sha[:12]}-{dump_sha[:12]}"
     gpr_root = tmp_path / "gpr"
-    gpr = gpr_root / sid / f"{sid}.gpr"
+    gpr = gpr_root / f"{sid}.gpr"
     gpr.parent.mkdir(parents=True)
     gpr.write_bytes(b"x")
     sess_dir = tmp_path / "sessions"
@@ -253,6 +253,7 @@ def test_prepare_unpacked_recovery_session_registers_queryable_session(
     doc = json.loads(sfile.read_text(encoding="utf-8"))
     assert doc["gpr_path"] == str(gpr)
     assert doc["sha256"] == sha
+    assert doc["program_name"] == "unpacked.exe"
     assert doc["payload_session"] is True
 
 

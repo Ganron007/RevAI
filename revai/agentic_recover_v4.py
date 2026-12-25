@@ -462,7 +462,10 @@ def prepare_unpacked_recovery_session(sha: str, payload_path: str) -> dict | Non
         dump_sha = str(res.get("sha256") or "")
         if not session_id or not dump_sha:
             return None
-        gpr = Path(_GPR_ROOT) / session_id / f"{session_id}.gpr"
+        # index_unpacked_dump_with_ghidra runs analyzeHeadless with
+        # GPR_ROOT as the project location and session_id as the project
+        # name, so the .gpr lives directly under GPR_ROOT.
+        gpr = Path(_GPR_ROOT) / f"{session_id}.gpr"
         if not gpr.is_file():
             return None
         # GhidraSqlClient._resolve_session(session_id) reads
@@ -473,6 +476,8 @@ def prepare_unpacked_recovery_session(sha: str, payload_path: str) -> dict | Non
             "sha256": sha,
             "sample_path": str(payload_path),
             "gpr_path": str(gpr),
+            "gpr_dir": str(Path(_GPR_ROOT)),
+            "program_name": Path(payload_path).name,
             "payload_session": True,
         }
         out_path = Path(_SESSIONS_DIR) / f"{sid_tail}.json"
