@@ -133,7 +133,7 @@ apt-get install -y --no-install-recommends \
   dex2jar curl wget git unzip build-essential cmake ninja-build pkg-config \
   libssl-dev libffi-dev zlib1g-dev python3-dev \
   python3-venv python3-pip python3-olefile python3-oletools python3-requests python3-yaml \
-  radare2 yara openjdk-21-jdk gradle \
+  radare2 yara upx-ucl openjdk-21-jdk gradle \
   ghidra inetsim dnsmasq-base nftables tcpdump tshark libcap2-bin || true
 # ghidra apt package may place files outside /opt/ghidra — normalize below
 ok "apt packages installed"

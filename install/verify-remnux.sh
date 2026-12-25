@@ -251,6 +251,7 @@ sys.path.insert(0, "/opt/scripts")
 import app  # noqa: F401  # registers all routes/ Blueprints
 import v2_lib  # noqa: F401
 import core.tool_manifest  # noqa: F401
+import core.process_util  # noqa: F401
 import quality.gates  # noqa: F401
 import report_quality  # noqa: F401
 import stage_orchestrator  # noqa: F401

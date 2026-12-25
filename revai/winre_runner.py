@@ -700,25 +700,30 @@ def ingest_winre_feedback(
     pack_root = Path(logs_root) / sha / "dynamic"
     if not pack_root.is_dir():
         return {"ok": False, "skipped": True, "reason": "no_winre_dynamic_pack", "staged_dumps": [], "leads": {}}
-    meta_path = pack_root / "META.json"
-    meta = {}
-    if meta_path.is_file():
+    def _read_json_dict(path: Path) -> dict:
+        if not path.is_file():
+            return {}
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+            return parsed if isinstance(parsed, dict) else {}
         except (OSError, json.JSONDecodeError):
-            meta = {}
-    job_meta: dict = {}
-    job_meta_path = pack_root / "META.job.json"
-    if job_meta_path.is_file():
-        try:
-            parsed_job = json.loads(job_meta_path.read_text(encoding="utf-8-sig"))
-            if isinstance(parsed_job, dict):
-                job_meta = parsed_job
-        except (OSError, json.JSONDecodeError):
-            job_meta = {}
-    # META.job.json is the job-identity authority when present (same rule as
-    # load_dynamic_pack); META.json is the fallback for older packs.
-    pack_run_id = job_meta.get("run_id") or meta.get("run_id")
+            return {}
+
+    meta = _read_json_dict(pack_root / "META.json")
+    nested_dyn = pack_root / "dynamic"
+    nested_meta = _read_json_dict(nested_dyn / "META.json")
+    # META.job.json is the job-identity authority when present (check both flat
+    # pack_root and live WinRE nested pack_root/dynamic/ layout).
+    job_meta = _read_json_dict(pack_root / "META.job.json")
+    if not job_meta:
+        job_meta = _read_json_dict(nested_dyn / "META.job.json")
+    stage_meta = _read_json_dict(nested_dyn / "STAGE.json")
+    pack_run_id = (
+        job_meta.get("run_id")
+        or nested_meta.get("run_id")
+        or stage_meta.get("run_id")
+        or meta.get("run_id")
+    )
     if expected_run_id and pack_run_id != expected_run_id:
         return {
             "ok": False,
@@ -866,7 +871,20 @@ def ingest_winre_feedback(
         if isinstance(leads.get("pe_sieve_summary"), dict)
         else {"scanned": 0, "modified": 0, "patched": 0, "implanted_shc": 0, "scan_reports_count": 0, "dumped_files": []}
     )
-    unpacked_list: list[dict] = list(leads.get("unpacked_dumps") or [])
+    # Prefer winre-revai-leads/v2 separated buckets when present; fall back to
+    # legacy unpacked_dumps list for v1 packs.
+    if isinstance(leads.get("unpacked_pe_dumps"), list):
+        unpacked_list: list[dict] = list(leads.get("unpacked_pe_dumps") or [])
+    else:
+        unpacked_list = list(leads.get("unpacked_dumps") or [])
+    # Preserve v2 shellcode/minidump lead entries so they are classified cleanly
+    # even when not duplicated inside unpacked_dumps.
+    for _extra_bucket in ("shellcode_blobs", "memory_minidumps"):
+        _extra_items = leads.get(_extra_bucket)
+        if isinstance(_extra_items, list):
+            for _ei in _extra_items:
+                if isinstance(_ei, dict) and _ei.get("path"):
+                    unpacked_list.append(dict(_ei))
     seen_rel = {str(x.get("path") or "").replace("\\", "/").lstrip("/") for x in unpacked_list if isinstance(x, dict)}
     if dyn_mem_root.is_dir():
         report_paths = list(sorted(dyn_mem_root.rglob("scan_report.json")))
@@ -913,16 +931,23 @@ def ingest_winre_feedback(
                 dr = json.loads(dr_path.read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 continue
-            for item in (dr.get("dumps") or []):
+            _dr_inner = dr.get("dump_report") if isinstance(dr.get("dump_report"), dict) else dr
+            _pack_resolved_scan = pack_root.resolve()
+            for item in (_dr_inner.get("dumps") or []):
                 if not isinstance(item, dict):
                     continue
                 fname = str(item.get("dump_file") or "").strip()
                 if not fname or "frida-agent" in fname.lower():
                     continue
-                fpath = dr_path.parent / fname
+                try:
+                    fpath = (dr_path.parent / fname).resolve()
+                except OSError:
+                    continue
+                if fpath != _pack_resolved_scan and _pack_resolved_scan not in fpath.parents:
+                    continue
                 if not fpath.is_file():
                     continue
-                rel = fpath.relative_to(pack_root).as_posix()
+                rel = fpath.relative_to(_pack_resolved_scan).as_posix()
                 if rel in seen_rel:
                     continue
                 seen_rel.add(rel)

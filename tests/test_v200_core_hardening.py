@@ -982,3 +982,66 @@ def test_configured_model_names_env_override_repo_fallback(tmp_path, monkeypatch
     names = iv.configured_model_names()
     assert "fallback-model-x" in names
     assert "parent.parent.parent" in source("revai/quality/ioc_verify.py")
+
+
+def test_winre_ingest_nested_job_meta_v2_buckets_and_wrapped_dump_report(tmp_path):
+    """Live WinRE packs place META.job.json under pack_root/dynamic/ and emit v2 buckets."""
+    import hashlib
+    import winre_runner as wr
+
+    sha = "d" * 64
+    logs = tmp_path / "winre_logs"
+    pack = logs / sha / "dynamic"
+    dyn = pack / "dynamic"
+    mem = dyn / "memory"
+    mem.mkdir(parents=True)
+    run_id = "run-nested-v2"
+    (dyn / "STAGE.json").write_text(
+        json.dumps({"ran": True, "ok": True, "run_id": run_id}), encoding="utf-8")
+    (dyn / "META.job.json").write_text(
+        json.dumps({"run_id": run_id, "sha256": sha}), encoding="utf-8")
+    pe = _valid_pe_bytes()
+    pe_sha = hashlib.sha256(pe).hexdigest()
+    (mem / "real_payload.exe").write_bytes(pe)
+    (mem / "blob.shc").write_bytes(b"\x90" * 32)
+    (mem / "proc.dmp").write_bytes(b"MDMP\x93\xa7\x00\x00" + b"\x00" * 64)
+    (mem / "dump_report.json").write_text(json.dumps({
+        "dump_report": {
+            "dumps": [
+                {"dump_file": "real_payload.exe", "module": "payload.exe"},
+                {"dump_file": "../../escape.exe", "module": "evil.exe"},
+            ]
+        }
+    }), encoding="utf-8")
+    # Omit legacy unpacked_dumps key to prove v2 buckets stand on their own.
+    (pack / "correlation.json").write_text(json.dumps({
+        "schema": "winre-correlation/v1",
+        "run_id": run_id,
+        "revai_leads": {
+            "schema": "winre-revai-leads/v2",
+            "run_id": run_id,
+            "sha256": sha,
+            "unpacked_pe_dumps": [
+                {"path": "dynamic/memory/real_payload.exe", "sha256": pe_sha,
+                 "is_pe": True, "pe_valid": True, "source_tool": "pe_sieve"},
+                {"path": "../../evil_outside.exe", "sha256": "0" * 64,
+                 "is_pe": True, "pe_valid": True, "source_tool": "pe_sieve"},
+            ],
+            "shellcode_blobs": [
+                {"path": "dynamic/memory/blob.shc", "is_shellcode": True,
+                 "source_tool": "pe_sieve"},
+            ],
+            "memory_minidumps": [
+                {"path": "dynamic/memory/proc.dmp", "source_tool": "procdump"},
+            ],
+        },
+    }), encoding="utf-8")
+    out_case = tmp_path / "case"
+    res = wr.ingest_winre_feedback(
+        sha, logs, expected_run_id=run_id, target_case_dir=out_case)
+    assert res["ok"] is True
+    assert res["run_id"] == run_id
+    assert [x["relative_path"] for x in res["staged_dumps"]] == ["unpack/real_payload.exe"]
+    assert [x["relative_path"] for x in res["shellcode_blobs"]] == ["shellcode/blob.shc"]
+    assert [x["name"] for x in res["memory_minidumps"]] == ["proc.dmp"]
+    assert any(x["reason"] == "path_traversal" for x in res["skipped_dumps"])
