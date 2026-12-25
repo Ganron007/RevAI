@@ -438,6 +438,62 @@ def resolve_unpacked_recovery_target(case_root: Path) -> str | None:
     return None
 
 
+def prepare_unpacked_recovery_session(sha: str, payload_path: str) -> dict | None:
+    """Index an unpacked PE payload into a persistent Ghidra project + session.
+
+    `resolve_unpacked_recovery_target` only swapped `sample_path` (for the
+    deobfuscator) while every SQL query still ran against the wrapper's project
+    (<=5 stub functions), so packed samples always produced
+    `function_recovery=0`. The payload is now imported into its own Ghidra
+    project and a session JSON is registered so GhidraSqlClient can query it
+    exactly like a normal intake project.
+    """
+    try:
+        from intake_v2 import (
+            GPR_ROOT as _GPR_ROOT,
+            SESSIONS_DIR as _SESSIONS_DIR,
+            index_unpacked_dump_with_ghidra,
+        )
+
+        res = index_unpacked_dump_with_ghidra(sha, Path(payload_path))
+        if not isinstance(res, dict) or not res.get("ok"):
+            return None
+        session_id = str(res.get("session_id") or "")
+        dump_sha = str(res.get("sha256") or "")
+        if not session_id or not dump_sha:
+            return None
+        gpr = Path(_GPR_ROOT) / session_id / f"{session_id}.gpr"
+        if not gpr.is_file():
+            return None
+        # GhidraSqlClient._resolve_session(session_id) reads
+        # sessions/<last dash segment>.json, which is dump_sha[:12] here.
+        sid_tail = session_id.rsplit("-", 1)[-1]
+        session_doc = {
+            "session_id": session_id,
+            "sha256": sha,
+            "sample_path": str(payload_path),
+            "gpr_path": str(gpr),
+            "payload_session": True,
+        }
+        out_path = Path(_SESSIONS_DIR) / f"{sid_tail}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(session_doc, indent=2), encoding="utf-8")
+        return {
+            "session_id": session_id,
+            "gpr_path": str(gpr),
+            "session_path": str(out_path),
+            "dump_sha256": dump_sha,
+        }
+    except Exception as exc:  # noqa: BLE001 - fail-open like the rest of the stage
+        print(
+            f"[agentic_recover_v4] unpacked payload session setup failed: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
 def triage_functions(funcs: list[dict], metrics: dict[str, dict],
                      sig_db: SignatureDB) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     """Classify functions, match signatures, return (to_analyze, signatures, contexts).
@@ -687,6 +743,30 @@ def main():
                 "unpacked_payload_path": _unpacked_target,
                 "wrapper_total_funcs": total_funcs,
             })
+            _psess = prepare_unpacked_recovery_session(sha, _unpacked_target)
+            if _psess:
+                session_id = _psess["session_id"]
+                try:
+                    all_funcs = enumerate_functions(client, session_id, args.max_funcs)
+                    total_funcs = int(client.ghidra_query(
+                        session_id, "SELECT count(*) as c FROM funcs", max_rows=1
+                    )["rows"][0]["c"])
+                    audit_write(sha, {
+                        "source": "agentic_recover_v4",
+                        "phase": "unpacked_payload_session",
+                        "payload_session_id": session_id,
+                        "payload_gpr_path": _psess.get("gpr_path"),
+                        "total_functions": total_funcs,
+                    })
+                    print(f"[agentic_recover_v4] unpacked payload session {session_id}: {total_funcs} functions", file=sys.stderr, flush=True)
+                except Exception as exc:  # noqa: BLE001 - fail-open
+                    audit_write(sha, {
+                        "source": "agentic_recover_v4",
+                        "phase": "unpacked_payload_session_error",
+                        "payload_session_id": session_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    print(f"[agentic_recover_v4] unpacked payload query failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         if total_funcs > args.max_funcs:
             audit_write(sha, {
                 "source": "agentic_recover_v4",

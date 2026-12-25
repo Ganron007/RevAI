@@ -223,6 +223,71 @@ def test_entailment_registers_winre_runtime_leads_source():
     assert "winre_runtime_leads.json" in E._PRIMARY_EVIDENCE_ARTIFACTS
 
 
+def test_prepare_unpacked_recovery_session_registers_queryable_session(
+    monkeypatch, tmp_path
+):
+    import agentic_recover_v4 as ar
+    import intake_v2
+
+    sha = "e" * 64
+    dump_sha = "f" * 64
+    sid = f"ghidra-unpacked-{sha[:12]}-{dump_sha[:12]}"
+    gpr_root = tmp_path / "gpr"
+    gpr = gpr_root / sid / f"{sid}.gpr"
+    gpr.parent.mkdir(parents=True)
+    gpr.write_bytes(b"x")
+    sess_dir = tmp_path / "sessions"
+    sess_dir.mkdir()
+    payload = tmp_path / "unpacked.exe"
+    payload.write_bytes(b"MZ")
+    monkeypatch.setattr(intake_v2, "GPR_ROOT", gpr_root)
+    monkeypatch.setattr(intake_v2, "SESSIONS_DIR", sess_dir)
+    monkeypatch.setattr(
+        intake_v2, "index_unpacked_dump_with_ghidra",
+        lambda _sha, _p: {"ok": True, "session_id": sid, "sha256": dump_sha},
+    )
+    out = ar.prepare_unpacked_recovery_session(sha, str(payload))
+    assert out and out["session_id"] == sid
+    sfile = sess_dir / f"{dump_sha[:12]}.json"
+    assert sfile.is_file()
+    doc = json.loads(sfile.read_text(encoding="utf-8"))
+    assert doc["gpr_path"] == str(gpr)
+    assert doc["sha256"] == sha
+    assert doc["payload_session"] is True
+
+
+def test_upgrade_truncated_urls_replaces_only_prefix_with_complete_url(
+    monkeypatch, tmp_path
+):
+    import section_publisher as sp
+
+    sha = "a" * 64
+    case = tmp_path / sha
+    (case / "deep_dive").mkdir(parents=True)
+    (case / "iocs.json").write_text(json.dumps({
+        "urls": ["http://wecan.hasthe.technology/upload"],
+    }), encoding="utf-8")
+    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
+        "payload_feedback": {"tools": {"floss": {"strings": [
+            "http://wecan.hasthe.technology/upload",
+        ]}}},
+    }), encoding="utf-8")
+    monkeypatch.setattr(sp, "case_dir", lambda _sha: case)
+    md = (
+        "FLOSS saw http://wecan.hasthe.techno from packed bytes.\n"
+        "Full URL: http://wecan.hasthe.technology/upload\n"
+        "Other: http://other.example.test/path\n"
+    )
+    out = sp._upgrade_truncated_urls(md, sha)
+    assert not re.search(r"wecan\.hasthe\.techno(?!logy)", out), out
+    assert out.count("http://wecan.hasthe.technology/upload") == 2
+    assert "http://other.example.test/path" in out
+    assert "report_markdown = _upgrade_truncated_urls(report_markdown, sha)" in source(
+        "revai/section_publisher.py")
+    assert "tech_md = _upgrade_truncated_urls(tech_md, sha)" in source(
+        "revai/section_publisher.py")
+
+
 def test_reconcile_deep_verdict_syncs_verdict_json_when_deep_is_more_severe(
     monkeypatch, tmp_path
 ):

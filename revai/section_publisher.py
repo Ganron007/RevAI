@@ -1560,6 +1560,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
             report_markdown, _cal_data)
     if expected_master_verdict:
         report_markdown = ensure_verdict_panel(report_markdown, expected_master_verdict)
+    report_markdown = _upgrade_truncated_urls(report_markdown, sha)
     report_markdown = sanitize_report_markdown(report_markdown)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
     master_verdict_lock = cross_stage_verdict_lock(
@@ -2153,6 +2154,7 @@ def _finalize_technical(sha: str, technical_report: dict,
         tech_md = prepend_verdict_calibration_note(tech_md, _cal_data)
     if _expected_verdict:
         tech_md = ensure_verdict_panel(tech_md, _expected_verdict)
+    tech_md = _upgrade_truncated_urls(tech_md, sha)
     technical_verdict_lock = cross_stage_verdict_lock(
         infer_publish_verdict_from_markdown(tech_md),
         quick_verdict=_expected_verdict,
@@ -2191,6 +2193,63 @@ def _finalize_technical(sha: str, technical_report: dict,
         "quality": q,
         "ok": bool(q.get("ok")),
     }
+
+
+_URL_LITERAL_RE = re.compile(r"(?i)https?://[^\s<>\"'`|)\]]+")
+
+
+def _upgrade_truncated_urls(report_markdown: str, sha: str) -> str:
+    """Replace truncated URL literals with the complete evidence-backed URL.
+
+    A packed stub can split a URL (`http://host/techno` + 0xFF bytes +
+    `logy/upload`). Tools that scan the packed image record the truncated
+    prefix while the unpacked-payload pass records the complete URL. Publish
+    only the complete literal: upgrade any truncated URL prefix that is a
+    strict prefix of a complete URL present in the case's evidence.
+    """
+    if not report_markdown or not sha:
+        return report_markdown
+    case = case_dir(sha)
+    complete: set[str] = set()
+    try:
+        iocs = json.loads((case / "iocs.json").read_text(encoding="utf-8", errors="replace"))
+        if isinstance(iocs, dict):
+            for u in iocs.get("urls") or []:
+                if isinstance(u, str) and "://" in u:
+                    complete.add(u.replace("[.]", ".").replace("[:]", ":"))
+    except Exception:
+        pass
+    try:
+        raw = json.loads((case / "deep_dive" / "01-tools-raw.json").read_text(encoding="utf-8", errors="replace"))
+        pf_tools = ((raw.get("payload_feedback") or {}).get("tools") or {}) if isinstance(raw, dict) else {}
+        for tool in pf_tools.values():
+            if not isinstance(tool, dict):
+                continue
+            for s in tool.get("strings") or []:
+                s = str(s).strip()
+                if "://" in s and not any(ch.isspace() for ch in s):
+                    complete.add(s)
+    except Exception:
+        pass
+    complete = {u for u in complete if u.lower().startswith(("http://", "https://"))}
+    if not complete:
+        return report_markdown
+    complete_sorted = sorted(complete, key=len, reverse=True)
+
+    def _repl(m: re.Match) -> str:
+        literal = m.group(0)
+        trail = ""
+        while literal and literal[-1] in ".,;:":
+            trail = literal[-1] + trail
+            literal = literal[:-1]
+        if literal in complete:
+            return literal + trail
+        for full in complete_sorted:
+            if full.startswith(literal) and len(full) > len(literal):
+                return full + trail
+        return m.group(0)
+
+    return _URL_LITERAL_RE.sub(_repl, report_markdown)
 
 
 def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
