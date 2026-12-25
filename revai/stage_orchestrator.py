@@ -199,39 +199,82 @@ def _reconcile_deep_verdict(sha: str, *, hitl_enabled: bool = False) -> dict[str
     strict = {"malicious": 3, "suspicious": 2, "benign": 1}
     quick_label = verdicts.get("quick_label") or ""
     deep_label = verdicts.get("deep_label") or ""
-    if strict.get(quick_label, 0) <= strict.get(deep_label, 0):
-        return {"ok": True, "changed": False, "reason": "deep_verdict_not_less_severe"}
+    if strict.get(quick_label, 0) > strict.get(deep_label, 0):
+        deep_path = case_dir(sha) / "deep_dive" / "05-deep-dive.json"
+        if not deep_path.is_file():
+            return {"ok": False, "changed": False,
+                    "reason": "deep_artifact_missing", "path": str(deep_path)}
+        temporary: Path | None = None
+        try:
+            deep = json.loads(deep_path.read_text(encoding="utf-8"))
+            if not isinstance(deep, dict):
+                raise ValueError("deep artifact must contain a JSON object")
+            deep["verdict"] = verdicts["quick"]
+            deep["verdict_reconciled"] = {
+                "from": verdicts["deep"],
+                "to": verdicts["quick"],
+                "quick_label": quick_label,
+                "reason": (
+                    "Deterministic quick-triage evidence (capa/YARA/Malcat/imports) "
+                    f"outranks the conflicting deep-dive label ({deep_label})."
+                ),
+            }
+            prior_summary = str(deep.get("summary") or "")
+            marker = f"[VERDICT RECONCILED: deep={deep_label} -> {quick_label}"
+            if marker not in prior_summary:
+                deep["summary"] = f"{prior_summary} {marker} from quick triage]".strip()
+            temporary = deep_path.with_name(f".{deep_path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(deep, indent=2, default=str), encoding="utf-8")
+            os.replace(temporary, deep_path)
+            return {
+                "ok": True, "changed": True,
+                "from": verdicts["deep"], "to": verdicts["quick"],
+                "path": str(deep_path),
+            }
+        except Exception as exc:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return {"ok": False, "changed": False,
+                    "reason": f"deep_artifact_reconciliation_failed:{type(exc).__name__}:{exc}",
+                    "path": str(deep_path)}
 
-    deep_path = case_dir(sha) / "deep_dive" / "05-deep-dive.json"
-    if not deep_path.is_file():
+    # Deep dive raises the triage label (e.g. triage suspicious after static
+    # packer+URL triage, deep dive malicious from unpacked behavioral evidence).
+    # `verdict.json` is the pipeline's verdict-of-record that both the reports
+    # and the audit compare against, so persist the locked upstream label
+    # there too: otherwise MASTER/TECHNICAL state `malicious` (the v3 lock
+    # contract) while verdict.json still says `suspicious` — the exact
+    # contradiction the v2.0.0 audit flagged on Sample 2 A2.
+    quick_path = case_dir(sha) / "verdict.json"
+    if not quick_path.is_file():
         return {"ok": False, "changed": False,
-                "reason": "deep_artifact_missing", "path": str(deep_path)}
-    temporary: Path | None = None
+                "reason": "verdict_artifact_missing", "path": str(quick_path)}
+    temporary = None
     try:
-        deep = json.loads(deep_path.read_text(encoding="utf-8"))
-        if not isinstance(deep, dict):
-            raise ValueError("deep artifact must contain a JSON object")
-        deep["verdict"] = verdicts["quick"]
-        deep["verdict_reconciled"] = {
-            "from": verdicts["deep"],
-            "to": verdicts["quick"],
-            "quick_label": quick_label,
+        quick_doc = json.loads(quick_path.read_text(encoding="utf-8"))
+        if not isinstance(quick_doc, dict):
+            raise ValueError("verdict.json must contain a JSON object")
+        original_label = quick_doc.get("verdict")
+        quick_doc["verdict"] = verdicts["deep"]
+        quick_doc["verdict_reconciled"] = {
+            "from": original_label,
+            "to": verdicts["deep"],
+            "deep_label": deep_label,
             "reason": (
-                "Deterministic quick-triage evidence (capa/YARA/Malcat/imports) "
-                f"outranks the conflicting deep-dive label ({deep_label})."
+                "Deep-dive behavioral evidence raised the triage label; the "
+                "locked upstream verdict-of-record is persisted in verdict.json."
             ),
         }
-        prior_summary = str(deep.get("summary") or "")
-        marker = f"[VERDICT RECONCILED: deep={deep_label} -> {quick_label}"
-        if marker not in prior_summary:
-            deep["summary"] = f"{prior_summary} {marker} from quick triage]".strip()
-        temporary = deep_path.with_name(f".{deep_path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(deep, indent=2, default=str), encoding="utf-8")
-        os.replace(temporary, deep_path)
+        temporary = quick_path.with_name(f".{quick_path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(quick_doc, indent=2, default=str), encoding="utf-8")
+        os.replace(temporary, quick_path)
         return {
             "ok": True, "changed": True,
-            "from": verdicts["deep"], "to": verdicts["quick"],
-            "path": str(deep_path),
+            "from": verdicts["quick"], "to": verdicts["deep"],
+            "path": str(quick_path),
         }
     except Exception as exc:
         if temporary is not None:
@@ -240,8 +283,8 @@ def _reconcile_deep_verdict(sha: str, *, hitl_enabled: bool = False) -> dict[str
             except Exception:
                 pass
         return {"ok": False, "changed": False,
-                "reason": f"deep_artifact_reconciliation_failed:{type(exc).__name__}:{exc}",
-                "path": str(deep_path)}
+                "reason": f"verdict_artifact_reconciliation_failed:{type(exc).__name__}:{exc}",
+                "path": str(quick_path)}
 
 
 class StageRunner:
@@ -943,7 +986,18 @@ class StageRunner:
         return out
 
     def read_verdicts(self) -> dict:
+        hitl = os.environ.get("REVAI_HITL_VERDICT", "").strip().lower() in (
+            "1", "true", "yes",
+        )
+        recon = _reconcile_deep_verdict(self.sha, hitl_enabled=hitl)
         v = _verdicts(self.sha)
+        v["reconciliation"] = recon
+        if recon.get("changed"):
+            print(
+                f"[orchestrator] verdict reconciled at read_verdicts: "
+                f"{recon.get('from')} -> {recon.get('to')}",
+                flush=True,
+            )
         self.events.append({"type": "observe", "tool": "read_verdicts", "data": v, "ts": _utc()})
         return v
 

@@ -221,3 +221,30 @@ def test_entailment_registers_winre_runtime_leads_source():
         assert "winre_runtime_leads.json" in E._SOURCE_ARTIFACTS[alias]
     assert "winre_runtime_leads.json" in E._EVIDENCE_ARTIFACTS
     assert "winre_runtime_leads.json" in E._PRIMARY_EVIDENCE_ARTIFACTS
+
+
+def test_reconcile_deep_verdict_syncs_verdict_json_when_deep_is_more_severe(
+    monkeypatch, tmp_path
+):
+    import stage_orchestrator as so
+
+    sha = "d" * 64
+    case = tmp_path / sha / "agentic"
+    (case / "deep_dive").mkdir(parents=True)
+    (case / "verdict.json").write_text(
+        json.dumps({"verdict": "suspicious", "score": 58}), encoding="utf-8"
+    )
+    (case / "deep_dive" / "05-deep-dive.json").write_text(
+        json.dumps({"verdict": "malicious", "confidence": 70}), encoding="utf-8"
+    )
+    monkeypatch.setattr(so, "case_dir", lambda _sha: case)
+    res = so._reconcile_deep_verdict(sha)
+    assert res["ok"] is True and res["changed"] is True
+    assert res["from"] == "suspicious" and res["to"] == "malicious"
+    v = json.loads((case / "verdict.json").read_text(encoding="utf-8"))
+    assert v["verdict"] == "malicious"
+    assert v["verdict_reconciled"]["from"] == "suspicious"
+    deep = json.loads((case / "deep_dive" / "05-deep-dive.json").read_text(encoding="utf-8"))
+    assert deep["verdict"] == "malicious"
+    again = so._reconcile_deep_verdict(sha)
+    assert again["changed"] is False
