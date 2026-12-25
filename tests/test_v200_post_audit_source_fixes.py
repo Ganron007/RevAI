@@ -1,0 +1,114 @@
+"""Regression pins for verified_decodings source + deterministic IoC provenance fixes."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS))
+from _layout import resolve  # noqa: E402
+
+sys.path.insert(0, str(resolve("revai/entailment.py").parent))
+import entailment as E  # noqa: E402
+import iocs as iocs_mod  # noqa: E402
+import report_quality as rq  # noqa: E402
+
+
+def test_verified_decodings_registered_as_stage_source_artifact():
+    for alias in ("decoder_verify", "verified_decodings", "verified_decodings.json"):
+        rels = E._SOURCE_ARTIFACTS[alias]
+        assert "decoder_verify/verified_decodings.json" in rels
+        assert "verified_decodings.json" in rels
+    for rel in ("verified_decodings.json", "decoder_verify/verified_decodings.json"):
+        assert rel in E._EVIDENCE_ARTIFACTS
+        assert rel in E._PRIMARY_EVIDENCE_ARTIFACTS
+
+
+def test_verified_decodings_source_resolves_when_artifact_exists(tmp_path):
+    (tmp_path / "verified_decodings.json").write_text(
+        json.dumps({"decoded_outputs": ["!This program cannot be run in DOS mode."]}),
+        encoding="utf-8",
+    )
+    ok, how = E._source_resolves("verified_decodings", tmp_path, "")
+    assert ok is True
+    assert how == "artifact:verified_decodings.json"
+    cands = E._source_artifact_candidates("verified_decodings", "verified_decodings.json", tmp_path)
+    assert any(p.name == "verified_decodings.json" for p in cands)
+    # No fuzzy typo aliases: a misspelled engine must not resolve.
+    assert E._source_resolves("verified_decodngs", tmp_path, "")[0] is False
+
+
+def test_iocs_provenance_grounds_defanged_urls_and_stays_strict(tmp_path):
+    dd = tmp_path / "deep_dive"
+    dd.mkdir()
+    (dd / "01-tools-raw.json").write_text(json.dumps({
+        "xml": "http://schemas.microsoft.com/SMI/2005/WindowsSettings",
+        "url": "http://whale.naver.com0",
+    }), encoding="utf-8")
+    (tmp_path / "iocs.json").write_text(json.dumps({
+        "domains": ["schemas[.]microsoft[.]com"],
+        "urls": [
+            "http[:]//schemas[.]microsoft[.]com/SMI/2005/WindowsSettings",
+            "http[:]//whale[.]naver[.]com",
+            "http[:]//invented[.]example[.]invalid/x",
+        ],
+    }), encoding="utf-8")
+    res = rq.verify_iocs_provenance(tmp_path)
+    assert res["ok"] is False
+    assert [u["value"] for u in res["ungrounded"]] == ["http[:]//invented[.]example[.]invalid/x"]
+
+
+def test_iocs_extract_rejects_binary_noise_and_replacement_urls():
+    data = (
+        b"\xf0V.iO\xbc"
+        b" http://wecan.hasthe.techno\xff\xff\xff\xfflogy/upload "
+        b" http://good.example.com/path "
+    )
+    res = iocs_mod.extract_iocs(data)
+    assert not any("v[.]io" in d for d in res["domains"]), res["domains"]
+    assert not any("\ufffd" in u for u in res["urls"]), res["urls"]
+    assert any("good[.]example[.]com/path" in u for u in res["urls"]), res["urls"]
+
+
+def test_yara_gen_prefers_full_url_and_skips_truncated_prefix(tmp_path):
+    import yara_gen_v2 as yg
+
+    sample = tmp_path / "s.bin"
+    sample.write_bytes(b"MZ" + b"\x00" * 32)
+    strings = [
+        "http://wecan.hasthe.techno",
+        "http://wecan.hasthe.technology/upload",
+        "rifaien2-%s.exe",
+    ]
+    out = yg.extract_iocs("a" * 64, sample, None, strings)
+    assert out["urls"] == ["http://wecan.hasthe.technology/upload"], out["urls"]
+    assert "wecan.hasthe.techno" not in out["domains"], out["domains"]
+    assert "wecan.hasthe.technology" in out["domains"], out["domains"]
+
+
+def test_collect_strings_reads_unpacked_payload_strings(monkeypatch, tmp_path):
+    import yara_gen_v2 as yg
+
+    sha = "b" * 64
+    case = tmp_path / "case"
+    (case / "quick_scan").mkdir(parents=True)
+    (case / "deep_dive").mkdir(parents=True)
+    (case / "quick_scan" / "00-tools-raw.json").write_text(json.dumps({
+        "floss": {"strings": ["http://wecan.hasthe.techno"]},
+    }), encoding="utf-8")
+    (case / "deep_dive" / "01-tools-raw.json").write_text(json.dumps({
+        "payload_feedback": {"tools": {"floss": {"strings": [
+            "rifaien2-%s.exe",
+            "http://wecan.hasthe.technology/upload",
+        ]}}},
+    }), encoding="utf-8")
+    monkeypatch.setattr(yg, "case_dir", lambda _sha: case)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("ghidra down")
+
+    monkeypatch.setattr(yg, "get_ghidra_sql_client", _boom)
+    strings = yg.collect_strings("sess", None, None, sha)
+    assert "http://wecan.hasthe.technology/upload" in strings
+    assert "http://wecan.hasthe.techno" not in strings

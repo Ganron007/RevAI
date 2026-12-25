@@ -133,6 +133,38 @@ def _url_host_lower(url: str) -> str:
     return url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].strip().lower()
 
 
+_REPLACEMENT_CHAR = "\ufffd"
+
+
+def _is_binary_noise(text: str, start: int, end: int) -> bool:
+    """True for a regex hit that is raw-byte coincidence, not a text string.
+
+    `extract_iocs` decodes the WHOLE binary as UTF-8 with errors="replace".
+    A short ASCII run embedded in encrypted/compressed bytes (e.g.
+    b"\\xf0V.iO\\xbc") satisfies the domain regex even though no tool ever saw
+    the token as a string. The surrounding non-text bytes decode to U+FFFD,
+    so a match containing or bordered by one is binary noise, not an indicator.
+    """
+    if _REPLACEMENT_CHAR in text[start:end]:
+        return True
+    if start > 0 and text[start - 1] == _REPLACEMENT_CHAR:
+        return True
+    if end < len(text) and text[end] == _REPLACEMENT_CHAR:
+        return True
+    return False
+
+
+def _drop_truncated_entries(values: list[str]) -> list[str]:
+    """Drop a shorter literal that is a strict prefix of a longer one.
+
+    A packed stub can split a URL (`http://host/techno` + 0xFF bytes +
+    `logy/upload`); the binary scan then reports a truncated prefix next to
+    the complete literal recovered from the unpacked payload. Publish only the
+    complete form, never both.
+    """
+    return [v for v in values if not any(w != v and w.startswith(v) for w in values)]
+
+
 def extract_iocs(data: bytes) -> dict[str, list[str]]:
     try:
         text = data.decode("utf-8", errors="replace")
@@ -144,6 +176,8 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
     seen: dict[str, set[str]] = {k: set() for k in iocs}
 
     for u in _URL_RE.findall(text):
+        if _REPLACEMENT_CHAR in u:
+            continue
         u_clean = _strip_asn1_url_tail(_strip_control_chars(u.strip(".,;")))
         if _LOOPBACK_HOST_RE.match(u_clean):
             continue
@@ -154,6 +188,7 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
         if d not in seen["urls"]:
             seen["urls"].add(d)
             iocs["urls"].append(d)
+    iocs["urls"] = _drop_truncated_entries(iocs["urls"])
     for ip in _IPV4_RE.findall(text):
         if _valid_ip(ip) and not ip.startswith("0."):
             d = _defang_ip(_strip_control_chars(ip))
@@ -184,7 +219,10 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
             continue
         seen["registry_keys"].add(r)
         iocs["registry_keys"].append(r)
-    for d in _DOMAIN_RE.findall(text):
+    for match in _DOMAIN_RE.finditer(text):
+        if _is_binary_noise(text, match.start(), match.end()):
+            continue
+        d = match.group(0)
         low = d.lower()
         if _is_noise_domain(low):
             continue
@@ -196,4 +234,5 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
             continue
         seen["domains"].add(low)
         iocs["domains"].append(_defang_domain(low))
+    iocs["domains"] = _drop_truncated_entries(iocs["domains"])
     return iocs

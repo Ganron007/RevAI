@@ -1358,6 +1358,21 @@ def _cross_report_consistency(
     return {"ok": not violations, "violations": violations, "checks": checks}
 
 
+def _undefang_ioc_value(value: str) -> str:
+    """Normalize the bracketed defang spellings iocs.json emits.
+
+    `revai_tools` defangs dots, colons and at-signs (`hxxp`-style brackets), so a
+    plain substring check against raw evidence fails for every defanged URL
+    (`http[:]//host[.]tld`) even when the evidence carries the exact host/path.
+    """
+    return (
+        value.replace("[.]", ".")
+        .replace("[:]", ":")
+        .replace("[@]", "@")
+        .lower()
+    )
+
+
 def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
     """RC-38: verify every IoC entry in iocs.json maps to raw evidence on disk.
 
@@ -1405,7 +1420,7 @@ def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
                 continue
             if loc and str(loc).strip():
                 continue
-            if val.lower() not in corpus_low and val.replace("[.]", ".").lower() not in corpus_low:
+            if val.lower() not in corpus_low and _undefang_ioc_value(val) not in corpus_low:
                 ungrounded.append({"kind": key, "value": val, "reason": "not_in_raw_corpus"})
     return {
         "ok": not ungrounded,

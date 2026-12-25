@@ -72,6 +72,24 @@ def file_hashes(sample_path: Path) -> dict[str, str]:
 def collect_strings(session_id: str, ida_id: str | None, verdict: dict | None,
                     sha256: str | None = None) -> list[str]:
     strings: list[str] = []
+    # Unpacked-payload strings FIRST: the deep dive's payload pass runs
+    # FLOSS/Malcat on the unpacked image, where a packed stub's split literal
+    # is reconstructed (e.g. `http://host/techno` + 0xFF bytes + `logy/upload`
+    # -> the complete URL). Prefer that fidelity over the packed image's
+    # truncated fragment.
+    if sha256:
+        try:
+            dd = json.loads((case_dir(sha256) / "deep_dive" / "01-tools-raw.json").read_text())
+            pf_tools = (dd.get("payload_feedback") or {}).get("tools") or {}
+            for src_key in ("floss", "xor"):
+                rows = (pf_tools.get(src_key) or {}).get("strings") or []
+                if isinstance(rows, list):
+                    for item in rows:
+                        s = str(item if isinstance(item, str) else (item.get("string") or item.get("s") or ""))
+                        if 8 <= len(s) <= 128 and s.isprintable():
+                            strings.append(s)
+        except Exception:
+            pass
     # FLOSS / XOR-recovered strings from the quick_scan cache (deterministic tools
     # already ran; reuse, don't re-run). Gap #7: rules were SQL-strings-only.
     if sha256:
@@ -122,6 +140,10 @@ def collect_strings(session_id: str, ida_id: str | None, verdict: dict | None,
             continue
         seen.add(s)
         out.append(s)
+    # A truncated URL literal (a strict prefix of the complete URL recovered
+    # from the unpacked payload) must not be published next to the full one.
+    urls = [s for s in out if "://" in s]
+    out = [s for s in out if "://" not in s or not any(t != s and t.startswith(s) for t in urls)]
     return out[:24]
 
 
@@ -387,6 +409,8 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
         out = []
         for m in matches:
             m = _ctrl_re.sub("", m).strip().strip(".,;:()[]{}'\"")
+            if "\ufffd" in m:
+                continue
             if "://" in m:
                 m = re.sub(r"(?i)(\.(?:com|net|org|edu|gov|io|co|kr|jp|de|ru|uk|info|biz|technology|tech))0[A-Za-z]?$", r"\1", m)
             if len(m) < 4:
@@ -442,6 +466,9 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
             out.append(m)
         return out[:50]
 
+    def _complete_entries(values: list[str]) -> list[str]:
+        return [v for v in values if not any(w != v and w.startswith(v) for w in values)]
+
     hashes = file_hashes(sample_path)
     return {
         "sha256": sha256,
@@ -457,9 +484,9 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                        f"@{((verdict or {}).get('confidence') or '')}",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "hashes": hashes,
-        "domains": _clean([m.group(0) for m in domain_re.finditer(joined)], exclude_ext=True, exclude_generic_net=True),
+        "domains": _complete_entries(_clean([m.group(0) for m in domain_re.finditer(joined)], exclude_ext=True, exclude_generic_net=True)),
         "ips": _clean([m.group(0) for m in ip_re.finditer(joined)], validate_ipv4=True),
-        "urls": _clean([m.group(0) for m in url_re.finditer(joined)], exclude_generic_net=True),
+        "urls": _complete_entries(_clean([m.group(0) for m in url_re.finditer(joined)], exclude_generic_net=True)),
         "files": _clean([m.group(0) for m in file_re.finditer(joined)], exclude_os_dlls=True),
         "registry_keys": _clean([m.group(0) for m in reg_re.finditer(joined)], exclude_generic_reg=True),
         "mutexes": _clean([m.group(0) for m in mutex_re.finditer(joined)]),
