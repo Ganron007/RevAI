@@ -802,6 +802,8 @@ def ingest_winre_feedback(
     staged_dumps: list[dict] = []
     dumped_files_meta: list[dict] = list(pe_sieve_summary.get("dumped_files") or [])
     seen_df = {str(x.get("relative_path") or x.get("path") or "") for x in dumped_files_meta if isinstance(x, dict)}
+    staged_rel_seen: set[str] = set()
+    staged_sha_seen: set[str] = set()
     for item in leads.get("unpacked_dumps") or []:
         if not isinstance(item, dict) or not item.get("path"):
             continue
@@ -822,9 +824,33 @@ def ingest_winre_feedback(
         expected_sha = str(item.get("sha256") or "").strip().lower()
         if expected_sha and actual_sha != expected_sha:
             continue
+        rel_out = f"unpack/{src.name}" if sz <= _MAX_COPY_BYTES else rel
+        # Full-process memory minidumps (ProcDump / pe-sieve .dmp) are WinRE/
+        # WinDbg evidence, NOT unpacked PE payloads. Keep their metadata for the
+        # pe-sieve summary, but never copy them into unpack/ or feed them to
+        # Ghidra headless (raw minidumps cannot be imported and burn the 600s
+        # timeout each — observed live on A2 runs).
+        if src.suffix.lower() == ".dmp":
+            if rel_out not in seen_df:
+                seen_df.add(rel_out)
+                dumped_files_meta.append({
+                    "name": src.name,
+                    "relative_path": rel_out,
+                    "size_bytes": sz,
+                    "sha256": actual_sha,
+                    "va": None,
+                    "source_tool": item.get("source_tool") or "memory_dump",
+                })
+            continue
+        # Same basename/sha can arrive from multiple pe-sieve process dirs
+        # (process_<pid> and hollows_hunter/process_<pid>); stage/index once.
+        if rel_out in staged_rel_seen or actual_sha in staged_sha_seen:
+            continue
+        staged_rel_seen.add(rel_out)
+        staged_sha_seen.add(actual_sha)
         entry_meta = {
             "path": str(src),
-            "relative_path": f"unpack/{src.name}" if sz <= _MAX_COPY_BYTES else rel,
+            "relative_path": rel_out,
             "sha256": actual_sha,
             "size_bytes": sz,
             "va": item.get("va"),
@@ -905,11 +931,16 @@ def format_runtime_leads_prompt_block(leads: dict | None, *, domain: str | None 
             f"dumped_files={len(ps.get('dumped_files') or [])}"
         )
     if leads.get("staged_dumps") or leads.get("unpacked_dumps"):
-        dumps = leads.get("staged_dumps") or leads.get("unpacked_dumps") or []
-        sections.append("Unpacked dumps (treat as primary image): " + ", ".join(
-            f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
-            for d in dumps[:6] if isinstance(d, dict)
-        ))
+        dumps = [
+            d for d in (leads.get("staged_dumps") or leads.get("unpacked_dumps") or [])
+            if isinstance(d, dict)
+            and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
+        ]
+        if dumps:
+            sections.append("Unpacked dumps (treat as primary image): " + ", ".join(
+                f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
+                for d in dumps[:6]
+            ))
     for key, label in (
         ("c2_endpoints", "Observed C2/network endpoints"),
         ("frida_decoded_strings", "Frida decoded strings/buffers"),

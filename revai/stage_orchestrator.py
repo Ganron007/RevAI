@@ -765,11 +765,13 @@ class StageRunner:
                     "staged_dumps": len(fb.get("staged_dumps") or []),
                 }
                 if fb.get("ok") and fb.get("staged_dumps"):
-                    from intake_v2 import index_unpacked_dump_with_ghidra
+                    from intake_v2 import index_unpacked_dump_with_ghidra, is_pe_binary
                     idx_results = [
                         index_unpacked_dump_with_ghidra(self.sha, Path(d["path"]))
                         for d in fb["staged_dumps"]
-                        if isinstance(d, dict) and d.get("path")
+                        if isinstance(d, dict)
+                        and d.get("path")
+                        and is_pe_binary(Path(d["path"]))
                     ]
                     out["ghidra_dump_indexing"] = idx_results
                     leads_path = Path(str(fb.get("leads_path") or ""))

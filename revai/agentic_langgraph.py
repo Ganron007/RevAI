@@ -665,17 +665,30 @@ def _unpacked_image_context(findings: dict) -> str:
         return ""
     up = findings.get("unpack_pass") or {}
     upx = findings.get("checklist_upx_unpack") or {}
-    winre_dumps = findings.get("winre_unpacked_dumps") or []
-    if not (up.get("ok") or upx.get("upx_ok") or winre_dumps):
+    winre_dumps = [
+        d for d in (findings.get("winre_unpacked_dumps") or [])
+        if isinstance(d, dict)
+        and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
+    ]
+    packed_claim = bool(up.get("ok") or upx.get("upx_ok"))
+    if not (packed_claim or winre_dumps):
         return ""
 
-    lines = ["## UNPACKED IMAGE (authoritative for behaviour)",
-             "",
-             "This sample is PACKED. The import table and strings you will read "
-             "from the original binary belong to the packer stub, not to the "
-             "sample's real logic. The unpacked image below is what the "
-             "behaviour actually lives in.",
-             ""]
+    if packed_claim:
+        lines = ["## UNPACKED IMAGE (authoritative for behaviour)",
+                 "",
+                 "This sample is PACKED. The import table and strings you will read "
+                 "from the original binary belong to the packer stub, not to the "
+                 "sample's real logic. The unpacked image below is what the "
+                 "behaviour actually lives in.",
+                 ""]
+    else:
+        lines = ["## WINRE RUNTIME MEMORY DUMPS (RE-4 evidence)",
+                 "",
+                 "WinRE captured these staged artifacts from the live process. "
+                 "They are runtime evidence; their presence does not mean the "
+                 "sample is packed.",
+                 ""]
     if up.get("ok"):
         secs = up.get("sections") or []
         if secs:
@@ -915,6 +928,11 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             if isinstance(_loaded_leads, dict):
                 findings.setdefault("winre_runtime_leads", _loaded_leads)
                 _dumps = _loaded_leads.get("staged_dumps") or _loaded_leads.get("unpacked_dumps") or []
+                _dumps = [
+                    d for d in _dumps
+                    if isinstance(d, dict)
+                    and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
+                ]
                 if _dumps:
                     findings.setdefault("winre_unpacked_dumps", _dumps)
     except Exception:

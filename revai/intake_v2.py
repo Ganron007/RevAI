@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -77,16 +78,46 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
+def is_pe_binary(dump_path: Path) -> bool:
+    """True only for a real PE image (MZ + valid e_lfanew PE signature).
+
+    Memory minidumps (MDMP), raw shellcode `.shc` regions and truncated memory
+    fragments are NOT executables; importing them into Ghidra headless cannot
+    succeed and burns the 600s timeout (observed live on A2 runs).
+    """
+    try:
+        p = Path(dump_path)
+        with p.open("rb") as fh:
+            dos = fh.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return False
+            e_lfanew = int.from_bytes(dos[0x3C:0x40], "little")
+            if e_lfanew <= 0 or e_lfanew > max(64, p.stat().st_size - 4):
+                return False
+            fh.seek(e_lfanew)
+            return fh.read(4) == b"PE\x00\x00"
+    except OSError:
+        return False
+
+
 def index_unpacked_dump_with_ghidra(
     sha: str,
     dump_path: Path,
     *,
     target_gpr_root: Path | None = None,
+    timeout_s: int = 600,
 ) -> dict:
     """Index a staged WinRE unpacked PE dump into Ghidra headless SQL (RE-4)."""
     dump = Path(dump_path)
     if not dump.is_file():
         return {"ok": False, "reason": "dump_missing", "dump_path": str(dump)}
+    if not is_pe_binary(dump):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "not_pe_binary",
+            "dump_path": str(dump),
+        }
     dump_sha = sha256_of(dump)
     session_id = f"ghidra-unpacked-{sha[:12]}-{dump_sha[:12]}"
     if not ANALYZE_HEADLESS.is_file():
@@ -103,8 +134,43 @@ def index_unpacked_dump_with_ghidra(
         str(ANALYZE_HEADLESS), str(gpr_dir), session_id,
         "-import", str(dump), "-overwrite",
     ]
+    proc = None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            _out, _ = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            # Kill the whole analyzeHeadless process tree (bash launch.sh +
+            # java). Killing only the direct child left orphaned Ghidra JVMs
+            # consuming CPU after every minidump timeout.
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "returncode": None,
+                "reason": f"timeout_after_{timeout_s}s",
+                "dump_path": str(dump),
+                "sha256": dump_sha,
+                "session_id": session_id,
+            }
         return {
             "ok": proc.returncode == 0,
             "returncode": proc.returncode,
@@ -113,6 +179,11 @@ def index_unpacked_dump_with_ghidra(
             "session_id": session_id,
         }
     except Exception as exc:  # noqa: BLE001
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
         return {
             "ok": False,
             "reason": f"{type(exc).__name__}: {exc}",

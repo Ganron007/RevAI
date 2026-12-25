@@ -289,6 +289,109 @@ def test_upgrade_truncated_urls_replaces_only_prefix_with_complete_url(
         "revai/section_publisher.py")
 
 
+def _minimal_pe_bytes() -> bytes:
+    buf = bytearray(0x100)
+    buf[0:2] = b"MZ"
+    buf[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    buf[0x40:0x44] = b"PE\x00\x00"
+    return bytes(buf)
+
+
+def test_index_unpacked_dump_skips_minidumps_and_raw_shellcode(tmp_path):
+    import intake_v2
+
+    assert intake_v2.is_pe_binary(tmp_path / "missing.bin") is False
+    dmp = tmp_path / "sample.exe.dmp"
+    dmp.write_bytes(b"MDMP" + b"\x00" * 120)
+    shc = tmp_path / "c0000.shc"
+    shc.write_bytes(b"\x90" * 128)
+    pe = tmp_path / "payload.exe"
+    pe.write_bytes(_minimal_pe_bytes())
+    assert intake_v2.is_pe_binary(dmp) is False
+    assert intake_v2.is_pe_binary(shc) is False
+    assert intake_v2.is_pe_binary(pe) is True
+    res = intake_v2.index_unpacked_dump_with_ghidra("a" * 64, dmp)
+    assert res["ok"] is False
+    assert res["skipped"] is True
+    assert res["reason"] == "not_pe_binary"
+
+
+def test_ingest_winre_feedback_skips_dmp_staging_and_dedupes(tmp_path):
+    import hashlib
+
+    import winre_runner as wr
+
+    sha = "a" * 64
+    logs = tmp_path / "winre_logs"
+    case = tmp_path / "case"
+    dyn = logs / sha / "dynamic"
+    mem = dyn / "dynamic" / "memory"
+    (mem / "process_1").mkdir(parents=True)
+    (mem / "hollows_hunter" / "process_1").mkdir(parents=True)
+    pe = _minimal_pe_bytes()
+    for d in (mem / "process_1", mem / "hollows_hunter" / "process_1"):
+        (d / "unpacked_oep.bin").write_bytes(pe)
+    dmp = mem / "sample.exe.dmp"
+    dmp.write_bytes(b"MDMP" + b"\x00" * 256)
+    pe_sha = hashlib.sha256(pe).hexdigest()
+    dmp_sha = hashlib.sha256(dmp.read_bytes()).hexdigest()
+    (dyn / "META.json").write_text(json.dumps({"run_id": "r1", "sha256": sha}), encoding="utf-8")
+    (dyn / "correlation.json").write_text(json.dumps({
+        "schema": "winre-correlation/v1",
+        "run_id": "r1",
+        "revai_leads": {
+            "schema": "winre-revai-leads/v1",
+            "run_id": "r1",
+            "sha256": sha,
+            "unpacked_dumps": [
+                {"path": "dynamic/memory/process_1/unpacked_oep.bin", "sha256": pe_sha,
+                 "va": "0x401200", "source_tool": "x64dbg_oep"},
+                {"path": "dynamic/memory/hollows_hunter/process_1/unpacked_oep.bin",
+                 "sha256": pe_sha, "va": "0x401200", "source_tool": "x64dbg_oep"},
+                {"path": "dynamic/memory/sample.exe.dmp", "sha256": dmp_sha,
+                 "source_tool": "memory_dump"},
+            ],
+            "c2_endpoints": [],
+            "frida_decoded_strings": [],
+            "runtime_apis": [],
+            "dropped_files": [],
+            "attributed_writes": [],
+        },
+    }), encoding="utf-8")
+    res = wr.ingest_winre_feedback(sha, logs, expected_run_id="r1", target_case_dir=case)
+    assert res["ok"] is True
+    rels = [d["relative_path"] for d in res["staged_dumps"]]
+    assert rels == ["unpack/unpacked_oep.bin"]
+    assert not (case / "unpack" / "sample.exe.dmp").exists()
+    dumped = res["pe_sieve_summary"]["dumped_files"]
+    assert any(d.get("name") == "sample.exe.dmp" for d in dumped)
+
+
+def test_winre_dumps_do_not_claim_unpacked_when_sample_not_packed():
+    import agentic_langgraph as alg
+
+    ctx = alg._unpacked_image_context({
+        "winre_unpacked_dumps": [{
+            "source_tool": "pe_sieve",
+            "relative_path": "unpack/100000.shc",
+            "va": "0x100000",
+        }],
+    })
+    assert "This sample is PACKED" not in ctx
+    assert "WINRE RUNTIME MEMORY DUMPS" in ctx
+    assert "100000.shc" in ctx
+    # A real unpack pass still yields the packed/unpacked authoritative context.
+    ctx2 = alg._unpacked_image_context({
+        "unpack_pass": {"ok": True},
+        "checklist_upx_unpack": {"upx_ok": False},
+    })
+    assert "This sample is PACKED" in ctx2
+    # A minidump-only list is not an unpacked image at all.
+    assert alg._unpacked_image_context({
+        "winre_unpacked_dumps": [{"relative_path": "unpack/sample.exe.dmp"}],
+    }) == ""
+
+
 def test_frida_harness_procmon_rows_excluded_from_evidence_and_reports():
     import importlib
 
