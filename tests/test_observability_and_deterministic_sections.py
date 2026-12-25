@@ -61,7 +61,10 @@ def _a_case_dir() -> Path | None:
                 if fallback is None:
                     fallback = c
                 if (c / "deep_dive" / "02-dynamic-pack.json").is_file():
-                    return c
+                    head = (c / "REPORT-TECHNICAL-v3.md").read_text(
+                        encoding="utf-8", errors="replace")[:4000]
+                    if "## 1. Executive Summary" in head:
+                        return c
     return fallback
 
 
