@@ -710,6 +710,7 @@ def test_spine_parity_order_and_console_stages():
 def test_scripted_winre_main_ingests_feedback(tmp_path, monkeypatch):
     import winre_runner as wr
     calls = {}
+    monkeypatch.setenv("REVAI_RUN_MODE", "scripted")
     monkeypatch.setattr(wr, "settings", lambda: {"logs_root": tmp_path, "mode": "agentic"})
     monkeypatch.setattr(wr, "run_dynamic", lambda *a, **k: {
         "ok": True, "pack_present": True, "run_id": "r1", "pack_correlation": {"ok": True}})
@@ -1045,3 +1046,21 @@ def test_winre_ingest_nested_job_meta_v2_buckets_and_wrapped_dump_report(tmp_pat
     assert [x["relative_path"] for x in res["shellcode_blobs"]] == ["shellcode/blob.shc"]
     assert [x["name"] for x in res["memory_minidumps"]] == ["proc.dmp"]
     assert any(x["reason"] == "path_traversal" for x in res["skipped_dumps"])
+
+
+def test_winre_rejects_hex_va_prefixed_os_dlls():
+    """pe-sieve prefixes OS DLL dumps with <hex_va>. (e.g. 75b40000.ws2_32.dll)."""
+    import winre_runner as wr
+
+    for name in (
+        "75b40000.ws2_32.dll",
+        "767f0000.advapi32.dll",
+        "76be0000.KERNELBASE.dll",
+        "778c0000.kernel32.dll",
+        "77c80000.ntdll.dll",
+        "72a10000.frida-agent.dll",
+        "75000000.api-ms-win-core-file-l1-1-0.dll",
+    ):
+        assert wr._reject_os_dll_or_harness(name) is True, name
+    for keep in ("400000.implant.exe", "10000000.payload.dll", "unpacked_real.exe"):
+        assert wr._reject_os_dll_or_harness(keep) is False, keep

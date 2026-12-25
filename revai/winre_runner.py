@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -616,10 +617,20 @@ def _reject_os_dll_or_harness(name: str) -> bool:
         return True
     if "frida-agent" in low or "frida_agent" in low:
         return True
-    if low.startswith(("api-ms-win-", "ext-ms-win-")):
-        return True
-    stem = low.split(".", 1)[0]
-    return stem in _OS_DLL_STEMS
+    # pe-sieve prefixes dumped module filenames with a hex base address
+    # (e.g. "75b40000.ws2_32.dll", "77c80000.ntdll.dll"). Check both the raw
+    # name and the address-stripped name so OS DLLs never slip into Ghidra.
+    candidates = [low]
+    m_hex = re.match(r"^[0-9a-f]{4,16}[._-](.+)$", low)
+    if m_hex:
+        candidates.append(m_hex.group(1))
+    for cand in candidates:
+        if cand.startswith(("api-ms-win-", "ext-ms-win-")):
+            return True
+        stem = cand.split(".", 1)[0]
+        if stem in _OS_DLL_STEMS:
+            return True
+    return False
 
 
 def _validate_winre_pe(path: Path) -> bool:
