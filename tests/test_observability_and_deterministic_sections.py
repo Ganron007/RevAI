@@ -49,15 +49,20 @@ RENDERERS = (
 
 def _a_case_dir() -> Path | None:
     """A case dir with real artifacts, from wherever the run data lives."""
+    fallback: Path | None = None
     for base in (Path("/opt/samples/logs"),):
         if not base.is_dir():
             continue
         for d in sorted(base.iterdir(), reverse=True):
             for mode in ("scripted", "agentic"):
                 c = d / mode
-                if (c / "REPORT-TECHNICAL-v3.md").is_file():
+                if not (c / "REPORT-TECHNICAL-v3.md").is_file():
+                    continue
+                if fallback is None:
+                    fallback = c
+                if (c / "deep_dive" / "02-dynamic-pack.json").is_file():
                     return c
-    return None
+    return fallback
 
 
 @pytest.fixture(scope="module")
