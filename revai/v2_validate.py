@@ -25,6 +25,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 from file_type import detect_file_type  # lightweight, only for file_type sanity
 
 SCRIPTS = Path("/opt/scripts")
@@ -147,12 +151,12 @@ def smoke_preflight() -> list[dict]:
     gsql = Path("/usr/local/bin/ghidrasql")
     if gsql.is_file() or gsql.is_symlink():
         try:
-            r = subprocess.run([str(gsql), "--help"], capture_output=True, text=True, timeout=10)
+            r = run_process_group([str(gsql), "--help"], timeout=10, capture_output=True, text=True)
             add("ghidrasql", r.returncode == 0 or "Usage" in (r.stdout + r.stderr), gsql.as_posix())
         except Exception as e:
             add("ghidrasql", False, str(e))
     else:
-        which = subprocess.run(["which", "ghidrasql"], capture_output=True, text=True)
+        which = run_process_group(["which", "ghidrasql"], timeout=10, capture_output=True, text=True)
         add("ghidrasql", which.returncode == 0, (which.stdout or "").strip() or "not on PATH")
 
     try:
@@ -187,12 +191,12 @@ def ensure_busybox() -> None:
     if dest.is_file():
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.check_call(
+    run_process_group(
         [
             "wget", "-q", "-O", str(dest),
             "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",
         ],
-        timeout=120,
+        timeout=120, check=True,
     )
     dest.chmod(0o755)
 
@@ -209,9 +213,9 @@ def cleanup_sample(sha: str) -> None:
     # Kill local Ghidra SQL servers if cleanup scripts exist; never fail.
     cleanup_ghidra = SCRIPTS / "cleanup_ghidra.sh"
     if cleanup_ghidra.is_file():
-        subprocess.run(["bash", str(cleanup_ghidra)], check=False)
+        run_process_group(["bash", str(cleanup_ghidra)], timeout=60, check=False)
     else:
-        subprocess.run(["pkill", "-9", "-f", "ghidrasql"], check=False)
+        run_process_group(["pkill", "-9", "-f", "ghidrasql"], timeout=30, check=False)
     # IDA is local on Remnux via /opt/ida; idasql processes are single-tenant
     # and are managed by ida_sql_client.py. We do NOT SSH to a Windows IDA host.
 
@@ -223,14 +227,10 @@ def run_cmd(step: str, argv: list[str], timeout: int, sandbox: bool = False, env
         if sandbox and (SCRIPTS / "run_agent_v2.sh").is_file() and argv[0] == sys.executable:
             agent = argv[1]
             rest = argv[2:]
-            subprocess.check_call(
-                ["bash", str(SCRIPTS / "run_agent_v2.sh"), agent, *rest],
-                timeout=timeout,
-                env=env,
-                start_new_session=True,
-            )
+            cmd = ["bash", str(SCRIPTS / "run_agent_v2.sh"), agent, *rest]
         else:
-            subprocess.check_call(argv, timeout=timeout, env=env, start_new_session=True)
+            cmd = argv
+        run_process_group(cmd, timeout=timeout, env=env, check=True)
         print(f"[validate] {step}: finished ok", flush=True)
         return True, "ok", round(time.time() - t0, 1)
     except subprocess.CalledProcessError as e:

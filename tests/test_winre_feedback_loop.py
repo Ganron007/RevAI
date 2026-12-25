@@ -12,7 +12,21 @@ import intake_v2  # noqa: E402
 import winre_runner as wr  # noqa: E402
 
 
-def _make_winre_pack(logs_root, sha: str, run_id: str, dump_bytes: bytes = b"MZ" + b"\x00" * 62):
+def _valid_pe_bytes() -> bytes:
+    """Minimal valid PE32 header accepted by strict is_pe_binary()."""
+    pe = bytearray(0x200)
+    pe[0:2] = b"MZ"
+    pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    pe[0x80:0x84] = b"PE\x00\x00"
+    pe[0x84:0x86] = (0x014C).to_bytes(2, "little")  # machine
+    # COFF header at 0x84: NumberOfSections=0, SizeOfOptionalHeader=0 keeps
+    # the header-only synthetic PE accepted by the strict validator.
+    return bytes(pe)
+
+
+def _make_winre_pack(logs_root, sha: str, run_id: str, dump_bytes: bytes | None = None):
+    if dump_bytes is None:
+        dump_bytes = _valid_pe_bytes()
     dyn = logs_root / sha / "dynamic"
     mem = dyn / "dynamic" / "memory"
     mem.mkdir(parents=True)

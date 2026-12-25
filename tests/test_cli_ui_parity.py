@@ -55,6 +55,9 @@ EXEMPT = {
     "REVAI_DISABLE_BEHAVIOURAL_MODEL": "operator-only off-switch for a "
     "deterministic report section; the model itself has no setting to configure",
     "REVAI_WINRE_RUN": "run_config.winre_run",
+    "REVAI_ALLOW_LOCAL_EXECUTION": "operator-only safety gate for local "
+    "sample execution (frida -f); never exposed in the Console, must be set "
+    "explicitly inside a disposable VM",
 }
 
 

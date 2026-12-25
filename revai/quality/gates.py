@@ -1423,15 +1423,16 @@ def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
             if not evidence_files:
                 ungrounded.append({"kind": key, "value": val, "reason": "no_raw_evidence"})
                 continue
-            if loc and str(loc).strip():
-                continue
+            # A locator is provenance metadata, not a grounding bypass: the
+            # value itself must still appear in raw evidence.
             _val_low = val.lower()
             _val_undefang = _undefang_ioc_value(val)
             if not any(
                 cand in corpus_low or cand in corpus_unescaped
                 for cand in (_val_low, _val_undefang)
             ):
-                ungrounded.append({"kind": key, "value": val, "reason": "not_in_raw_corpus"})
+                ungrounded.append({"kind": key, "value": val,
+                                   "reason": "not_in_raw_corpus"})
     return {
         "ok": not ungrounded,
         "present": True,
@@ -1442,7 +1443,8 @@ def verify_iocs_provenance(case_root: Path) -> dict[str, Any]:
 
 
 def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
-                                 case_root: Path | None = None) -> dict[str, Any]:
+                                 case_root: Path | None = None,
+                                 cached_only: bool = False) -> dict[str, Any]:
     """Disk-level quality gate used by audit + orchestrator.
 
     ``case_root`` pins the exact directory to evaluate (the audit already knows
@@ -1636,7 +1638,8 @@ def evaluate_sha_publish_quality(logs_dir: Path, sha: str, *,
     # reviewer failure is not a pass: a gate exception must never become green.
     try:
         from entailment import check_report_entailment
-        _ent = check_report_entailment(sha, case_root=root)
+        _ent = check_report_entailment(sha, case_root=root,
+                                       cached_only=cached_only)
     except Exception as _ent_exc:
         _ent = {"ok": False, "applicable": True, "status": "error",
                 "reason": f"entailment check unavailable: {_ent_exc}"}

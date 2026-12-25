@@ -45,6 +45,17 @@ You can also override settings per run through the React Console **Settings** ta
 | `REVAI_DECOMPILE_BUDGET_S` | No | RC-97/A1: wall-clock share for the sample-wide decompilation pass. Default `1200` s — the pass stops gracefully at the deadline and records `skipped_budget`, so a thousand-function sample cannot starve the rest of the deep dive. |
 | `REVAI_ENABLE_DECODER_VERIFY` | No | RE-3: run the sandboxed pure-Python decoder verification node (`decoder_verify.py`) between deep dive and YARA generation, emitting `verified_decodings.json`. Default `1` (set `0` to opt out). |
 | `REVAI_DECODER_VERIFY_TIMEOUT` | No | RE-3: hard subprocess timeout in seconds for `decoder_verify.py` (capped at `15` s). Default `10`. |
+| `REVAI_DECODER_MEM_MB` | No | Memory rlimit (MiB) applied inside the decoder verification runner. Default `512`. |
+| `REVAI_DECODER_CPU_S` | No | CPU rlimit (seconds) applied inside the decoder verification runner; defaults to the decoder timeout plus a small margin. |
+| `REVAI_MCP_TIMEOUT_S` | No | Per-read deadline (seconds) for stdio MCP calls (`McpJsonClient`, used by Malcat / ghidra-rpc). A hung server raises `TimeoutError` and its process tree is killed. Default `120`. |
+| `REVAI_MALCAT_BUDGET_S` | No | Outer wall-clock budget (seconds) for one `malcat_analyze` run across all its MCP tool calls. Default `1200`. |
+| `REVAI_ENTAILMENT_DEADLINE_S` | No | Global wall-clock deadline (seconds) for the sequential claim-entailment review batches. Remaining claims are marked `not-reviewed` and `review_error` is recorded when it expires. Default `900`. |
+| `REVAI_WINRE_MAX_PE_DUMPS` | No | Maximum number of WinRE PE dumps staged and Ghidra-indexed per run. Default `8`. |
+| `REVAI_WINRE_MAX_DUMP_MB` | No | Maximum size (MiB) for a staged WinRE dump/blob. Default `25`. |
+| `REVAI_WINRE_INDEX_BUDGET_S` | No | Total wall-clock budget (seconds) for Ghidra indexing of staged WinRE PE dumps. Default `900`. |
+| `REVAI_ALLOW_LOCAL_EXECUTION` | No | Explicit safety gate (`1`) allowing `frida_trace_runtime` (`frida -f`) to execute the sample on the analysis host. Disabled by default; use only inside a disposable sandbox VM. `frida_static_probe` is the safe default. |
+| `REVAI_DEOBFUSCATION_DIR` | No | Override directory for the deobfuscation extension (`invoke_z3_or_angr.py`). Default search order: this override, `/opt/revai/deobfuscation`, repo `extensions/deobfuscation`, `/opt/scripts/extensions/deobfuscation`. |
+| `REVAI_INTAKE_MALCAT_TRIAGE` | No | Set `1` to force the legacy intake Malcat triage pass. By default intake defers Malcat to quick_scan's deep profile (one Malcat run per sample) and only reuses an existing `malcat-triage.json`. |
 | `REVAI_SOURCE_EVIDENCE_MAX_CHARS` | No | Corpus character budget for report evidence assembly. Default `600000` (lowered from `900000` in RC-73 to prevent exceeding LLM context limits on token-dense JSON evidence). |
 | `REVAI_LLM_PLANNER_MODEL` | No | The **agentic tool loop** (the ReAct planner bound to the deep-dive tool registry) — the call-heavy role. Defaults to `REVAI_LLM_MODEL`. |
 | `REVAI_LLM_VERDICT_MODEL` | No | The **judgment role**: every call that renders a judgment about the sample — the quick-scan triage verdict, the scripted deep-dive judge, and the agentic final judge. Defaults to `REVAI_LLM_MODEL`. It does not move function recovery, the reports or the v3 sections, so pinning the strongest model here costs two calls per scripted run and one per agentic run. |

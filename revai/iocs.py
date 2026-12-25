@@ -189,8 +189,41 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
             seen["urls"].add(d)
             iocs["urls"].append(d)
     iocs["urls"] = _drop_truncated_entries(iocs["urls"])
-    for ip in _IPV4_RE.findall(text):
-        if _valid_ip(ip) and not ip.startswith("0."):
+    url_host_spans = []
+    for _um in _URL_RE.finditer(text):
+        _u = _um.group(0)
+        _host_at = _u.find("://")
+        if _host_at >= 0:
+            _host_start = _host_at + 3
+            _host_end = _u.find("/", _host_start)
+            if _host_end < 0:
+                _host_end = len(_u)
+            url_host_spans.append((_um.start() + _host_start,
+                                   _um.start() + _host_end))
+
+    def _valid_bare_ioc_ip(ip: str) -> bool:
+        if not _valid_ip(ip):
+            return False
+        parts = ip.split(".")
+        nums = [int(p) for p in parts]
+        if nums[0] in (10, 127) or (
+                nums[0] == 192 and nums[1] == 168) or (
+                nums[0] == 172 and 16 <= nums[1] <= 31) or (
+                nums[0] == 169 and nums[1] == 254) or (
+                nums[0] >= 224) or (
+                nums[2] == 0 and nums[3] == 0 and nums[0] <= 12):
+            return False
+        # Version-like sequence (1.2.3.4), likely a manifest/PE version quad.
+        if len(set(nums)) == 4 and nums == sorted(nums) and max(nums) <= 20:
+            return False
+        return True
+
+    for _im in _IPV4_RE.finditer(text):
+        ip = _im.group(0)
+        in_url_host = any(s <= _im.start() and _im.end() <= e
+                          for s, e in url_host_spans)
+        ok = _valid_ip(ip) if in_url_host else _valid_bare_ioc_ip(ip)
+        if ok and not ip.startswith("0."):
             d = _defang_ip(_strip_control_chars(ip))
             if d not in seen["ips"]:
                 seen["ips"].add(d)

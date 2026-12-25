@@ -20,6 +20,7 @@ from flask import Blueprint, Flask, Response, jsonify, redirect, render_template
 if __package__ and __package__.startswith("revai"):
     from revai.routes import _ctx
     from revai.routes._ctx import *  # noqa: F401,F403
+    from revai.core.process_util import run_process_group
     from revai.routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
@@ -33,6 +34,7 @@ if __package__ and __package__.startswith("revai"):
 else:
     from routes import _ctx
     from routes._ctx import *  # noqa: F401,F403
+    from core.process_util import run_process_group
     from routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
@@ -332,10 +334,10 @@ def stage_sample(src_path: str, family: str = "unknown") -> dict:
     }))
     # Delegate to intake_v2.py so Ghidra + IDA bootstrap actually runs.
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             ["python3", str(SCRIPTS_DIR / "intake_v2.py"),
              str(src), "--project-name", family_clean],
-            capture_output=True, text=True, timeout=1800,
+            timeout=1800, capture_output=True, text=True,
             cwd="/opt/scripts",
         )
     except subprocess.TimeoutExpired:

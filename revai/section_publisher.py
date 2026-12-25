@@ -65,6 +65,7 @@ from v2_lib import (
     append_technical_evidence_appendix,
     attach_analysis_scripts,
     attach_dynamic_corroboration,
+    format_flare_dynamic_evidence,
     attach_capability_coverage,
     attach_dynamic_analysis_section,
     attach_function_recovery,
@@ -1775,17 +1776,28 @@ def run_technical_publish(sha: str, tools_results: dict) -> dict:
     # WinRE dynamic corroboration (presence-gated: no-op without a pack)
     # Analysis-scripts appendix (plan #11; presence-gated: stage not run -> unchanged)
     technical_evidence = attach_analysis_scripts(technical_evidence, sha)
+    _dyn_pack = tools_results.get("dynamic_pack")
+    _dyn_run_id = str((tools_results.get("_execution_context") or {}).get(
+        "run_id") or "")
+    _tech_base = technical_evidence
+    # Single attach call; derive both report (no trace records) and bundle
+    # (with trace records) variants from the same pack formatting.
     technical_evidence_for_report = attach_dynamic_corroboration(
-        technical_evidence, sha,
-        expected_run_id=str((tools_results.get("_execution_context") or {}).get(
-            "run_id") or ""),
-        pack=tools_results.get("dynamic_pack"),
+        _tech_base, sha,
+        expected_run_id=_dyn_run_id,
+        pack=_dyn_pack,
         include_trace_records=False)
-    technical_evidence = attach_dynamic_corroboration(
-        technical_evidence, sha,
-        expected_run_id=str((tools_results.get("_execution_context") or {}).get(
-            "run_id") or ""),
-        pack=tools_results.get("dynamic_pack"))
+    if _dyn_pack and technical_evidence_for_report != _tech_base:
+        try:
+            _full_block = format_flare_dynamic_evidence(
+                _dyn_pack, include_trace_records=True)
+            technical_evidence = (
+                (_tech_base or "").rstrip() + "\n\n" + _full_block
+                if _full_block else technical_evidence_for_report)
+        except Exception:
+            technical_evidence = technical_evidence_for_report
+    else:
+        technical_evidence = technical_evidence_for_report
     safe_bundle, _bundle_redactions = redact_credential_like_values(
         technical_evidence)
     (case_dir(sha) / "EVIDENCE-BUNDLE.md").write_text(safe_bundle)
@@ -2281,6 +2293,14 @@ def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
     if re.search(r"(?i)pe[-_ ]sieve\s+memory\s+scan", report_markdown):
         return report_markdown
     case = case_dir(sha)
+    try:
+        _ctx = require_execution_context(
+            sha, stage="attach_pe_sieve_summary")
+        _cur_run_id = str(_ctx.get("run_id") or "")
+        _run_started = str(_ctx.get("started_at") or "")
+    except Exception:
+        _cur_run_id = ""
+        _run_started = ""
     ps = None
     src_file = None
     for fname in ("winre_runtime_leads.json", "dynamic-analysis-status.json"):
@@ -2291,6 +2311,23 @@ def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
             doc = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
+        if not isinstance(doc, dict):
+            continue
+        # Stale-lead guard: a prior run's pe-sieve summary must never attach to
+        # this run's reports. Require sha match + run_id/provenance match (or a
+        # matching ingested_at for legacy artifacts without run identity).
+        _doc_sha = str(doc.get("sha256") or "").strip().lower()
+        if _doc_sha and _doc_sha != str(sha).strip().lower():
+            continue
+        _prov = doc.get("_cadre_provenance") if isinstance(
+            doc.get("_cadre_provenance"), dict) else {}
+        _doc_run = str(_prov.get("run_id") or doc.get("run_id") or "").strip()
+        if _cur_run_id and _doc_run and _doc_run != _cur_run_id:
+            continue
+        if _cur_run_id and not _doc_run:
+            _ingested = str(doc.get("ingested_at") or "").strip()
+            if not _ingested or (_run_started and _ingested < _run_started):
+                continue
         cand = doc.get("pe_sieve_summary") if isinstance(doc, dict) else None
         if isinstance(cand, dict) and (
             cand.get("scan_reports_count")

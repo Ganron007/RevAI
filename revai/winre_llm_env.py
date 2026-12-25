@@ -20,6 +20,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from winre_runner import resolve_winre_llm, settings  # noqa: E402
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 
 
 def main() -> int:
@@ -50,7 +54,12 @@ def main() -> int:
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("REVAI_LLM_")}
         env.update(values)
-        return subprocess.run(cmd, env=env).returncode
+        try:
+            return run_process_group(cmd, env=env, capture_output=False).returncode
+        except Exception as exc:  # recorded on stderr, still a failed child
+            print(f"[winre_llm_env] run failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            return 1
     # Eval path: the whole point is to hand the variables to the shell.
     for key, val in values.items():
         print(f"export {key}={shlex.quote(val)}")

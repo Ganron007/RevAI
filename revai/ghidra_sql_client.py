@@ -55,6 +55,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 if __package__:
     from revai.core.evidence_pack import case_dir
 else:
@@ -333,14 +338,14 @@ class GhidraSqlClient:
                 "--format", "json",
                 "-q", sql,
             ]
-            proc = subprocess.run(
+            proc = run_process_group(
                 cmd,
+                timeout=timeout,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 text=True,
                 errors="replace",
-                timeout=timeout,
             )
 
         out = proc.stdout or ""
@@ -659,7 +664,11 @@ class GhidraSqlClient:
         except (ProcessLookupError, PermissionError, OSError):
             pass
         # Also pkill the matching analyzeHeadless + java children
-        subprocess.run(["pkill", "-9", "-P", str(pid)], check=False)
+        try:
+            run_process_group(["pkill", "-9", "-P", str(pid)],
+                              timeout=10, check=False)
+        except Exception:
+            pass
         # Clean up lock files
         for p in GPR_ROOT.rglob("*.lock*"):
             try:
@@ -679,7 +688,11 @@ class GhidraSqlClient:
         import signal as _sig
         # Kill ghidrasql wrappers + analyzeHeadless bash launchers
         for pat in ("analyzeHeadless", "ghidrasql", "LibGhidraHost"):
-            subprocess.run(["pkill", "-9", "-f", pat], check=False)
+            try:
+                run_process_group(["pkill", "-9", "-f", pat],
+                                  timeout=10, check=False)
+            except Exception:
+                pass
         # Kill any java process whose command line has both
         # analyzeHeadless and the ghidra JAR. The pkill -f java
         # would be too broad.

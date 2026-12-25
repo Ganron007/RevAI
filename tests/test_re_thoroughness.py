@@ -544,14 +544,21 @@ def test_cff_loader_winre_dumps_and_manifest_digest(monkeypatch, tmp_path):
     valid_pe[0:2] = b"MZ"
     valid_pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
     valid_pe[0x80:0x84] = b"PE\x00\x00"
-    (sec_root / "memory" / "good.dmp").write_bytes(bytes(valid_pe))
-    (sec_root / "memory" / "junk.dmp").write_bytes(b"not a PE blob")
+    (sec_root / "memory" / "good.bin").write_bytes(bytes(valid_pe))
+    (sec_root / "memory" / "junk.bin").write_bytes(b"not a PE blob")
     dumps = DDA._extract_winre_pe_dumps({
         "present": True,
         "section_root": str(sec_root),
-        "memory_dumps": ["memory/good.dmp", "memory/junk.dmp"],
+        "memory_dumps": ["memory/good.bin", "memory/junk.bin"],
     })
-    assert len(dumps) == 1 and dumps[0].endswith("good.dmp")
+    assert len(dumps) == 1 and dumps[0].endswith("good.bin")
+    # Memory minidumps (.dmp) are never PE images / never Ghidra targets.
+    (sec_root / "memory" / "minidump.dmp").write_bytes(bytes(valid_pe))
+    assert DDA._extract_winre_pe_dumps({
+        "present": True,
+        "section_root": str(sec_root),
+        "memory_dumps": ["memory/minidump.dmp"],
+    }) == []
 
 
 def test_attach_function_recovery_and_report_artifacts(tmp_path):
@@ -685,13 +692,13 @@ def test_review_fixes_duplicate_short_hex_appendix_and_winre_dump_paths(tmp_path
     pe_bytes[0:2] = b"MZ"
     pe_bytes[0x3C:0x40] = (0x80).to_bytes(4, "little")
     pe_bytes[0x80:0x84] = b"PE\x00\x00"
-    dmp = dyn / "memory" / "0x400000.dmp"
-    dmp.write_bytes(bytes(pe_bytes))
+    dump_bin = dyn / "memory" / "0x400000.bin"
+    dump_bin.write_bytes(bytes(pe_bytes))
     found = deep_dive_agentic._extract_winre_pe_dumps({
         "present": True,
         "path": str(dyn),
         "section_root": str(sec),
-        "memory_dumps": ["memory/0x400000.dmp"],
+        "memory_dumps": ["memory/0x400000.bin"],
     })
-    assert found == [str(dmp)]
+    assert found == [str(dump_bin)]
 

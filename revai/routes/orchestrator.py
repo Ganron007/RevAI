@@ -18,6 +18,7 @@ from pathlib import Path
 from flask import Blueprint, Flask, Response, jsonify, redirect, render_template, request, send_from_directory
 
 if __package__ and __package__.startswith("revai"):
+    from revai.core.process_util import run_process_group
     from revai.routes import _ctx
     from revai.routes._ctx import *  # noqa: F401,F403
     from revai.routes._ctx import (
@@ -33,6 +34,7 @@ if __package__ and __package__.startswith("revai"):
     from revai.routes.settings import _settings_public
     from revai.routes.evidence import curated_reports
 else:
+    from core.process_util import run_process_group
     from routes import _ctx
     from routes._ctx import *  # noqa: F401,F403
     from routes._ctx import (
@@ -382,7 +384,7 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
     # Detect CLI-started orch — require explicit --sha <full> and matching mode
     cli_running = False
     try:
-        ps = subprocess.run(
+        ps = run_process_group(
             ["pgrep", "-af", "stage_orchestrator"],
             capture_output=True, text=True, timeout=5,
         )
@@ -581,7 +583,12 @@ def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:
         proc = None
         resolved_sha = sha
         try:
-            popen_kw = {"start_new_session": True} if os.name == "posix" else {}
+            popen_kw = (
+                {"start_new_session": True}
+                if os.name == "posix"
+                else {"creationflags": getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+            )
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -692,7 +699,7 @@ def api_orch_stop(sha):
     # holding the exact sample SHA (e.g. tools launched in their own session).
     try:
         self_pid = os.getpid()
-        ps = subprocess.run(["pgrep", "-af", sha], capture_output=True, text=True, timeout=5)
+        ps = run_process_group(["pgrep", "-af", sha], capture_output=True, text=True, timeout=5)
         for line in (ps.stdout or "").splitlines():
             parts = line.strip().split(None, 1)
             if not parts or not parts[0].isdigit():
@@ -785,16 +792,27 @@ def api_orch_progress_stream(sha):
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@bp.route("/api/quality/<sha>")
-def api_quality(sha):
-    sha = require_sha(sha)
-    if not sha:
-        return jsonify({"error": "invalid sha"}), 400
-    mode = _mode_from_request()
+_quality_refresh_locks: dict[str, threading.Lock] = {}
+_quality_refresh_locks_guard = threading.Lock()
+
+
+def _quality_refresh_lock(sha: str) -> threading.Lock:
+    with _quality_refresh_locks_guard:
+        lock = _quality_refresh_locks.get(sha)
+        if lock is None:
+            lock = threading.Lock()
+            _quality_refresh_locks[sha] = lock
+        return lock
+
+
+def _quality_payload(sha: str, mode: str, *, cached_only: bool) -> dict:
     sys.path.insert(0, str(SCRIPTS_DIR))
     try:
         from report_quality import evaluate_sha_publish_quality
-        q = evaluate_sha_publish_quality(LOGS_DIR, sha)
+        if cached_only:
+            q = evaluate_sha_publish_quality(LOGS_DIR, sha, cached_only=True)
+        else:
+            q = evaluate_sha_publish_quality(LOGS_DIR, sha)
     except Exception as e:
         q = {"ok": False, "error": str(e)}
     deep = _load_json_safe(case_dir(sha, mode) / "deep_dive" / "agentic_deep_dive.json")
@@ -806,7 +824,37 @@ def api_quality(sha):
         q["closure_review"] = build_closure_review(case_dir(sha, mode))
     except Exception as e:
         q["closure_review"] = {"schema": "revai-closure-review/v1", "error": str(e)}
-    return jsonify(q)
+    return q
+
+
+@bp.route("/api/quality/<sha>")
+def api_quality(sha):
+    """Read the quality summary from cached artifacts only (never calls the LLM)."""
+    sha = require_sha(sha)
+    if not sha:
+        return jsonify({"error": "invalid sha"}), 400
+    mode = _mode_from_request()
+    return jsonify(_quality_payload(sha, mode, cached_only=True))
+
+
+@bp.route("/api/quality/<sha>/refresh", methods=["POST"])
+def api_quality_refresh(sha):
+    """Explicit quality refresh (may run the bounded claim-entailment review).
+
+    Serialized per sample: a concurrent refresh returns 409 instead of
+    duplicating LLM review work.
+    """
+    sha = require_sha(sha)
+    if not sha:
+        return jsonify({"error": "invalid sha"}), 400
+    mode = _mode_from_request()
+    lock = _quality_refresh_lock(sha)
+    if not lock.acquire(blocking=False):
+        return jsonify({"error": "quality refresh already in progress", "sha": sha}), 409
+    try:
+        return jsonify(_quality_payload(sha, mode, cached_only=False))
+    finally:
+        lock.release()
 
 
 @bp.route("/api/orch/active")
@@ -818,7 +866,7 @@ def api_orch_active():
             if proc.poll() is None and require_sha(sha):
                 active.append({"sha": sha, "pid": proc.pid, "source": "flask"})
     try:
-        ps = subprocess.run(["pgrep", "-af", "stage_orchestrator"], capture_output=True, text=True, timeout=5)
+        ps = run_process_group(["pgrep", "-af", "stage_orchestrator"], capture_output=True, text=True, timeout=5)
         for line in (ps.stdout or "").splitlines():
             if "python" not in line:
                 continue

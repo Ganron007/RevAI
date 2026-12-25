@@ -62,14 +62,16 @@ else:
 if __package__ and __package__.startswith("revai"):
     from revai.core.evidence_pack import (
         LOGS_DIR, PROV_OBSERVED, _DYNAMIC_SECTION_ENV, _GAP_SECTION_ENV, _NEGATION_PHRASES, _dynamic_citation, _format_frida_network_evidence,
-        _network_observation_lines, analyze_unpack_artifact, case_dir,
+        _network_observation_lines, analyze_unpack_artifact,
+        _unpack_analysis_for_pack, case_dir,
         format_dynamic_analysis_section, load_dynamic_pack,
     )
     from revai.core.tool_manifest import _categorize_string, _is_ioc_shaped, _malcat_to_card, _revai_tools_to_card, _score_api
 else:
     from core.evidence_pack import (
         LOGS_DIR, PROV_OBSERVED, _DYNAMIC_SECTION_ENV, _GAP_SECTION_ENV, _NEGATION_PHRASES, _dynamic_citation, _format_frida_network_evidence,
-        _network_observation_lines, analyze_unpack_artifact, case_dir,
+        _network_observation_lines, analyze_unpack_artifact,
+        _unpack_analysis_for_pack, case_dir,
         format_dynamic_analysis_section, load_dynamic_pack,
     )
     from core.tool_manifest import _categorize_string, _is_ioc_shaped, _malcat_to_card, _revai_tools_to_card, _score_api
@@ -1379,7 +1381,7 @@ def format_what_we_dont_know(scan_text: str, pack: dict | None,
                 + "): activity outside the window is not represented.")
         art = pack.get("unpack_artifact") or {}
         if art:
-            analysis = analyze_unpack_artifact(art["path"]) if art.get("path") else {}
+            analysis = _unpack_analysis_for_pack(art, pack) if art.get("path") else {}
             if analysis and not analysis.get("parses"):
                 items.append("The debugger-unpacked image could not be statically "
                              "re-analyzed (raw memory region; imports unavailable).")

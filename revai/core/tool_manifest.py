@@ -77,8 +77,10 @@ else:
     from core.llm_transport import LARGE_SIZE_BYTES
 if __package__ and __package__.startswith("revai"):
     from revai.ghidra_sql_client import get_ghidra_sql_client
+    from revai.core.process_util import run_process_group
 else:
     from ghidra_sql_client import get_ghidra_sql_client
+    from core.process_util import run_process_group
 
 MALCAT_CAPA = os.environ.get("CADRE_MALCAT_CAPA", "/opt/malcat/bin/malcat.capa.py")
 GHIDRA_RPC_MCP = "/opt/scripts/ghidra_rpc_mcp.py"
@@ -363,6 +365,15 @@ def run_all_tools(sample_path: str, profile: str = "deep",
     for tool_name, spec in TOOL_MANIFEST.items():
         if tools_filter and tool_name not in tools_filter:
             continue
+        if tool_name == "frida_trace_runtime" and str(
+                os.environ.get("REVAI_ALLOW_LOCAL_EXECUTION", "")).strip() != "1":
+            # Safe default: the runtime tracer executes the sample on the host.
+            results[tool_name] = {
+                "frida_ok": False,
+                "skipped": "not_applicable:local_execution_disabled",
+                "error": "local execution disabled: set REVAI_ALLOW_LOCAL_EXECUTION=1 inside a disposable VM",
+            }
+            continue
         applies = spec.get("applies_to") or [fmt]
         if fmt not in applies and "unknown" not in applies:
             continue
@@ -424,7 +435,14 @@ REQUIRED_DEEP_TOOLS_PE = [
     "upx", "xor", "speakeasy", "frida_probe",
 ]
 # Allowed to skip without failing the stage (sandbox / format gaps).
-OPTIONAL_DEEP_TOOLS = {"frida_trace", "olevba", "peepdf", "malcat", "shellcode"}
+# Malcat is a documented optional commercial tool; upx/xorsearch and the
+# runtime frida tracer are not installed by every deployment. They remain in
+# TOOL_MANIFEST and run when available, but absence is recorded as a soft skip
+# rather than poisoning checklist_ok.
+OPTIONAL_DEEP_TOOLS = {
+    "frida_trace", "frida_probe", "olevba", "peepdf", "malcat", "shellcode",
+    "upx", "xor",
+}
 # On large samples, capa may honestly fail — do not invent capa; continue with
 # malcat / ghidra / ida / pe_imports. Still recorded as soft_failure (not green).
 SOFT_FAIL_ON_LARGE = frozenset({"capa"})
@@ -1071,7 +1089,7 @@ def _capa_mandiant_backend(
 ) -> dict:
     """Run Mandiant capa with an explicit -b backend (pefile/ghidra/…)."""
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             ["capa", "-j", "-b", backend, "-r", CAPA_RULES, "-s", CAPA_SIGS, sample_path],
             capture_output=True,
             text=True,
@@ -1120,7 +1138,7 @@ def _capa_mandiant_only(
 ) -> dict:
     """Run Mandiant capa with its own timeout budget."""
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             ["capa", "-j", "-r", CAPA_RULES, "-s", CAPA_SIGS, sample_path],
             capture_output=True,
             text=True,
@@ -1199,7 +1217,7 @@ def _capa_malcat_only(
             "engine": "malcat-capa",
         }
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             [sys.executable, capa_py, "-j", sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -1333,7 +1351,7 @@ def capa_analyze(sample_path: str, timeout: int | None = None) -> dict:
             fd, out_path = tempfile.mkstemp(prefix="capa-rs-", suffix=".json")
             os.close(fd)
             argv = [rs_bin, "--rules-path", CAPA_RULES, "-o", out_path, sample_path]
-            proc = subprocess.run(
+            proc = run_process_group(
                 argv, capture_output=True, text=True, timeout=rs_timeout,
             )
             dt = round(time.time() - t0, 2)
@@ -1700,7 +1718,7 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
             "floss_profile": profile,
         }
         try:
-            sp = subprocess.run(
+            sp = run_process_group(
                 ["strings", "-a", "-n", "8", sample_path],
                 capture_output=True, text=True, timeout=120,
             )
@@ -1721,7 +1739,7 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
     cmd = ["floss", *lang_args, *only_args, "--json", sample_path]
     proc = None
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             cmd, capture_output=True, text=True, timeout=floss_timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1730,7 +1748,7 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
         # can still be pathological on installer-packed samples, so skip them.
         print(f"[floss_extract] {profile} timed out; retrying with --only static", flush=True)
         try:
-            proc = subprocess.run(
+            proc = run_process_group(
                 ["floss", "--language", "none", "--only", "static", "--json", sample_path],
                 capture_output=True, text=True, timeout=min(floss_timeout, 120),
             )
@@ -1781,7 +1799,7 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
     if proc.returncode != 0 and profile != "static":
         print(f"[floss_extract] {profile} failed (rc={proc.returncode}); retrying with --only static", flush=True)
         try:
-            retry_proc = subprocess.run(
+            retry_proc = run_process_group(
                 ["floss", "--language", "none", "--only", "static", "--json", sample_path],
                 capture_output=True, text=True, timeout=min(floss_timeout, 120),
             )
@@ -2059,7 +2077,11 @@ def malcat_analyze(sample_path: str, views: list[str] | None = None,
     for attempt in range(1, 3):
         last = _malcat_analyze_once(sample_path, views=views, profile=profile, limits=limits)
         err = str((last or {}).get("error") or "")
-        if not err.startswith("malcat_analyze top-level: MCP malcat closed"):
+        retryable = (
+            err.startswith("malcat_analyze top-level: MCP malcat closed")
+            or ("timed out" in err and "total wall budget" not in err)
+        )
+        if not retryable:
             return _annotate_malcat_entropy(last, sample_path)
         print(
             f"[malcat_analyze] MCP closed on attempt {attempt}/2 — retrying",
@@ -2074,7 +2096,7 @@ def _revai_tools_run(subcmd: str, sample_path: str, timeout: int) -> dict:
     _pkg_root = _here.parent if (_here.parent / "cli.py").is_file() else _here
     cli = _pkg_root / "cli.py"
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             [sys.executable, str(cli), subcmd, str(sample_path), "--json"],
             capture_output=True, text=True, timeout=timeout,
             cwd=str(_pkg_root),
@@ -2158,14 +2180,24 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         from core.evidence_pack import MCP_MALCAT
         from core.llm_transport import DEFAULT_MCP_SCOPES, McpJsonClient
     try:
+        total_budget = float(os.environ.get("REVAI_MALCAT_BUDGET_S", "1200") or "1200")
+    except (TypeError, ValueError):
+        total_budget = 1200.0
+    try:
         cli = McpJsonClient(
             MCP_MALCAT,
             extra_args=["--num_analyses", "5"],
             name="malcat",
             scopes=list(DEFAULT_MCP_SCOPES.values()),
+            timeout=min(total_budget, 120.0),
+            total_budget_s=total_budget,
         )
     except Exception as e:
-        return {"error": f"malcat_analyze top-level: {e}"}
+        err = f"malcat_analyze top-level: {e}"
+        if "personal use only" in err.lower() or "personal-use" in err.lower():
+            return {"error": err, "license_limited": True,
+                    "license_status": "personal_use_only"}
+        return {"error": err}
     out: dict[str, Any] = {
         "analysis_id": None,
         "path": sample_path,
@@ -2180,6 +2212,7 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         "virtual_files": [],
         "structures": [],
         "decompilations": {},
+        "license_limited": False,
         "script_decompile": None,
         "unpack_result": None,
         "errors": [],
@@ -2365,7 +2398,7 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
                 "budget_max_funcs": budget["max_funcs"],
                 "budget_s": budget["budget_s"],
                 "attempted": 0, "decompiled": 0, "failed": 0,
-                "skipped_budget": 0, "skipped_cap": 0,
+                "skipped_budget": 0, "skipped_cap": 0, "license_skipped": 0,
             }
             decomp_rows: list[dict] = []
             deadline = time.monotonic() + budget["budget_s"]
@@ -2384,14 +2417,22 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
                 cov["attempted"] += 1
                 try:
                     decomp = cli.call_tool("fn_decompile", {"analysis_id": analysis_id, "ea": ea})
+                    text = str(decomp) if decomp else ""
+                    if "personal use only" in text.lower():
+                        # Malcat personal-use builds return a license stub
+                        # instead of decompiled code; never count it as a
+                        # real decompilation.
+                        out["license_limited"] = True
+                        cov["license_skipped"] += 1
+                        continue
                     if decomp:
                         out["decompilations"][str(ea)] = {
                             "name": fn.get("name", ""),
-                            "decompilation": str(decomp)[:4000],
+                            "decompilation": text[:4000],
                         }
                         decomp_rows.append({
                             "ea": ea, "name": fn.get("name", ""),
-                            "decompilation": str(decomp)[:4000],
+                            "decompilation": text[:4000],
                         })
                         cov["decompiled"] += 1
                     else:
@@ -2434,7 +2475,11 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
 
         return out
     except Exception as e:
-        out["error"] = f"malcat_analyze top-level: {e}"
+        msg = str(e)
+        out["error"] = f"malcat_analyze top-level: {msg}"
+        if "personal use only" in msg.lower() or "personal-use" in msg.lower():
+            out["license_limited"] = True
+            out["license_status"] = "personal_use_only"
         return out
     finally:
         cli.close()
@@ -2606,28 +2651,126 @@ def cap_rows_for_prompt(evidence_table: dict) -> str:
 
 
 def synthesize_verdict_v1(evidence: dict) -> dict:
+    """Rule-based secondary verdict.
+
+    Generic YARA/capa counts alone can never select `malicious` (one generic
+    rule used to score 50 = instant malicious). Malicious requires a strict
+    behavioral-intent signal in the actual evidence (rule names, pe_imports,
+    Ghidra/IDA, Malcat, revai-tools, Speakeasy); protection/obfuscation-only
+    evidence is calibrated with the shared `calibrate_verdict` gate.
+    """
     score = 0
-    findings = []
-    yara = evidence.get("yara", {})
-    if yara.get("rule_count", 0) > 0:
-        score += 50 * min(yara["rule_count"], 5)
-        findings.append(f"yara: {yara['rule_count']} matches")
-    capa = evidence.get("capa", {})
-    if capa.get("rule_count", 0) > 0:
-        score += 40
-        findings.append(f"capa: {capa['rule_count']} rules")
-    if score >= 50:
+    findings: list[str] = []
+    yara = evidence.get("yara", {}) or {}
+    yara_names: list[str] = []
+    family_hints: list[str] = []
+    family_high = False
+    _family_tokens = (
+        "rat", "stealer", "trojan", "backdoor", "ransomware", "loader",
+        "botnet", "worm", "rootkit", "spyware", "keylogger", "banker",
+        "infostealer",
+    )
+    for m in (yara.get("matches") or yara.get("hits") or []):
+        if isinstance(m, dict):
+            nm = str(m.get("rule") or m.get("name") or "").strip()
+            meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+            sev = str(m.get("severity") or meta.get("severity") or "").lower()
+            fam = str(m.get("family") or meta.get("family") or "").lower()
+            if nm and (any(t in nm.lower() for t in _family_tokens)
+                       or (fam and fam not in {"unknown", "generic", "auto"})):
+                family_hints.append(nm)
+                if sev == "high":
+                    family_high = True
+        else:
+            nm = str(m or "").strip()
+            if nm and any(t in nm.lower() for t in _family_tokens):
+                family_hints.append(nm)
+        if nm:
+            yara_names.append(nm)
+    yara_count = int(yara.get("rule_count") or len(yara_names) or 0)
+    if yara_count > 0:
+        # Generic rule-count alone can only raise the verdict to suspicious;
+        # malicious additionally requires behavioral intent (or a high-severity
+        # family rule).
+        score += min(35, 20 * max(yara_count, len(yara_names)))
+        findings.append(f"yara: {yara_count} matches")
+    if family_hints:
+        score += 20
+        findings.append(f"yara_family: {', '.join(family_hints[:5])}")
+    if family_high:
+        score += 25
+        findings.append("yara_family_high_severity")
+    capa = evidence.get("capa", {}) or {}
+    capa_names: list[str] = []
+    for r in (capa.get("top_rules") or []):
+        if isinstance(r, dict):
+            nm = str(r.get("name") or "").strip()
+        else:
+            nm = str(r or "").strip()
+        if nm:
+            capa_names.append(nm)
+    capa_count = int(capa.get("rule_count") or len(capa_names) or 0)
+    if capa_count > 0:
+        score += min(30, 10 * max(capa_count, len(capa_names)))
+        findings.append(f"capa: {capa_count} rules")
+
+    ev_parts = [json.dumps({"yara": yara_names, "capa": capa_names}, default=str)]
+    for _k in ("pe_imports", "ghidra", "ida", "malcat", "revai_tools_sec",
+               "revai_tools_sinks", "speakeasy", "summary", "key_evidence"):
+        _v = evidence.get(_k)
+        if _v:
+            ev_parts.append(json.dumps(_v, default=str)[:20000])
+    evidence_text = "\n".join(ev_parts)
+
+    intent_hits: list[str] = []
+    try:
+        from core.evidence_pack import (  # type: ignore
+            _BEHAVIORAL_INTENT_SIGNALS_STRICT, _signal_hits,
+        )
+    except Exception:
+        try:
+            from revai.core.evidence_pack import (  # type: ignore
+                _BEHAVIORAL_INTENT_SIGNALS_STRICT, _signal_hits,
+            )
+        except Exception:
+            _signal_hits = None  # type: ignore
+            _BEHAVIORAL_INTENT_SIGNALS_STRICT = (
+                "process injection", "persistence", "keylog", "exfil",
+                "ransom", "credential", "c2", "registry", "createprocess",
+                "writeprocessmemory", "createremotethread", "internetopen",
+                "winhttp", "socket",
+            )
+    if callable(_signal_hits):
+        intent_hits = _signal_hits(evidence_text, _BEHAVIORAL_INTENT_SIGNALS_STRICT)
+    else:
+        low = evidence_text.lower()
+        intent_hits = [s for s in _BEHAVIORAL_INTENT_SIGNALS_STRICT if s in low]
+    if intent_hits:
+        score += min(55, 25 * len(intent_hits))
+        findings.append(f"behavioral_intent: {', '.join(intent_hits[:5])}")
+
+    if score >= 50 and (intent_hits or family_high):
         verdict = "malicious"
     elif score >= 20:
         verdict = "suspicious"
     else:
         verdict = "clean"
-    return {
+    out = {
         "verdict": verdict,
         "score": score,
         "findings": findings,
         "source": "fallback_v1",
     }
+    try:
+        from core.evidence_pack import calibrate_verdict  # type: ignore
+    except Exception:
+        try:
+            from revai.core.evidence_pack import calibrate_verdict  # type: ignore
+        except Exception:
+            calibrate_verdict = None  # type: ignore
+    if callable(calibrate_verdict):
+        out = calibrate_verdict(out, evidence_text)
+    return out
 
 
 
@@ -2689,7 +2832,7 @@ except Exception as e:
     print(json.dumps({{"speakeasy_ok": False, "error": str(e)[:500]}}))
 """
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             [sys.executable, "-c", script],
             capture_output=True,
             text=True,
@@ -2736,7 +2879,7 @@ def frida_static_probe(sample_path: str) -> dict:
         ),
     }
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             ["frida-ps", "--version"],
             capture_output=True,
             text=True,
@@ -2774,7 +2917,7 @@ if p.suffix.lower() in (".exe", ".dll", "") and p.is_file():
 print(json.dumps(info))
 """
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             [sys.executable, "-c", script],
             capture_output=True,
             text=True,
@@ -2877,10 +3020,12 @@ def run_sandboxed(argv: list[str], use_sandbox: bool | None = None) -> None:
     """Run agent via bwrap when CADRE_USE_SANDBOX=1 or use_sandbox=True."""
     if use_sandbox is None:
         use_sandbox = os.environ.get("CADRE_USE_SANDBOX", "1") == "1"
-    if use_sandbox and SANDBOX_WRAPPER.is_file():
-        subprocess.check_call(["bash", str(SANDBOX_WRAPPER), *argv])
-    else:
-        subprocess.check_call([sys.executable, *argv])
+    cmd = (["bash", str(SANDBOX_WRAPPER), *argv]
+           if use_sandbox and SANDBOX_WRAPPER.is_file()
+           else [sys.executable, *argv])
+    result = run_process_group(cmd, timeout=3600, capture_output=False, text=False)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, cmd)
 
 
 def goodware_fp_scan(yar_path: Path, goodware_dir: Path | None = None) -> dict:
@@ -3130,7 +3275,7 @@ def dotnet_analyze(sample_path: str, il_max_lines: int = 275) -> dict:
         pass
     try:
         # monodis prints to stdout by default (no --output flag)
-        r = subprocess.run(
+        r = run_process_group(
             ["monodis", sample_path],
             capture_output=True, text=True, timeout=30,
         )
@@ -3179,7 +3324,7 @@ def upx_unpack(sample_path: str, timeout: int = 30,
         out["error"] = "file not found"
         return out
     try:
-        probe = subprocess.run(["upx", "-t", sample_path], capture_output=True, text=True, timeout=timeout)
+        probe = run_process_group(["upx", "-t", sample_path], capture_output=True, text=True, timeout=timeout)
         is_packed = (probe.returncode == 0)
         out["is_packed"] = is_packed
         out["upx_probe_stdout"] = probe.stdout[:200]
@@ -3196,7 +3341,7 @@ def upx_unpack(sample_path: str, timeout: int = 30,
                 os.unlink(unpacked)
             except OSError:
                 pass
-        r = subprocess.run(
+        r = run_process_group(
             ["upx", "-d", sample_path, "-o", unpacked], capture_output=True, text=True, timeout=timeout
         )
         out["upx_returncode"] = r.returncode
@@ -3223,7 +3368,7 @@ def xor_string_search(sample_path: str, max_results: int = 30) -> dict:
         out["error"] = "file not found"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             ["xorsearch", "-S", "-p", str(sample_path)],
             capture_output=True, text=True, timeout=60,
         )
@@ -3262,7 +3407,7 @@ def olevba_analyze(sample_path: str, timeout: int = 30) -> dict:
         if not (is_ole2 or is_zip):
             return out
         out["is_office_doc"] = True
-        r = subprocess.run(
+        r = run_process_group(
             ["olevba", "--decode", "-c", sample_path],
             capture_output=True, text=True, timeout=timeout
         )
@@ -3296,7 +3441,7 @@ def peepdf_analyze(sample_path: str, timeout: int = 30) -> dict:
         if not magic.startswith(b"%PDF"):
             return out
         out["is_pdf"] = True
-        r = subprocess.run(
+        r = run_process_group(
             ["peepdf", "-f", sample_path], capture_output=True, text=True, timeout=timeout
         )
         out["peepdf_returncode"] = r.returncode
@@ -3538,7 +3683,7 @@ def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
             return out
         env = os.environ.copy()
         env["WINEDEBUG"] = "-all"
-        r = subprocess.run(
+        r = run_process_group(
             ["wine", scdbg_exe, "-f", shellcode_path],
             capture_output=True, text=True, timeout=timeout, env=env,
         )
@@ -3570,7 +3715,7 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         return out
     try:
         # readelf -S (sections)
-        r = subprocess.run(["readelf", "-S", sample_path], capture_output=True, text=True, timeout=timeout)
+        r = run_process_group(["readelf", "-S", sample_path], capture_output=True, text=True, timeout=timeout)
         sections = []
         for line in (r.stdout or "").splitlines():
             m = re.match(r'\s+\[\s*\d+\]\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)', line)
@@ -3579,7 +3724,7 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["sections"] = sections[:50]
 
         # readelf -s (symbols)
-        r2 = subprocess.run(["readelf", "-s", sample_path], capture_output=True, text=True, timeout=timeout)
+        r2 = run_process_group(["readelf", "-s", sample_path], capture_output=True, text=True, timeout=timeout)
         symbols = []
         for line in (r2.stdout or "").splitlines():
             m = re.match(r'\s+\d+:\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)', line)
@@ -3589,7 +3734,7 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["symbol_count"] = len(symbols)
 
         # nm -D --defined-only (dynamic symbols)
-        r3 = subprocess.run(["nm", "-D", "--defined-only", sample_path], capture_output=True, text=True, timeout=timeout)
+        r3 = run_process_group(["nm", "-D", "--defined-only", sample_path], capture_output=True, text=True, timeout=timeout)
         dyn_exports = []
         for line in (r3.stdout or "").splitlines():
             parts = line.split()
@@ -3599,7 +3744,7 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["dynamic_export_count"] = len(dyn_exports)
 
         # readelf -h (header)
-        r4 = subprocess.run(["readelf", "-h", sample_path], capture_output=True, text=True, timeout=timeout)
+        r4 = run_process_group(["readelf", "-h", sample_path], capture_output=True, text=True, timeout=timeout)
         for line in (r4.stdout or "").splitlines():
             if "Entry point" in line:
                 out["entrypoint"] = line.split(":")[-1].strip()
@@ -3623,7 +3768,7 @@ def pycdc_decompile(sample_path: str, timeout: int = 60) -> dict:
         out["error"] = "file not found"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             ["pycdc", sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -3661,7 +3806,7 @@ def rift_analyze(sample_path: str, timeout: int = 120) -> dict:
         cmd = ["python3", rift_cli, "-f", sample_path, "--only-meta", "-o", os.path.expanduser("~/Output")]
         if os.path.isfile(rift_cfg):
             cmd.extend(["-c", rift_cfg])
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = run_process_group(cmd, capture_output=True, text=True, timeout=timeout)
         stdout = r.stdout or ""
         stderr = r.stderr or ""
         out["rift_stderr"] = stderr[:2000]
@@ -3720,7 +3865,7 @@ def ilspy_decompile(sample_path: str, timeout: int = 120) -> dict:
         out["error"] = "file not found"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             ["ilspycmd", sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -3752,7 +3897,7 @@ def goresym_analyze(sample_path: str, timeout: int = 120) -> dict:
         out["error"] = "GoReSym not found at /opt/goresym/GoReSym"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             [goresym_bin, sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -3804,7 +3949,7 @@ def diec_analyze(sample_path: str, timeout: int = 60) -> dict:
         out["error"] = "file not found"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             ["diec", "-j", sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -3883,7 +4028,7 @@ def findcrypt_headless(sample_path: str, timeout: int = 300) -> dict:
                 "-scriptPath", "/opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts",
                 "-deleteProject",
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            r = run_process_group(cmd, capture_output=True, text=True, timeout=timeout)
         stdout = r.stdout or ""
         stderr = r.stderr or ""
         out["findcrypt_stdout"] = stdout[-8000:]
@@ -4046,7 +4191,7 @@ def pdfid_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["error"] = "pdfid.py not found"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             ["python3", pdfid_script, sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -4115,7 +4260,7 @@ def scdbg_emulate(sample_path: str, timeout: int = 30) -> dict:
     try:
         env = os.environ.copy()
         env["WINEDEBUG"] = "-all"
-        r = subprocess.run(
+        r = run_process_group(
             ["wine", scdbg_exe, "-f", sample_path],
             capture_output=True, text=True, timeout=timeout, env=env,
         )
@@ -4196,7 +4341,7 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
                 "error": "r2 skipped on large sample",
             }
         try:
-            disc = subprocess.run(
+            disc = run_process_group(
                 ["r2", "-q", "-c", "aaa; aflj", sample_path],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=120,
@@ -4237,7 +4382,7 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
                     if len(function_addrs) >= 12:
                         break
             if not function_addrs:
-                disc = subprocess.run(
+                disc = run_process_group(
                     ["r2", "-q", "-c", "aa; afl~[0,3]", sample_path],
                     capture_output=True, text=True, encoding="utf-8",
                     errors="replace", timeout=120,
@@ -4273,7 +4418,7 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
     # Probe for pdg (Ghidra decompiler plugin)
     pdg_available = False
     try:
-        help_probe = subprocess.run(
+        help_probe = run_process_group(
             ["r2", "-h"], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=10,
         )
@@ -4291,7 +4436,7 @@ def r2_decompile(sample_path: str, function_addrs: list | None = None, timeout: 
             r2_script = f"{aa_cmd}; s {addr}; af; {decomp_cmd} @ {addr}"
             cmd = ["r2", "-q", "-c", r2_script, sample_path]
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True,
+                r = run_process_group(cmd, capture_output=True, text=True,
                                    encoding="utf-8", errors="replace",
                                    timeout=timeout)
                 body = (r.stdout or "").strip()
@@ -4328,7 +4473,7 @@ def r2_ai_decompile(sample_path: str, function_addrs: list, ollama_url: str | No
                 f"pdg @{addr}; r2ai Explain this function in detail; q",
                 sample_path
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True,
+            r = run_process_group(cmd, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=timeout)
             if r.stdout.strip():
                 out["explanations"][addr] = r.stdout[:3000]
@@ -4344,12 +4489,27 @@ def r2_ai_decompile(sample_path: str, function_addrs: list, ollama_url: str | No
 def frida_trace_runtime(sample_path: str, function_names: list | None = None, timeout: int = 60) -> dict:
     """Full Frida instrumentation: hook functions, trace API calls at runtime.
 
+    LOCAL EXECUTION GATE: this function executes the sample on the analysis
+    host (`frida -f`). It is refused unless REVAI_ALLOW_LOCAL_EXECUTION=1 is
+    set explicitly and loudly (use only inside a disposable sandbox VM). The
+    safe static default is `frida_static_probe`.
+
     When `function_names` is empty (the default in TOOL_MANIFEST), auto-discovers
     high-signal Windows API names from the PE import table using pefile. This
     fixes the "no function names to hook" failure that occurred on every sample.
     """
     import os, subprocess
     out: dict = {"frida_ok": False, "sample": sample_path, "traced": [], "api_calls": {}}
+    if str(os.environ.get("REVAI_ALLOW_LOCAL_EXECUTION", "")).strip() != "1":
+        print(
+            "[frida_trace_runtime] REFUSED: local sample execution is disabled "
+            "(set REVAI_ALLOW_LOCAL_EXECUTION=1 only inside a disposable VM; "
+            "use frida_static_probe for the safe default)",
+            flush=True,
+        )
+        out["error"] = "local execution disabled: set REVAI_ALLOW_LOCAL_EXECUTION=1 inside a disposable VM"
+        out["skipped"] = "not_applicable:local_execution_disabled"
+        return out
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
         return out
@@ -4396,11 +4556,20 @@ def frida_trace_runtime(sample_path: str, function_names: list | None = None, ti
         out["frida_ok"] = False
         return out
     try:
-        hooks_js = "; ".join(
-            f"Interceptor.attach(Module.findExportByName(null, '{fn}'), {{ onEnter: function(a) {{ send({{fn:'{fn}', args:a.length}}); }}, onLeave: function(r) {{ send({{fn:'{fn}', ret:r}}); }} }});"
-            for fn in function_names[:5]
-        )
-        r = subprocess.run(
+        hook_chunks = []
+        for fn in function_names[:5]:
+            fn_js = json.dumps(str(fn))
+            hook_chunks.append(
+                "Interceptor.attach(Module.findExportByName(null, "
+                + fn_js
+                + "), { onEnter: function(a) { send({fn: "
+                + fn_js
+                + ", args: a.length}); }, onLeave: function(r) { send({fn: "
+                + fn_js
+                + ", ret: r}); } });"
+            )
+        hooks_js = "; ".join(hook_chunks)
+        r = run_process_group(
             ["frida", "-H", "127.0.0.1", "-f", sample_path,
              "-l", "/dev/stdin", "--runtime=v14", "-q"],
             input=hooks_js, capture_output=True, text=True, timeout=timeout

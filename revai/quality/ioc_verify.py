@@ -1330,9 +1330,15 @@ def configured_model_names() -> list[str]:
         if v:
             names.add(v)
     if not names:
-        for path in (Path("/opt/revai/config/llm.env"),
-                     Path(__file__).resolve().parent.parent
-                     / "config" / "llm.env"):
+        _env_override = os.environ.get("REVAI_LLM_ENV", "").strip()
+        _fallback_paths: list[Path] = []
+        if _env_override:
+            _fallback_paths.append(Path(_env_override))
+        _fallback_paths.extend([
+            Path("/opt/revai/config/llm.env"),
+            Path(__file__).resolve().parent.parent.parent / "config" / "llm.env",
+        ])
+        for path in _fallback_paths:
             try:
                 if not path.is_file():
                     continue

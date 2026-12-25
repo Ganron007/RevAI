@@ -665,10 +665,22 @@ def _unpacked_image_context(findings: dict) -> str:
         return ""
     up = findings.get("unpack_pass") or {}
     upx = findings.get("checklist_upx_unpack") or {}
+    def _is_pe_dump_entry(d: Any) -> bool:
+        if not isinstance(d, dict):
+            return False
+        rel = str(d.get("relative_path") or d.get("path") or "").lower()
+        if d.get("is_shellcode") or str(d.get("dump_kind") or "") in {
+                "shellcode", "memory_minidump"}:
+            return False
+        if rel.endswith((".dmp", ".shc")):
+            return False
+        if "frida-agent" in rel or "frida_agent" in rel:
+            return False
+        return True
+
     winre_dumps = [
         d for d in (findings.get("winre_unpacked_dumps") or [])
-        if isinstance(d, dict)
-        and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
+        if _is_pe_dump_entry(d)
     ]
     packed_claim = bool(up.get("ok") or upx.get("upx_ok"))
     if not (packed_claim or winre_dumps):
@@ -927,11 +939,20 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             _loaded_leads = json.loads(_leads_file.read_text(encoding="utf-8"))
             if isinstance(_loaded_leads, dict):
                 findings.setdefault("winre_runtime_leads", _loaded_leads)
-                _dumps = _loaded_leads.get("staged_dumps") or _loaded_leads.get("unpacked_dumps") or []
+                _dumps = (
+                    _loaded_leads.get("unpacked_pe_dumps")
+                    or _loaded_leads.get("staged_dumps")
+                    or _loaded_leads.get("unpacked_dumps")
+                    or []
+                )
                 _dumps = [
                     d for d in _dumps
                     if isinstance(d, dict)
-                    and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
+                    and not d.get("is_shellcode")
+                    and str(d.get("dump_kind") or "") not in {
+                        "shellcode", "memory_minidump"}
+                    and not str(d.get("relative_path") or d.get("path") or "")
+                    .lower().endswith((".dmp", ".shc"))
                 ]
                 if _dumps:
                     findings.setdefault("winre_unpacked_dumps", _dumps)

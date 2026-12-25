@@ -70,6 +70,72 @@ from report_quality import VERDICT_CALIBRATION_CONTRACT  # noqa: E402
 import api_lookup  # noqa: E402
 import binary_diff  # noqa: E402
 import skills  # noqa: E402
+import importlib.util  # noqa: E402
+
+
+def _deobfuscation_dir_candidates() -> list[Path]:
+    """Candidate directories for the deobfuscation extension (one helper).
+
+    Repo layout keeps it at `extensions/deobfuscation`; the VM flat install
+    puts it at `/opt/revai/deobfuscation` (not `/opt/extensions/...`).
+    """
+    candidates: list[Path] = []
+    env_dir = os.environ.get("REVAI_DEOBFUSCATION_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path("/opt/revai/deobfuscation"),
+        Path(__file__).resolve().parent.parent / "extensions" / "deobfuscation",
+        Path(__file__).resolve().parent / "extensions" / "deobfuscation",
+        Path("/opt/scripts/extensions/deobfuscation"),
+        Path.home() / "RevAI" / "extensions" / "deobfuscation",
+    ])
+    out: list[Path] = []
+    seen: set[str] = set()
+    for c in candidates:
+        key = str(c)
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
+
+
+def _load_deobfuscation_module():
+    """Return (module, None) or (None, error naming every candidate path)."""
+    env_dir = os.environ.get("REVAI_DEOBFUSCATION_DIR", "").strip()
+    ordered: list[Path] = []
+    if env_dir:
+        ordered.append(Path(env_dir))
+    ordered.extend(_deobfuscation_dir_candidates())
+    seen: set[str] = set()
+    candidates: list[Path] = []
+    for cand in ordered:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+    if not env_dir:
+        try:
+            from extensions.deobfuscation import invoke_z3_or_angr as iza  # type: ignore
+            return iza, None
+        except Exception:
+            pass
+    for cand in candidates:
+        mod_path = cand / "invoke_z3_or_angr.py"
+        if mod_path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "revai_invoke_z3_or_angr", mod_path)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod, None
+            except Exception as exc:
+                return None, (f"invoke_z3_or_angr import failed from {mod_path}: "
+                              f"{type(exc).__name__}: {exc}")
+    return None, ("invoke_z3_or_angr not found; candidates="
+                  + ", ".join(str(c) for c in candidates))
 
 #: Agentic deep-dive step budget.
 #:
@@ -872,20 +938,9 @@ class ToolRegistry:
         return peepdf_analyze(session["sample_path"])
 
     def _z3_solve(self, args, session):
-        try:
-            from extensions.deobfuscation import invoke_z3_or_angr as iza  # type: ignore
-        except ImportError:
-            _candidates = [
-                Path(__file__).resolve().parent.parent / "extensions" / "deobfuscation",
-                Path.home() / "RevAI" / "extensions" / "deobfuscation",
-            ]
-            _ext = next((p for p in _candidates if p.is_dir()), None)
-            if _ext:
-                if str(_ext) not in sys.path:
-                    sys.path.insert(0, str(_ext))
-                import invoke_z3_or_angr as iza  # type: ignore
-            else:
-                return {"error": "invoke_z3_or_angr not found in extensions/deobfuscation/"}
+        iza, err = _load_deobfuscation_module()
+        if iza is None:
+            return {"error": err}
         iza.ENABLE_DEOBFUSCATION_PASS_DEFAULT = True
         return iza.invoke_z3_or_angr(
             "mba_identity",
@@ -895,20 +950,9 @@ class ToolRegistry:
         )
 
     def _angr_analyze(self, args, session):
-        try:
-            from extensions.deobfuscation import invoke_z3_or_angr as iza  # type: ignore
-        except ImportError:
-            _candidates = [
-                Path(__file__).resolve().parent.parent / "extensions" / "deobfuscation",
-                Path.home() / "RevAI" / "extensions" / "deobfuscation",
-            ]
-            _ext = next((p for p in _candidates if p.is_dir()), None)
-            if _ext:
-                if str(_ext) not in sys.path:
-                    sys.path.insert(0, str(_ext))
-                import invoke_z3_or_angr as iza  # type: ignore
-            else:
-                return {"error": "invoke_z3_or_angr not found in extensions/deobfuscation/"}
+        iza, err = _load_deobfuscation_module()
+        if iza is None:
+            return {"error": err}
         iza.ENABLE_DEOBFUSCATION_PASS_DEFAULT = True
         return iza.invoke_z3_or_angr(
             "cff_dispatcher",
@@ -1157,7 +1201,12 @@ def _load_cff_detector_candidates(session_id: str, sha: str) -> list[dict]:
 
 
 def _extract_winre_pe_dumps(winre_pack: dict | None) -> list[str]:
-    """Return paths to valid PE dumps harvested from WinRE dynamic execution."""
+    """Return paths to valid PE dumps harvested from WinRE dynamic execution.
+
+    Only PE-category artifacts are returned. `.dmp` minidumps and `.shc`
+    shellcode blobs are never PE images (never Ghidra-indexed / treated as the
+    unpacked primary image), and OS DLL / Frida-harness captures are rejected.
+    """
     if not isinstance(winre_pack, dict) or not winre_pack.get("present"):
         return []
     # `memory_dumps` are relative to `winre_pack["path"]` (dyn dir), whereas
@@ -1173,15 +1222,42 @@ def _extract_winre_pe_dumps(winre_pack: dict | None) -> list[str]:
         if rp not in roots:
             roots.append(rp)
     rel_candidates: list[str] = []
+
+    def _add_rel(value) -> None:
+        if isinstance(value, dict):
+            value = value.get("path") or value.get("relative_path")
+        if isinstance(value, str) and value.strip():
+            rel_candidates.append(value.strip())
+
+    for key in ("unpacked_pe_dumps", "staged_dumps"):
+        for entry in (winre_pack.get(key) or []):
+            _add_rel(entry)
     for rel in (winre_pack.get("memory_dumps") or []):
-        if isinstance(rel, str) and rel.strip():
-            rel_candidates.append(rel.strip())
+        _add_rel(rel)
     ua = winre_pack.get("unpack_artifact")
-    if isinstance(ua, dict) and isinstance(ua.get("path"), str):
-        rel_candidates.append(ua["path"].strip())
+    if isinstance(ua, dict):
+        _add_rel(ua.get("path"))
+
+    try:
+        from intake_v2 import is_pe_binary
+    except Exception:
+        is_pe_binary = None
+    try:
+        from winre_runner import _reject_os_dll_or_harness
+    except Exception:
+        _reject_os_dll_or_harness = lambda _n: "frida-agent" in str(_n).lower()  # noqa: E731
+    try:
+        max_dumps = max(1, int(os.environ.get("REVAI_WINRE_MAX_PE_DUMPS", "8") or "8"))
+    except ValueError:
+        max_dumps = 8
     out: list[str] = []
     seen: set[str] = set()
     for rel in rel_candidates:
+        low_rel = rel.lower()
+        if low_rel.endswith((".dmp", ".shc")):
+            continue
+        if _reject_os_dll_or_harness(rel):
+            continue
         p = Path(rel)
         cand_paths = [p] if p.is_absolute() else [r / rel for r in roots]
         for cp in cand_paths:
@@ -1189,15 +1265,15 @@ def _extract_winre_pe_dumps(winre_pack: dict | None) -> list[str]:
             if sp in seen or not cp.is_file():
                 continue
             try:
-                head = cp.read_bytes()[:4096]
-                if head[:2] == b"MZ":
-                    lfanew = int.from_bytes(head[0x3C:0x40], "little")
-                    if 0x40 <= lfanew <= 0x1000 and head[lfanew:lfanew + 4] == b"PE\x00\x00":
-                        seen.add(sp)
-                        out.append(sp)
-                        break
+                valid = bool(is_pe_binary(cp)) if is_pe_binary else False
             except Exception:
-                pass
+                valid = False
+            if valid:
+                seen.add(sp)
+                out.append(sp)
+                break
+        if len(out) >= max_dumps:
+            break
     return out
 
 
@@ -1242,8 +1318,32 @@ def _run_payload_feedback_pass(
         oracle_path = str(payload.get("path") or "").strip()
         if oracle_path:
             candidates.append(("unpack_oracle (emulation dump)", oracle_path))
+    staged_pe: list[str] = []
+    for key in ("winre_unpacked_dumps",):
+        for entry in (findings.get(key) or []):
+            if isinstance(entry, dict):
+                cand = str(entry.get("path") or entry.get("relative_path") or "").strip()
+                if cand and "frida-agent" not in cand.lower() \
+                        and not cand.lower().endswith((".dmp", ".shc")) \
+                        and os.path.isfile(cand):
+                    staged_pe.append(cand)
+    _wrl = findings.get("winre_runtime_leads") if isinstance(findings, dict) else None
+    if isinstance(_wrl, dict):
+        for entry in (_wrl.get("unpacked_pe_dumps") or _wrl.get("staged_dumps") or []):
+            if isinstance(entry, dict):
+                cand = str(entry.get("path") or "").strip()
+                if cand and "frida-agent" not in cand.lower() \
+                        and not cand.lower().endswith((".dmp", ".shc")) \
+                        and os.path.isfile(cand):
+                    staged_pe.append(cand)
     for w_dump in _extract_winre_pe_dumps(winre_pack):
-        candidates.append(("winre_memory_dump", w_dump))
+        staged_pe.append(w_dump)
+    try:
+        _cap = max(1, int(os.environ.get("REVAI_WINRE_MAX_PE_DUMPS", "8") or "8"))
+    except ValueError:
+        _cap = 8
+    for w_dump in list(dict.fromkeys(staged_pe))[:_cap]:
+        candidates.append(("winre_staged_pe", w_dump))
 
     if not candidates:
         return
@@ -1524,6 +1624,12 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
                        "_sample_path": session.get("sample_path"),
                        "_source": "deep_dive_agentic_checklist"}
     program = Path(session.get("sample_path") or "").name
+    try:
+        import v2_lib as _v2m
+        qs_cache = _v2m.load_quick_tools_cache(sha) if sha else {}
+    except Exception:
+        _v2m = None
+        qs_cache = {}
 
     def _run(tool: str, args: dict, reason: str, *, checklist: bool = True) -> dict:
         print(f"[deep_dive_agentic] checklist: {tool} -> {reason}", flush=True)
@@ -1559,6 +1665,35 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
                 flush=True,
             )
             continue
+        # R-P1-2: reuse quick_scan's reusable triage result (malcat/capa/
+        # floss/yara/pe_imports) instead of re-running the same heavy tool.
+        if (_v2m is not None and manifest_key in getattr(
+                _v2m, "CACHEABLE_TRIAGE_TOOLS", set())):
+            cached_res = qs_cache.get(manifest_key)
+            if isinstance(cached_res, dict) and _v2m.tool_result_reusable(cached_res):
+                res = dict(cached_res)
+                res["_cached_from"] = "quick_scan"
+                print(
+                    f"[deep_dive_agentic] checklist reuse {manifest_key} "
+                    f"from quick_scan cache",
+                    flush=True,
+                )
+                history.append({
+                    "step": 0,
+                    "tool": agent_tool,
+                    "args": dict(args),
+                    "reason": f"Required checklist tool ({manifest_key}; reused from quick_scan)",
+                    "result": res,
+                    "error": None,
+                    "checklist": True,
+                    "bootstrap": True,
+                    "cached_from": "quick_scan",
+                })
+                findings[f"checklist_{agent_tool}"] = res
+                tools_raw[manifest_key] = res
+                if agent_tool == "yara_scan":
+                    yara_res = res
+                continue
         res = _run(agent_tool, dict(args), f"Required checklist tool ({manifest_key})")
         tools_raw[manifest_key] = res
         if agent_tool == "yara_scan":
@@ -1580,8 +1715,6 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
         ("rift", "rift_analyze"),
     )
     if sample_path and os.path.isfile(sample_path):
-        import v2_lib as _v2m
-        qs_cache = _v2m.load_quick_tools_cache(sha) if sha else {}
         for mkey, fn_name in extra_manifest_tools:
             if mkey in tools_raw or not tool_applies_to_format(mkey, fmt):
                 continue
@@ -1734,7 +1867,30 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
                     flush=True,
                 )
 
-    # V5.16.5 — post-UPX second-pass on unpacked payload.
+    # Hydrate staged WinRE PE dumps + runtime leads from disk so the payload
+    # feedback pass analyses every staged PE dump (bounded), never `.shc`/`.dmp`.
+    try:
+        _wrl_path = case_dir(sha) / "winre_runtime_leads.json"
+        if _wrl_path.is_file():
+            _wrl_doc = json.loads(_wrl_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(_wrl_doc, dict):
+                findings.setdefault("winre_runtime_leads", _wrl_doc)
+                _pe_dumps = [
+                    d for d in (_wrl_doc.get("unpacked_pe_dumps")
+                                or _wrl_doc.get("staged_dumps") or [])
+                    if isinstance(d, dict)
+                    and not d.get("is_shellcode")
+                    and str(d.get("dump_kind") or "") not in {
+                        "shellcode", "memory_minidump"}
+                    and not str(d.get("relative_path") or d.get("path") or "")
+                    .lower().endswith((".dmp", ".shc"))
+                ]
+                if _pe_dumps:
+                    findings.setdefault("winre_unpacked_dumps", _pe_dumps)
+    except Exception:
+        pass
+
+    # V5.16.5 - post-UPX second-pass on unpacked payload.
     # RC-90: this used to be gated on `upx -d` succeeding. When the classic
     # unpacker refuses (measured live on S2 f18d3493ba43: a modified UPX header
     # gave `upx_returncode=1`, `upx_ok=False`, `unpacked_path=None`) the
@@ -2451,14 +2607,9 @@ def _finalize_agentic_result(
     if os.environ.get("ENABLE_DEOBFUSCATION_PASS", "0") == "1" and not incomplete:
         try:
             import re as _re
-            _candidates = [
-                Path(__file__).resolve().parent.parent / "extensions" / "deobfuscation",
-                Path.home() / "RevAI" / "extensions" / "deobfuscation",
-            ]
-            _ext = next((p for p in _candidates if p.is_dir()), None)
-            if _ext and str(_ext) not in sys.path:
-                sys.path.insert(0, str(_ext))
-            import invoke_z3_or_angr as _iza  # type: ignore
+            _iza, _iza_err = _load_deobfuscation_module()
+            if _iza is None:
+                raise RuntimeError(_iza_err)
             _iza.ENABLE_DEOBFUSCATION_PASS_DEFAULT = True
             _analysis_text = json.dumps(final_answer, default=str).lower()
             _cff_results = None

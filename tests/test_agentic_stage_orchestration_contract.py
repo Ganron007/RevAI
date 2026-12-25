@@ -43,7 +43,6 @@ def test_enabled_optional_stages_appear_in_policy_order():
         "run_artifact_gen",
         "run_behavioural_model",
         "run_yara_gen",
-        "run_publish",
         "run_section_publish",
         "run_audit",
         "check_quality",
@@ -62,7 +61,7 @@ def test_disabled_optional_stages_are_absent_from_the_policy_order():
     )
     assert order == (
         "run_quick_scan → run_deep_dive_agentic → read_verdicts → run_yara_gen → "
-        "run_publish → run_section_publish → run_audit → "
+        "run_section_publish → run_audit → "
         "check_quality"
     )
 

@@ -184,6 +184,15 @@ if [[ -x /home/remnux/.local/share/pipx/venvs/angr/bin/python ]]; then
 else
   warn "angr pipx venv missing — deobfuscation pass degrades (run: pipx install angr)"
 fi
+DEOBF_DIR=""
+for _d in /opt/revai/deobfuscation "$(dirname "$0")/../extensions/deobfuscation"; do
+  if [[ -f "$_d/invoke_z3_or_angr.py" ]]; then DEOBF_DIR="$_d"; break; fi
+done
+if [[ -n "$DEOBF_DIR" ]]; then
+  ok "deobfuscation dir present: $DEOBF_DIR"
+else
+  warn "deobfuscation dir missing — expected /opt/revai/deobfuscation/invoke_z3_or_angr.py (or REVAI_DEOBFUSCATION_DIR)"
+fi
 if [[ -x /opt/goresym/GoReSym ]]; then ok "GoReSym present"; else warn "GoReSym missing (Go symbol recovery off)"; fi
 if [[ -f /opt/rift/rift_cli.py ]]; then ok "RIFT present"; else warn "RIFT missing (Rust metadata off)"; fi
 if [[ -f /opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts/FindCrypt.java ]]; then

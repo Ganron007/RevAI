@@ -57,6 +57,10 @@ from v2_lib import (  # noqa: E402
     load_session,
     revai_provenance,
 )
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 
 SCHEMA = "revai.artifact_gen/1"
 STAGE_DIRNAME = "artifact_gen"
@@ -375,12 +379,35 @@ def _network_isolation() -> tuple[list[str] | None, str]:
     exe = shutil.which("unshare")
     if not exe:
         return None, "unshare_not_available"
-    probe = subprocess.run(
-        [exe, "-n", "true"], capture_output=True, timeout=10, check=False
+    probe = run_process_group(
+        [exe, "-n", "true"], timeout=10, capture_output=True, check=False
     )
     if probe.returncode == 0:
         return [exe, "-n"], "unshare_net_applied"
     return None, "unshare_net_unavailable_rc_%d" % probe.returncode
+
+
+_SCRIPT_GUARD = r'''
+import os, runpy, sys
+
+def _hook(event, args):
+    if event != "open":
+        return
+    try:
+        p = os.fspath(args[0]) if args else ""
+        if isinstance(p, bytes):
+            p = p.decode("utf-8", "replace")
+    except Exception:
+        return
+    low = str(p).replace("\\", "/").lower()
+    if any(tok in low for tok in ("/opt/revai/config", "/opt/secrets")):
+        raise PermissionError("blocked sensitive path read: " + low)
+
+_script, _sample, _out = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.argv = [_script, _sample, _out]
+sys.addaudithook(_hook)
+runpy.run_path(_script, run_name="__main__")
+'''
 
 
 def run_generated_script(script_path: Path, sample: Path, out_dir: Path,
@@ -395,7 +422,8 @@ def run_generated_script(script_path: Path, sample: Path, out_dir: Path,
         "LANG": "C.UTF-8",
     }
     cmd = list(net_prefix or []) + [
-        sys.executable, "-I", "-B", str(script_path), str(sample), str(out_dir),
+        sys.executable, "-I", "-B", "-c", _SCRIPT_GUARD,
+        str(script_path), str(sample), str(out_dir),
     ]
     limits: dict = {"posix": os.name == "posix"}
 
@@ -422,14 +450,14 @@ def run_generated_script(script_path: Path, sample: Path, out_dir: Path,
         "started_at": _utc(),
     }
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             cmd,
+            timeout=run_timeout,
             cwd=str(out_dir),
             env=env,
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=run_timeout,
             preexec_fn=_preexec if limits["posix"] else None,
             check=False,
         )
@@ -722,7 +750,8 @@ def run_stage(sha: str, *, force: bool = False) -> dict:
     hitl_checkpoint("artifact_gen", "pre_generate", {"sha256": sha})
 
     try:
-        response = llm_judge(prompt, model=get_llm_model())
+        response = llm_judge(prompt, model=get_llm_model(),
+                             timeout_s=GEN_TIMEOUT_S, budget_s=GEN_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - no LLM is honest not_applicable
         return _not_applicable(sha, stage_dir, f"LLM call failed: {exc}", {})
 
@@ -767,6 +796,7 @@ def run_stage(sha: str, *, force: bool = False) -> dict:
                                                                     "stderr": f"SyntaxError: {exc}"},
                                            {}),
                         model=get_llm_model(),
+                        timeout_s=GEN_TIMEOUT_S, budget_s=GEN_TIMEOUT_S,
                     )
                     script_src_final, meta_final = extract_script(response)
                 except Exception:
@@ -801,6 +831,7 @@ def run_stage(sha: str, *, force: bool = False) -> dict:
             response = llm_judge(
                 _corrective_prompt(prompt_final, script_src_final, execution, verification),
                 model=get_llm_model(),
+                timeout_s=GEN_TIMEOUT_S, budget_s=GEN_TIMEOUT_S,
             )
         except Exception:
             break

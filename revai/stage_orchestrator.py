@@ -49,6 +49,10 @@ from v2_lib import (  # noqa: E402
     update_session,
 )
 from report_quality import evaluate_sha_publish_quality  # noqa: E402
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 
 SCRIPTS = Path(os.environ.get("REVAI_SCRIPTS_DIR") or "/opt/scripts")
 
@@ -124,16 +128,16 @@ def _planner_stage_order(
     if winre:
         stages.append("run_winre_dynamic")
     stages.extend(("run_deep_dive_agentic", "read_verdicts"))
+    if decoder_verify:
+        stages.append("run_decoder_verify")
     if function_recovery:
         stages.append("run_function_recovery")
     if artifact_gen:
         stages.append("run_artifact_gen")
     if behavioural_model:
         stages.append("run_behavioural_model")
-    if decoder_verify:
-        stages.append("run_decoder_verify")
     stages.extend((
-        "run_yara_gen", "run_publish",
+        "run_yara_gen",
         "run_section_publish", "run_audit", "check_quality",
     ))
     if depth:
@@ -190,7 +194,8 @@ def _reconcile_deep_verdict(sha: str, *, hitl_enabled: bool = False) -> dict[str
     every publish entry point runs this idempotent step first.
     """
     if hitl_enabled:
-        return {"ok": True, "changed": False, "reason": "hitl_verdict_enabled"}
+        return {"ok": True, "changed": False, "reason": "hitl_verdict_enabled",
+                "hitl_stop": True}
 
     verdicts = _verdicts(sha)
     if not verdicts.get("conflict"):
@@ -434,11 +439,14 @@ class StageRunner:
                 lf.write(marker)
                 lf.flush()
                 try:
-                    p = subprocess.run(
+                    p = run_process_group(
                         cmd,
+                        timeout=timeout,
+                        capture_output=False,
+                        text=False,
+                        stdin=subprocess.DEVNULL,
                         stdout=lf,
                         stderr=subprocess.STDOUT,
-                        timeout=timeout,
                         env=os.environ.copy(),
                     )
                     rc = int(p.returncode)
@@ -750,7 +758,11 @@ class StageRunner:
             and not (isinstance(out.get("pack_correlation"), dict) and out["pack_correlation"].get("ok") is False)
         ):
             try:
-                from winre_runner import ingest_winre_feedback, settings as _winre_settings
+                from winre_runner import (
+                    index_winre_pe_dumps,
+                    ingest_winre_feedback,
+                    settings as _winre_settings,
+                )
                 _wcfg = _winre_settings()
                 _logs_root = _wcfg.get("logs_root") or os.environ.get("REVAI_WINRE_LOGS", "/opt/winre/logs")
                 fb = ingest_winre_feedback(
@@ -763,16 +775,12 @@ class StageRunner:
                     "ok": bool(fb.get("ok")),
                     "error": fb.get("error"),
                     "staged_dumps": len(fb.get("staged_dumps") or []),
+                    "shellcode_blobs": len(fb.get("shellcode_blobs") or []),
+                    "memory_minidumps": len(fb.get("memory_minidumps") or []),
+                    "skipped_dumps": len(fb.get("skipped_dumps") or []),
                 }
                 if fb.get("ok") and fb.get("staged_dumps"):
-                    from intake_v2 import index_unpacked_dump_with_ghidra, is_pe_binary
-                    idx_results = [
-                        index_unpacked_dump_with_ghidra(self.sha, Path(d["path"]))
-                        for d in fb["staged_dumps"]
-                        if isinstance(d, dict)
-                        and d.get("path")
-                        and is_pe_binary(Path(d["path"]))
-                    ]
+                    idx_results = index_winre_pe_dumps(self.sha, fb)
                     out["ghidra_dump_indexing"] = idx_results
                     leads_path = Path(str(fb.get("leads_path") or ""))
                     if leads_path.is_file():
@@ -967,7 +975,7 @@ class StageRunner:
         # reach depth_agent as "full" or the domain-node substrate never runs.
         env["REVAI_DEPTH"] = depth_profile() or "1"
         try:
-            proc = subprocess.run(
+            proc = run_process_group(
                 [sys.executable, str(SCRIPTS / "depth_agent.py"), self.sha, "--run"],
                 capture_output=True, text=True, timeout=ceiling_seconds() + 300,
                 env=env, cwd=str(SCRIPTS),
@@ -1190,13 +1198,6 @@ def _build_lc_tools(runner: StageRunner, need_intake: bool) -> list:
         "failures are recorded in winre-run.json and never block the pipeline.",
     )
     _add(
-        "run_publish",
-        runner.run_publish,
-        "Stage 5: REPORT-MASTER v2 publish from static evidence plus any current WinRE runtime pack. "
-        "Keep Speakeasy, the RevAI Frida static probe, and WinRE detonation as separate scopes; "
-        "do not infer execution from static hook candidates. Respects HITL if quick≠deep.",
-    )
-    _add(
         "run_section_publish",
         runner.run_section_publish,
         "Stage 6: section-based REPORT-MASTER v3 + technical report",
@@ -1275,7 +1276,6 @@ def _run_deterministic_spine(runner: "StageRunner", order: str,
         "run_behavioural_model": runner.run_behavioural_model,
         "run_decoder_verify": runner.run_decoder_verify,
         "run_yara_gen": runner.run_yara_gen,
-        "run_publish": runner.run_publish,
         "run_section_publish": runner.run_section_publish,
         "run_audit": runner.run_audit,
         "check_quality": runner.check_quality,
@@ -1291,7 +1291,25 @@ def _run_deterministic_spine(runner: "StageRunner", order: str,
             })
             continue
         print(f"[orchestrator] spine: {stage_name}", flush=True)
-        fn()
+        try:
+            fn()
+        except Exception as exc:  # a stage bug must never kill the trace
+            failure = {
+                "type": "tool_result",
+                "tool": stage_name,
+                "rc": 1,
+                "ok": False,
+                "elapsed_s": 0.0,
+                "attempt": 1,
+                "timed_out": False,
+                "artifacts_written": False,
+                "failure_reason": f"unhandled stage exception: "
+                                  f"{type(exc).__name__}: {exc}"[:500],
+                "ts": _utc(),
+            }
+            events.append(failure)
+            print(f"[orchestrator] stage {stage_name} raised "
+                  f"{type(exc).__name__}: {exc}", flush=True)
     # A deterministic spine does not emit the planner's FINAL JSON; record the
     # stage set so the trace reads as a completed run. The deterministic
     # finalizer recomputes all_green/quality_green from the artifacts.
@@ -1444,14 +1462,14 @@ Policy (non-negotiable — industry agentic + deterministic gates):
 2. deep_dive MUST use run_deep_dive_agentic (nested LangGraph RE tools) — never skip.
 3. run_yara_gen is MANDATORY — the audit hard-requires rule.yar. Never skip it.
 4. Call read_verdicts immediately after deep. If conflict and HITL env is on,
-   run_publish may skip — then stop and report.
+   run_section_publish may skip - then stop and report.
 5. Follow the ordered plan for optional stages. When enabled, run_winre_dynamic
    appears between quick scan and deep dive so the deep-dive prompt receives its
    evidence. Do not call optional stages absent from the plan. Evidence comes
    from tool outputs and deterministic score checks.
 6. rc==0 is NOT success. After run_audit you MUST call check_quality.
-7. Report publishers are single-shot per pipeline execution. Never call
-   run_publish or run_section_publish twice, whether the first call succeeded,
+7. Report publication is single-shot per pipeline execution. Never call
+   run_section_publish twice, whether the first call succeeded,
    failed, or timed out. Their own bounded section repairs are recorded in their
    artifacts. If check_quality.ok is false, preserve the failure and stop.
 8. FINAL JSON only when done:
@@ -1612,7 +1630,7 @@ Use tools. Do not claim success without check_quality.ok=true.
     elif _reconciliation.get("changed"):
         already_published = any(
             e.get("type") == "tool_result"
-            and e.get("tool") in ("run_publish", "run_section_publish")
+            and e.get("tool") == "run_section_publish"
             for e in events
         )
         if already_published:
@@ -1630,23 +1648,22 @@ Use tools. Do not claim success without check_quality.ok=true.
                 "publication; generating reports from reconciled evidence",
                 flush=True,
             )
-            runner.run_publish()
             runner.run_section_publish()
 
-    # Part B — mandatory publish/section enforcement (planner may skip publish;
+    # Part B - mandatory publish/section enforcement (planner may skip publish;
     # the audit then fails on missing reports with no retry path). Same pattern
-    # as the yara_gen enforcement above.
-    _master_md = case_dir(sha) / "REPORT-MASTER-v2.md"
-    _did_publish = "run_publish" in [
+    # as the yara_gen enforcement above. v2.0.0 v3 section_publish is the sole
+    # publisher; the retired v2 run_publish stage is not counted as a publish.
+    _master_md = case_dir(sha) / "REPORT-MASTER-v3.md"
+    _did_publish = "run_section_publish" in [
         e.get("tool") for e in events if e.get("type") == "tool_result"
     ]
     if (runner.report_terminal is None and not _master_md.exists()
             and not _did_publish):
         print(
-            "[orchestrator] publish missing (planner skipped) — running deterministically",
+            "[orchestrator] publish missing (planner skipped) - running deterministically",
             flush=True,
         )
-        runner.run_publish()
         runner.run_section_publish()
 
     # Part C — do not replay full report stages after the audit. The publishers
@@ -1681,7 +1698,7 @@ Use tools. Do not claim success without check_quality.ok=true.
     # the planner's first audit, refresh the audit so it covers the final files.
     # Single-shot guard events have artifacts_written=False and do not trigger it.
     ev_tools = [e for e in events if e.get("type") == "tool_result"]
-    write_stages = ("run_publish", "run_section_publish", "run_yara_gen")
+    write_stages = ("run_section_publish", "run_yara_gen")
     last_write_i = max(
         (i for i, e in enumerate(ev_tools)
          if e.get("tool") in write_stages
@@ -1749,7 +1766,7 @@ Use tools. Do not claim success without check_quality.ok=true.
         "run_artifact_gen",
         "behavioural_model",
     }
-    _publish_stages = {"run_publish", "run_section_publish"}
+    _publish_stages = {"run_section_publish"}
     _audit_stages = {"run_audit"}
     re_seconds = round(
         sum(

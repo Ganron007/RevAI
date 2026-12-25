@@ -33,6 +33,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
 import subprocess
 import sys
 import tempfile
@@ -177,7 +181,7 @@ def run_emulation_oracle(sample_path: str, wall_budget: int = DEFAULT_WALL_BUDGE
         sample_path, str(wall_budget), str(emu_seconds),
     ]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=hard_timeout)
+        proc = run_process_group(argv, timeout=hard_timeout, capture_output=True, text=True)
         if proc.returncode != 0:
             return {"ok": False, "error": f"oracle subprocess rc={proc.returncode}: {proc.stderr[-300:]}"}
         data = json.loads(proc.stdout.strip().splitlines()[-1])

@@ -29,6 +29,7 @@ if __package__ and __package__.startswith("revai"):
         read_steering_history,
     )
     from revai.v2_lib import case_dir, winre_dynamic_status
+    from revai.core.process_util import terminate_process_tree
 else:
     from steering import effective_steering_note
     from steering_history import (
@@ -37,6 +38,7 @@ else:
         read_steering_history,
     )
     from v2_lib import case_dir, winre_dynamic_status
+    from core.process_util import terminate_process_tree
 
 SESSIONS_DIR = Path("/opt/samples/sessions")
 
@@ -119,6 +121,7 @@ STAGES = [
     ("quick_scan", "quick_scan", str(SCRIPTS_DIR / "quick_scan_v2.py"),   []),
     ("winre_dynamic", "winre_dynamic", str(SCRIPTS_DIR / "winre_runner.py"), []),
     ("deep_dive",  "deep_dive",  str(SCRIPTS_DIR / "deep_dive_agentic.py"), []),
+    ("decoder_verify", "decoder_verify", str(SCRIPTS_DIR / "decoder_verify.py"), []),
     ("function_recovery", "function_recovery", str(SCRIPTS_DIR / "agentic_recover_v4.py"), []),
     ("artifact_gen", "artifact_gen", str(SCRIPTS_DIR / "artifact_gen.py"), []),
     ("yara_gen",   "yara_gen",   str(SCRIPTS_DIR / "yara_gen_v2.py"),     []),
@@ -149,6 +152,7 @@ STAGE_DEPS = {
     "quick_scan": ["intake"],
     "winre_dynamic": ["quick_scan"],
     "deep_dive": ["quick_scan"],
+    "decoder_verify": ["deep_dive"],
     "function_recovery": ["deep_dive"],
     "artifact_gen": ["deep_dive"],
     "yara_gen": ["deep_dive"],
@@ -212,6 +216,18 @@ STAGE_DETAILS = {
             "agentic_deep_dive.json",
         ],
         "dir": "deep_dive",
+    },
+    "decoder_verify": {
+        "num": 3.5, "title": "Decoder Verification (RE-3)",
+        "desc": "Sandboxed pure-Python decoder verification",
+        "long_desc": (
+            "Optional sandboxed stage after deep dive and before YARA/publish: "
+            "verifies a deterministic XOR/overlay decoder hypothesis and writes "
+            "verified_decodings.json. Enabled by default; set "
+            "REVAI_ENABLE_DECODER_VERIFY=0 to opt out."
+        ),
+        "artifacts": ["verified_decodings.json"],
+        "dir": None,
     },
     "function_recovery": {
         "num": 4, "title": "Function Recovery (agentic, optional)",
@@ -823,17 +839,30 @@ def run_stage(sha: str, stage: str, sample_path: str, rc_snapshot: dict | None =
             timed_out = True
             if proc is not None and proc.poll() is None:
                 try:
+                    if os.name == "posix":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        terminate_process_tree(proc)
+                except Exception:
+                    pass
+                try:
                     proc.kill()
                 except Exception:
                     pass
 
         timer = threading.Timer(STAGE_TIMEOUT_S, _kill)
+        popen_extra = (
+            {"start_new_session": True}
+            if os.name == "posix"
+            else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        )
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=False, bufsize=1,
                 cwd="/opt/scripts",
                 env={**os.environ, **get_stage_env(rc_snapshot)},
+                **popen_extra,
             )
             timer.start()
             with open(stage_log_path, "w", encoding="utf-8", errors="replace") as logf:
@@ -850,7 +879,7 @@ def run_stage(sha: str, stage: str, sample_path: str, rc_snapshot: dict | None =
             try:
                 rc = proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill()
                 try:
                     rc = proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:

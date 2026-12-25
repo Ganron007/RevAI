@@ -106,34 +106,108 @@ def api_winre_test():
         return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"})
 
 
+_winre_run_locks: dict[tuple[str, str], threading.Lock] = {}
+_winre_run_locks_guard = threading.Lock()
+
+
+def _winre_run_lock(sha: str, mode: str) -> threading.Lock:
+    key = (sha, str(mode or ""))
+    with _winre_run_locks_guard:
+        lock = _winre_run_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _winre_run_locks[key] = lock
+        return lock
+
+
 @bp.route("/api/winre/run/<sha>", methods=["POST"])
 def api_winre_run(sha):
     """Start an optional WinRE detonation for this case (background).
 
     Refuses when the switch is off / WinRE is unavailable, and when a run is
-    already in flight. Status is read back from the case's winre-run.json.
+    already in flight. An atomic per-(sha, mode) lock prevents concurrent
+    double detonations; state=running is persisted before the thread starts.
+    Status is read back from the case's winre-run.json.
     """
     sha = require_sha(sha)
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
     try:
-        from winre_runner import availability, read_run_status, run_dynamic
+        from winre_runner import (
+            _write_status,
+            availability,
+            read_run_status,
+            run_dynamic,
+        )
     except Exception as e:
         return jsonify({"ok": False, "error": f"winre_runner unavailable: {e}"}), 500
     case_mode = _mode_from_request() or run_mode_for(None)
-    status = read_run_status(sha, mode=case_mode) or {}
-    if status.get("state") == "running":
-        return jsonify({"ok": False, "error": "winre_run_already_running", "status": status}), 409
-    ok, reason = availability()
-    if not ok:
-        return jsonify({"ok": False, "error": reason}), 400
+    lock = _winre_run_lock(sha, case_mode)
+    if not lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "winre_run_already_running",
+                        "sha": sha, "mode": case_mode}), 409
+    try:
+        status = read_run_status(sha, mode=case_mode) or {}
+        if status.get("state") == "running":
+            lock.release()
+            return jsonify({"ok": False, "error": "winre_run_already_running",
+                            "status": status}), 409
+        ok, reason = availability()
+        if not ok:
+            lock.release()
+            return jsonify({"ok": False, "error": reason}), 400
+        try:
+            from v2_lib import current_run_id
+            run_id = current_run_id(sha) or None
+        except Exception:
+            run_id = None
+        standalone = run_id is None
+        if run_id is None:
+            # Console-only run: create an explicit standalone identity so the
+            # pack still carries a run_id and later pipelines can see it is not
+            # correlated to a parent execution.
+            run_id = f"console-{uuid.uuid4().hex}"
+        _write_status(sha, {
+            "state": "running",
+            "sha256": sha,
+            "mode": case_mode,
+            "run_id": run_id,
+            "standalone": standalone,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }, mode=case_mode)
+    except Exception:
+        try:
+            lock.release()
+        except Exception:
+            pass
+        raise
 
     def _run() -> None:
         try:
-            run_dynamic(sha, case_mode=case_mode)
-        except Exception as e:  # recorded in winre-run.json by the runner
+            run_dynamic(sha, case_mode=case_mode, run_id=run_id)
+        except Exception as e:
             print(f"[winre] run failed: {type(e).__name__}: {e}", flush=True)
+            try:
+                _write_status(sha, {
+                    "state": "failed",
+                    "sha256": sha,
+                    "mode": case_mode,
+                    "run_id": run_id,
+                    "standalone": standalone,
+                    "error": f"{type(e).__name__}: {e}",
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                }, mode=case_mode)
+            except Exception:
+                pass
+        finally:
+            try:
+                lock.release()
+            except Exception:
+                pass
 
     threading.Thread(target=_run, daemon=True).start()
-    return jsonify({"ok": True, "started": True, "sha": sha, "mode": case_mode}), 202
+    return jsonify({"ok": True, "started": True, "sha": sha,
+                    "mode": case_mode, "run_id": run_id,
+                    "standalone": standalone}), 202
 

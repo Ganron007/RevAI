@@ -25,8 +25,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 MAX_TIMEOUT_S = 15
 DEFAULT_TIMEOUT_S = 10
+MAX_SAMPLE_READ_BYTES = 100 * 1024 * 1024
 OUTPUT_NAME = "verified_decodings.json"
 SCRIPT_NAME = "decoder_verify.py"
 STAGE_DIRNAME = "decoder_verify"
@@ -35,7 +41,12 @@ ALLOWED_IMPORTS = frozenset({
     "base64", "binascii", "codecs", "hashlib", "json", "math", "re", "struct",
     "sys", "zlib",
 })
-FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "__import__", "input", "breakpoint"})
+FORBIDDEN_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__", "input", "breakpoint",
+    "open", "getattr", "setattr", "delattr", "globals", "locals", "vars",
+    "type", "dir", "memoryview",
+})
+FORBIDDEN_NAMES = frozenset({"__builtins__", "__import__", "__loader__", "__spec__"})
 
 
 def decoder_verify_enabled() -> bool:
@@ -70,20 +81,15 @@ def validate_decoder_source(source: str) -> tuple[bool, list[str]]:
             top = (node.module or "").split(".", 1)[0]
             if top not in ALLOWED_IMPORTS:
                 issues.append(f"forbidden_import: {node.module}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                issues.append(f"forbidden_dunder_attr: {node.attr}")
+        elif isinstance(node, ast.Name):
+            if node.id in FORBIDDEN_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
+                issues.append(f"forbidden_name: {node.id}")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in FORBIDDEN_CALLS:
                 issues.append(f"forbidden_call: {node.func.id}")
-            elif node.func.id == "open":
-                mode_arg = node.args[1] if len(node.args) >= 2 else None
-                for kw in node.keywords:
-                    if kw.arg == "mode":
-                        mode_arg = kw.value
-                        break
-                if mode_arg is not None and isinstance(mode_arg, ast.Constant):
-                    if any(ch in str(mode_arg.value) for ch in ("w", "a", "x", "+")):
-                        issues.append("forbidden_write_open")
-                elif mode_arg is not None:
-                    issues.append("forbidden_dynamic_open_mode")
     return not issues, issues
 
 
@@ -92,7 +98,7 @@ def build_xor_decoder_script(key_hex: str) -> str:
     return (
         "import binascii, json, sys\n"
         f"KEY = binascii.unhexlify({key_hex!r})\n"
-        "data = open(sys.argv[1], 'rb').read()\n"
+        "data = sys.stdin.buffer.read()\n"
         "out = bytes(b ^ KEY[i % len(KEY)] for i, b in enumerate(data))\n"
         "text = out.decode('utf-8', errors='replace')\n"
         "print(json.dumps({'decoded_outputs': [text], 'byte_len': len(out)}))\n"
@@ -104,7 +110,7 @@ def build_rc4_decoder_script(key_hex: str) -> str:
     return (
         "import binascii, json, sys\n"
         f"KEY = binascii.unhexlify({key_hex!r})\n"
-        "data = open(sys.argv[1], 'rb').read()\n"
+        "data = sys.stdin.buffer.read()\n"
         "S = list(range(256))\n"
         "j = 0\n"
         "for i in range(256):\n"
@@ -131,6 +137,61 @@ def _scrubbed_env() -> dict[str, str]:
     return env
 
 
+_RUNNER_WRAPPER = r'''
+import base64, binascii, codecs, hashlib, json, math, os, re, struct, sys, zlib
+
+_ALLOWED = {"base64", "binascii", "codecs", "hashlib", "json", "math",
+            "re", "struct", "sys", "zlib"}
+
+def _is_stdlib_path(path):
+    try:
+        text = os.fspath(path)
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+    except Exception:
+        return False
+    low = str(text).replace("\\", "/")
+    roots = []
+    for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+        val = getattr(sys, attr, "")
+        if val:
+            roots.append(str(val).replace("\\", "/"))
+    return any(low.startswith(root) for root in roots)
+
+def _hook(event, args):
+    if event == "import":
+        name = str(args[0] or "").split(".", 1)[0] if args else ""
+        if name not in _ALLOWED:
+            raise PermissionError("blocked import: " + name)
+        return
+    if event == "open":
+        path = args[0] if args else ""
+        if not _is_stdlib_path(path):
+            raise PermissionError("blocked open: " + str(path))
+        return
+    if event.startswith(("os.", "subprocess.", "socket.", "ctypes.", "shutil.")):
+        raise PermissionError("blocked audit event: " + event)
+
+def _limits():
+    try:
+        import resource
+        mem = int(os.environ.get("REVAI_DECODER_MEM_MB", "512")) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        cpu = int(float(os.environ.get("REVAI_DECODER_CPU_S", "15"))) + 2
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    except Exception:
+        pass
+
+with open(sys.argv[1], "r", encoding="utf-8") as _fh:
+    _source = _fh.read()
+_code = compile(_source, sys.argv[1], "exec")
+_limits()
+sys.addaudithook(_hook)
+_ns = {"__name__": "__main__", "__file__": sys.argv[1], "__builtins__": __builtins__}
+exec(_code, _ns)
+'''
+
+
 def run_decoder_verification(
     case_dir: Path,
     *,
@@ -141,7 +202,7 @@ def run_decoder_verification(
     timeout_s: float | None = None,
     sha256: str = "",
 ) -> dict[str, Any]:
-    """AST-validate, write, execute `decoder_verify.py`, and persist `verified_decodings.json`."""
+    """AST-validate, execute with stdin input and audit-hook isolation, persist record."""
     case = Path(case_dir)
     stage_dir = case / STAGE_DIRNAME
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -169,44 +230,36 @@ def run_decoder_verification(
         return base_record
 
     script_path = stage_dir / SCRIPT_NAME
-    slice_path = stage_dir / "input_slice.bin"
     script_path.write_text(decoder_source, encoding="utf-8")
-    slice_path.write_bytes(input_bytes)
-    try:
-        os.chmod(slice_path, 0o444)
-    except OSError:
-        pass
 
+    env = _scrubbed_env()
+    env["REVAI_DECODER_CPU_S"] = str(bound)
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", str(script_path), str(slice_path)],
-            cwd=str(stage_dir),
-            env=_scrubbed_env(),
-            capture_output=True,
-            text=True,
+        proc = run_process_group(
+            [sys.executable, "-I", "-c", _RUNNER_WRAPPER, str(script_path)],
             timeout=bound,
-            encoding="utf-8",
-            errors="replace",
+            cwd=str(stage_dir),
+            env=env,
+            capture_output=True,
+            text=False,
+            input=input_bytes,
         )
     except subprocess.TimeoutExpired:
         base_record["exit_code"] = 124
         base_record["error"] = f"timeout after {bound}s"
         _persist_output(case, base_record)
         return base_record
-    finally:
-        try:
-            os.chmod(slice_path, 0o644)
-        except OSError:
-            pass
 
+    stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else str(proc.stdout or "")
+    stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
     base_record["exit_code"] = int(proc.returncode)
     if proc.returncode != 0:
-        base_record["error"] = (proc.stderr or proc.stdout or "decoder failed").strip()[:400]
+        base_record["error"] = (stderr_text or stdout_text or "decoder failed").strip()[:400]
         _persist_output(case, base_record)
         return base_record
 
     try:
-        parsed = json.loads((proc.stdout or "").strip())
+        parsed = json.loads(stdout_text.strip())
     except json.JSONDecodeError as exc:
         base_record["error"] = f"invalid_json_output: {exc}"
         _persist_output(case, base_record)
@@ -246,7 +299,10 @@ def detect_xor_pe_overlay_hypothesis(sample_path: Path) -> dict[str, Any] | None
     """
     try:
         import struct as _struct
-        data = Path(sample_path).read_bytes()
+        sp = Path(sample_path)
+        if sp.stat().st_size > MAX_SAMPLE_READ_BYTES:
+            return None
+        data = sp.read_bytes()
     except OSError:
         return None
     if len(data) < 0x200 or data[:2] != b"MZ":
@@ -310,7 +366,7 @@ def _build_overlay_xor_decoder_script(key_hex: str) -> str:
     return (
         "import binascii, hashlib, json, re, sys\n"
         f"KEY = binascii.unhexlify({key_hex!r})\n"
-        "data = open(sys.argv[1], 'rb').read()\n"
+        "data = sys.stdin.buffer.read()\n"
         "out = bytes(b ^ KEY[i % len(KEY)] for i, b in enumerate(data))\n"
         "is_pe = out[:2] == b'MZ'\n"
         "strs = [m.decode('ascii', 'ignore') for m in re.findall(rb'[\\x20-\\x7e]{6,100}', out)][:25]\n"
@@ -319,6 +375,33 @@ def _build_overlay_xor_decoder_script(key_hex: str) -> str:
 
 
 def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
+    """Fail-safe wrapper: any decoder-verification bug must never crash the spine."""
+    try:
+        return _run_for_case_impl(sha, case_dir=case_dir)
+    except Exception as exc:  # noqa: BLE001
+        root = Path(case_dir) if case_dir is not None else None
+        payload = {
+            "schema": "revai-verified-decodings/v1",
+            "sha256": sha,
+            "algorithm": None,
+            "source_va": None,
+            "input_sha256": None,
+            "decoded_outputs": [],
+            "verified": False,
+            "exit_code": None,
+            "skipped": True,
+            "error": f"decoder_verify_internal_error: {type(exc).__name__}: {exc}",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if root is not None:
+            try:
+                _persist_output(root, payload)
+            except Exception:
+                pass
+        return {"ok": False, "result": payload}
+
+
+def _run_for_case_impl(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
     """Orchestrator entrypoint: emit verified_decodings.json from hypothesis spec or deterministic XOR-PE overlay probe."""
     if not decoder_verify_enabled():
         return {"ok": True, "skipped": True, "reason": "REVAI_ENABLE_DECODER_VERIFY=0"}
@@ -350,11 +433,15 @@ def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
                 pass
         auto_hyp = detect_xor_pe_overlay_hypothesis(sample_path) if sample_path else None
         if auto_hyp:
+            try:
+                auto_input = bytes.fromhex(str(auto_hyp.get("input_hex") or ""))
+            except ValueError:
+                auto_input = b""
             rec = run_decoder_verification(
                 root,
                 algorithm="xor",
                 source_va=str(auto_hyp["source_va"]),
-                input_bytes=bytes.fromhex(auto_hyp["input_hex"]),
+                input_bytes=auto_input,
                 decoder_source=_build_overlay_xor_decoder_script(auto_hyp["key_hex"]),
                 sha256=sha,
             )
@@ -379,10 +466,29 @@ def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
         }
         _persist_output(root, payload)
         return {"ok": True, "skipped": True, "result": payload}
-    hyp = json.loads(hyp_path.read_text(encoding="utf-8"))
-    alg = str(hyp.get("algorithm") or "").lower()
-    slice_bytes = bytes.fromhex(hyp.get("input_hex") or "")
-    key_hex = str(hyp.get("key_hex") or "")
+    try:
+        hyp = json.loads(hyp_path.read_text(encoding="utf-8"))
+        if not isinstance(hyp, dict):
+            raise ValueError("hypothesis.json must contain a JSON object")
+        alg = str(hyp.get("algorithm") or "").lower()
+        slice_bytes = bytes.fromhex(str(hyp.get("input_hex") or ""))
+        key_hex = str(hyp.get("key_hex") or "")
+    except Exception as exc:  # malformed hypothesis must never crash the spine
+        payload = {
+            "schema": "revai-verified-decodings/v1",
+            "sha256": sha,
+            "algorithm": None,
+            "source_va": None,
+            "input_sha256": None,
+            "decoded_outputs": [],
+            "verified": False,
+            "exit_code": None,
+            "skipped": True,
+            "error": f"invalid_hypothesis: {type(exc).__name__}: {exc}",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _persist_output(root, payload)
+        return {"ok": False, "result": payload}
     if alg == "xor":
         src = build_xor_decoder_script(key_hex)
     elif alg == "rc4":

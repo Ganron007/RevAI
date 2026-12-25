@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from backend import DisasmBackend, Function, Instruction
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
 
 M1 = "REVAI_MARK_FUNCS"
 M2 = "REVAI_MARK_IMPORTS"
@@ -38,9 +42,9 @@ class R2Backend(DisasmBackend):
         self.timeout = timeout
 
     def _run(self, path: str, script: str) -> str:
-        proc = subprocess.run(
+        proc = run_process_group(
             [self.binary, "-q", "-e", "scr.color=0", "-c", script, path],
-            capture_output=True, text=True, timeout=self.timeout,
+            timeout=self.timeout, capture_output=True, text=True,
         )
         return proc.stdout or ""
 

@@ -422,11 +422,20 @@ def resolve_unpacked_recovery_target(case_root: Path) -> str | None:
     if wrl_path.is_file():
         try:
             wrl = json.loads(wrl_path.read_text(encoding="utf-8", errors="replace"))
-            for item in (wrl.get("staged_dumps") or []):
+            _candidates = (
+                wrl.get("unpacked_pe_dumps") or wrl.get("staged_dumps") or []
+            )
+            for item in _candidates:
                 if not isinstance(item, dict):
                     continue
+                if item.get("is_shellcode") or str(item.get("dump_kind") or "") in {
+                        "shellcode", "memory_minidump"}:
+                    continue
                 cand = str(item.get("path") or "").strip()
-                if cand and Path(cand).is_file() and "frida-agent" not in cand.lower():
+                low_cand = cand.lower()
+                if low_cand.endswith((".shc", ".dmp")):
+                    continue
+                if cand and Path(cand).is_file() and "frida-agent" not in low_cand:
                     try:
                         head = Path(cand).read_bytes()[:4096]
                         if head[:2] == b"MZ":

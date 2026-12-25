@@ -40,6 +40,10 @@ import urllib.request
 from pathlib import Path
 
 from v2_lib import case_dir
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
 
 # Remnux-side config
 SESSIONS_DIR = Path("/opt/samples/sessions")
@@ -503,7 +507,11 @@ class IdaSqlClient:
         # Use -x (exact comm name) so we do not match unrelated processes whose
         # cmdline contains the substring "idat" (e.g. v2_validate.py).
         for pat in ("idasql", "idat"):
-            subprocess.run(["pkill", "-9", "-x", pat], check=False)
+            try:
+                run_process_group(["pkill", "-9", "-x", pat],
+                                  timeout=10, check=False)
+            except Exception:
+                pass
         time.sleep(1)
 
     # ---- write-back (rename / bookmark) + snapshot / rollback ----
@@ -654,8 +662,8 @@ class IdaSqlClient:
         for sql in sql_statements:
             cmd = [IDASQL_BIN, "-s", str(i64), "-w", "-q", sql]
             try:
-                result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=300
+                result = run_process_group(
+                    cmd, timeout=300, capture_output=True, text=True
                 )
                 output = result.stdout + result.stderr
             except subprocess.TimeoutExpired:

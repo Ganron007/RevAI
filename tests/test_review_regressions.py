@@ -431,7 +431,7 @@ def test_the_default_spine_is_the_static_only_order():
                "REVAI_ENABLE_ARTIFACT_GEN"):
         os.environ.pop(var, None)
     names = [s[0] for s in build_stages("a" * 64, None)]
-    assert names == ["quick_scan", "deep_dive", "yara_gen",
+    assert names == ["quick_scan", "deep_dive", "decoder_verify", "yara_gen",
                      "publish_v3", "audit"], names
 
 

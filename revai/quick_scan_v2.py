@@ -688,7 +688,10 @@ def main():
     # Hard gate: triage tools must be ok (no silent empty).
     # capa may soft-fail on large when malcat+pe_imports ok (not pretended green).
     # Real malcat capa_summary (if present) is evidence for LLM — does NOT mark capa ok.
-    triage_required = ["yara", "malcat"]
+    # Malcat is an optional commercial tool (docs/PREREQUISITES.md); it is
+    # recorded in triage_tools when present but only YARA + the installed
+    # capability/import extractors are hard requirements.
+    triage_required = ["yara"]
     if capa_applies:
         triage_required.insert(0, "capa")
     if floss_applies:
@@ -706,9 +709,13 @@ def main():
     }
     tool_gate = evaluate_tool_checklist(triage_tools, required=triage_required)
     if args.skip_malcat:
-        print("[quick_scan_v2] TOOL_GATE_FAIL: --skip-malcat not allowed for audited runs", flush=True)
-        tool_gate["ok"] = False
-        tool_gate["hard_failures"] = list(tool_gate.get("hard_failures") or []) + ["malcat"]
+        print(
+            "[quick_scan_v2] --skip-malcat: optional Malcat skipped "
+            "(capa/FLOSS/pe_imports evidence remains)",
+            flush=True,
+        )
+        tool_gate["optional_skipped"] = list(
+            tool_gate.get("optional_skipped") or []) + ["malcat"]
     capa_salvage = False
     views = (malcat.get("views") if isinstance(malcat, dict) else {}) or {}
     capa_summary = views.get("capa_summary") or (
@@ -843,23 +850,27 @@ def main():
     if not llm_ok:
         print("[quick_scan_v2] LLM verdict unusable; using v1 fallback only", flush=True)
     # ALWAYS run the v1 secondary opinion (rule-based, structured).
-    v1_verdict = synthesize_verdict_v1({"capa": capa, "yara": yara})
+    v1_verdict = synthesize_verdict_v1({
+        "capa": capa, "yara": yara, "malcat": malcat,
+        "pe_imports": pe_imports, "ghidra": ghidra_ev, "ida": ida_ev,
+    })
     v1_verdict["source"] = "fallback_v1"
     # Verdict calibration (plan #5, keygenme findings): obfuscation/protection
-    # is NEUTRAL — malicious requires behavioral-intent evidence. Calibrate
-    # BOTH verdicts against the full evidence text BEFORE agreement, so a
+    # is NEUTRAL - malicious requires behavioral-intent evidence. Calibrate
+    # BOTH verdicts against the tool evidence BEFORE agreement, so a
     # protection-only false positive is capped to suspicious instead of being
-    # "confirmed" by the v1 fallback sharing the same bias.
+    # "confirmed" by the v1 fallback sharing the same bias. Full tool evidence
+    # (not a 1.5k prefix) is included; the LLM's own summary prose is recorded
+    # separately and never lets the ceiling certify itself.
     _ev_text = json.dumps({
         "capa_rules": [r.get("name") for r in (capa.get("top_rules") or [])],
         "yara_matches": [
             m.get("rule") or m.get("name") for m in (yara.get("matches") or [])
         ],
-        "malcat": str(
-            malcat.get("anomalies") or malcat.get("file_summary") or ""
-        )[:1500],
-        "summary": (llm_verdict.get("summary") if llm_ok else "") or "",
-        "key_evidence": (llm_verdict.get("key_evidence") if llm_ok else []) or [],
+        "malcat": malcat,
+        "pe_imports": pe_imports,
+        "ghidra": ghidra_ev,
+        "ida": ida_ev,
     }, default=str)
     # #6c (2026-11-01, run d680765e): the format decides whether the
     # behavioral-signal floor may apply. A NON-executable container (a text
@@ -910,7 +921,9 @@ def main():
         }
     else:
         # LLM call failed entirely; fall back to v1.
-        verdict = v1_verdict
+        verdict = dict(v1_verdict)
+        verdict["v1_override"] = True
+        verdict["v1_verdict"] = v1_verdict
 
     verdict["tool_gate"] = tool_gate
     if not tool_gate["ok"]:
@@ -1022,7 +1035,8 @@ def main():
         {
             "capa": capa, "yara": yara, "floss": floss, "malcat": malcat,
             "pe_imports": pe_imports, "ghidra": ghidra_ev, "ida": ida_ev,
-            "prompt": prompt[:4000],
+            "revai_tools_sec": (tools_raw.get("revai_tools_sec") if isinstance(tools_raw, dict) else None),
+            "prompt": prompt,
         },
     )
     if verdict.get("citations_ungrounded"):

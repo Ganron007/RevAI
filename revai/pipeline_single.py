@@ -35,6 +35,10 @@ from v2_lib import (  # noqa: E402
 )
 from depth_agent import ceiling_seconds as depth_ceiling_seconds
 from depth_agent import depth_requested
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 
 SCRIPTS = Path("/opt/scripts")
 
@@ -59,11 +63,14 @@ def _run(cmd: list[str], log_path: Path, timeout: int) -> int:
         lf.write(f"\n===== {_utc()} CMD {' '.join(cmd)}\n")
         lf.flush()
         try:
-            p = subprocess.run(
+            p = run_process_group(
                 cmd,
+                timeout=timeout,
+                capture_output=False,
+                text=False,
+                stdin=subprocess.DEVNULL,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
-                timeout=timeout,
                 env=os.environ.copy(),
             )
             lf.write(f"===== rc={p.returncode}\n")
@@ -174,6 +181,34 @@ def run_single(sample: Path | None, sha: str | None, mode: str = "standard") -> 
                 trace["hitl_stop"] = entry
                 print(f"[pipeline_single] HITL stop before {name}: {entry['reason']}", flush=True)
                 break
+
+        if name == "publish_v3" and os.environ.get(
+                "REVAI_HITL_VERDICT", "").strip().lower() not in (
+                "1", "true", "yes", "on"):
+            # Scripted parity with the agentic pre-publish verdict
+            # reconciliation (mutates deep/quick artifacts before the publisher
+            # binds its input manifest).
+            try:
+                try:
+                    from revai.core.verdict_reconcile import reconcile_deep_verdict
+                except ImportError:
+                    from core.verdict_reconcile import reconcile_deep_verdict
+                _recon = reconcile_deep_verdict(sha, hitl_enabled=False)
+            except Exception as _recon_exc:  # noqa: BLE001
+                _recon = {"ok": False,
+                          "reason": f"{type(_recon_exc).__name__}: {_recon_exc}"}
+            trace["stages"].append({
+                "stage": "reconcile_verdict",
+                "ok": bool(_recon.get("ok")),
+                "changed": bool(_recon.get("changed")),
+                "reason": _recon.get("reason"),
+                "ts": _utc(),
+            })
+            print(
+                f"[pipeline_single] reconcile_verdict ok={_recon.get('ok')} "
+                f"changed={_recon.get('changed')}",
+                flush=True,
+            )
 
         st = time.time()
         rc = _run(cmd, run_log, timeout)
@@ -349,6 +384,17 @@ def build_stages(sha: str, intake_cmd: list[str] | None) -> list[tuple[str, list
         ))
     stages.append(("deep_dive", [sys.executable, str(SCRIPTS / "deep_dive_agentic.py"), sha],
                    _stage_timeout("REVAI_STAGE_TIMEOUT_DEEP_DIVE", 14400)))
+    # Decoder verification (RE-3): immediately after deep dive, before
+    # function_recovery/artifact_gen/behavioural_model (parity with orchestrator).
+    # Enabled by default like decoder_verify.decoder_verify_enabled(); set
+    # REVAI_ENABLE_DECODER_VERIFY=0 to opt out.
+    if os.environ.get("REVAI_ENABLE_DECODER_VERIFY", "1").strip().lower() not in (
+            "0", "false", "no", "off"):
+        stages.append((
+            "decoder_verify",
+            [sys.executable, str(SCRIPTS / "decoder_verify.py"), sha],
+            1800,
+        ))
     # Optional v4 function-recovery stage (opt-in, between deep dive and yara).
     # Gated by REVAI_ENABLE_AGENTIC_RECOVERY=1.
     _rec_enabled = os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in ("1", "true", "yes")

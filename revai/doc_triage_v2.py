@@ -25,6 +25,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 SAMPLE_ROOT = Path(os.environ.get("REVAI_SAMPLES", "/opt/samples"))
 
 
@@ -77,17 +82,18 @@ def magic_kind(path: Path) -> str:
     if raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         return "ole"
     try:
-        out = subprocess.check_output(
-            ["file", "-b", str(path)], text=True, stderr=subprocess.DEVNULL
+        probe = run_process_group(
+            ["file", "-b", str(path)], timeout=30, capture_output=True, text=True,
+            stderr=subprocess.DEVNULL, check=True,
         )
-        low = out.lower()
+        low = (probe.stdout or "").lower()
         if "pdf" in low:
             return "pdf"
         if "microsoft" in low or "ole" in low or "composite document" in low:
             return "ole"
         if "zip" in low:
             return "ooxml_or_zip"
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
 
@@ -96,11 +102,11 @@ def run_cmd(argv: list[str], timeout: int = 60) -> dict[str, Any]:
     if not shutil.which(argv[0]) and not Path(argv[0]).is_file():
         return {"ok": False, "skipped": True, "reason": f"missing:{argv[0]}", "argv": argv}
     try:
-        cp = subprocess.run(
+        cp = run_process_group(
             argv,
+            timeout=timeout,
             capture_output=True,
             text=True,
-            timeout=timeout,
             errors="replace",
         )
         return {

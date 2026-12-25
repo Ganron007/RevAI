@@ -25,6 +25,10 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
 from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 from v2_lib import (  # noqa: E402
     EvidenceAssembler,
     LOGS_DIR,
@@ -529,8 +533,9 @@ def _run_large_agentic_deep_dive(sha: str, max_steps: int = 10) -> dict:
         f"[deep_dive_v2] LARGE mode → agentic deep dive ({agentic})",
         flush=True,
     )
-    proc = subprocess.run(
+    proc = run_process_group(
         ["python3", "-u", str(agentic), sha, "--max-steps", str(max_steps)],
+        timeout=14400,
         check=False,
         capture_output=True,
         text=True,

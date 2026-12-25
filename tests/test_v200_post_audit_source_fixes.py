@@ -373,13 +373,22 @@ def test_winre_dumps_do_not_claim_unpacked_when_sample_not_packed():
     ctx = alg._unpacked_image_context({
         "winre_unpacked_dumps": [{
             "source_tool": "pe_sieve",
-            "relative_path": "unpack/100000.shc",
+            "relative_path": "unpack/100000.bin",
             "va": "0x100000",
         }],
     })
     assert "This sample is PACKED" not in ctx
     assert "WINRE RUNTIME MEMORY DUMPS" in ctx
-    assert "100000.shc" in ctx
+    assert "100000.bin" in ctx
+    # `.shc` shellcode blobs are never presented as a PE/unpacked primary image.
+    assert alg._unpacked_image_context({
+        "winre_unpacked_dumps": [{
+            "source_tool": "pe_sieve",
+            "relative_path": "unpack/100000.shc",
+            "is_shellcode": True,
+            "dump_kind": "shellcode",
+        }],
+    }) == ""
     # A real unpack pass still yields the packed/unpacked authoritative context.
     ctx2 = alg._unpacked_image_context({
         "unpack_pass": {"ok": True},

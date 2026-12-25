@@ -2,8 +2,10 @@
 from __future__ import annotations
 if __package__ and __package__.startswith("revai"):
     from revai.core.evidence_pack import CADRE_ENV, SESSIONS_DIR, case_dir, current_run_id
+    from revai.core.process_util import process_group_popen_kwargs, terminate_process_tree
 else:
     from core.evidence_pack import CADRE_ENV, SESSIONS_DIR, case_dir, current_run_id
+    from core.process_util import process_group_popen_kwargs, terminate_process_tree
 
 def _load_session(sha256: str) -> dict:
     if __package__ and __package__.startswith("revai"):
@@ -29,6 +31,7 @@ import json
 import os
 import random
 import re
+import queue
 import shutil
 import time
 import subprocess
@@ -2337,27 +2340,32 @@ DEFAULT_MCP_SCOPES["ghidra_decompile"] = ToolScope("ghidra_decompile")
 
 
 class McpJsonClient:
-    """Minimal stdio MCP client for single-server subprocess calls."""
+    """Minimal stdio MCP client for single-server subprocess calls.
 
-    # LSP cannot infer that subprocess.Popen.__init__ always returns the
-    # constructed instance (it sees it as `None`).  Every self.proc.stdin/.stdout
-    # call therefore trips `union-attr`.  The fixes below avoid the noise without
-    # `# type: ignore` per-line:
-    #   * `_w`, `_r` wrap writes/reads in a single typed boundary; LSP trusts
-    #     what they return.
-    #   * `self.proc` is forced to the concrete non-Optional type via a runtime
-    #     re-bind immediately after construction.
+    Process-group isolated, stderr-drained, and deadline-bounded: a hung MCP
+    server (Malcat / ghidra-rpc) raises after REVAI_MCP_TIMEOUT_S (default 120)
+    instead of blocking stdout.readline() forever, and close()/timeout tears
+    down the whole server process tree.
+    """
+
     proc: "subprocess.Popen[bytes]"
 
-    def _w(self, payload: str) -> None:
-        """One write + flush, swallowing a closed-pipe EPIPE.
+    def _timeout_s(self, override: float | None = None) -> float:
+        raw = override
+        if raw is None:
+            raw = os.environ.get("REVAI_MCP_TIMEOUT_S", "120")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = 120.0
+        return max(0.05, val)
 
-        Uses `getattr` to dodge the LSP-only error where typeshed declares
-        `Popen.stdin / .stdout / .stderr` as Optional[IO] when text=True or
-        when the runtime pipe was never opened.  Behaviourally we always pass
-        stdin=PIPE/stdout=PIPE/stderr=PIPE so this is safe; the `getattr`
-        shushes the type checker only.
-        """
+    def _stderr_text(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_tail)
+
+    def _w(self, payload: str) -> None:
+        """One write + flush, swallowing a closed-pipe EPIPE."""
         proc = self.proc
         stdin = getattr(proc, "stdin", None)
         if stdin is None:
@@ -2365,22 +2373,32 @@ class McpJsonClient:
         try:
             stdin.write(payload)
             stdin.flush()
-        except (BrokenPipeError, ValueError):
-            # server already exited; the next read will surface the cause.
+        except (BrokenPipeError, ValueError, OSError):
             pass
 
-    def _r(self) -> str:
-        """One readline; raises if the server is dead."""
-        proc = self.proc
-        stdout = getattr(proc, "stdout", None)
-        stderr = getattr(proc, "stderr", None)
-        # stdout is always a file object when Popen is created with
-        # stdout=PIPE. The getattr+None-check is just defensive
-        # against the LSP checker; the assert makes the type explicit.
-        assert stdout is not None, "MCP subprocess has no stdout pipe"
-        line = stdout.readline() if stdout else ""
-        if not line:
-            err = stderr.read() if stderr else ""
+    def _r(self, timeout: float | None = None) -> str:
+        """Deadline-bounded readline; raises on timeout or dead server."""
+        limit = self._timeout_s(timeout)
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                self._timed_out = True
+                terminate_process_tree(self.proc)
+                raise TimeoutError(
+                    f"MCP {self._name} total wall budget exceeded "
+                    f"(stderr={self._stderr_text()[-300:]!r})")
+            limit = min(limit, max(0.01, remaining))
+        try:
+            line = self._stdout_q.get(timeout=limit)
+        except Exception as exc:  # queue.Empty
+            self._timed_out = True
+            terminate_process_tree(self.proc)
+            raise TimeoutError(
+                f"MCP {self._name} read timed out after {limit:g}s "
+                f"(stderr={self._stderr_text()[-300:]!r})"
+            ) from exc
+        if line is None:
+            err = self._stderr_text()
             raise RuntimeError(f"MCP {self._name} closed: {err}")
         return line
 
@@ -2390,43 +2408,85 @@ class McpJsonClient:
         extra_args: list[str] | None = None,
         name: str = "v2",
         scopes: list["ToolScope"] | None = None,
+        timeout: float | None = None,
+        total_budget_s: float | None = None,
     ):
-        """MCP JSON-RPC client with optional per-tool scope policy.
-
-        Args:
-            script: path to the MCP server script.
-            extra_args: extra CLI args to pass to the server.
-            name: client name for the MCP initialize handshake.
-            scopes: list of ToolScope. When call_tool(name, ...) is invoked,
-                the first scope matching `name` is consulted to validate
-                arguments. Set scopes=None to disable enforcement.
-        """
+        """MCP JSON-RPC client with optional per-tool scope policy."""
+        self._id = 0
+        self._name = name
+        self._scopes = {s.name: s for s in (scopes or [])}
+        self._timeout_override = timeout
+        self._deadline = (time.monotonic() + float(total_budget_s)
+                          if total_budget_s and total_budget_s > 0 else None)
+        self._timed_out = False
+        self._stdout_q: "queue.Queue[str | None]" = queue.Queue()
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail: list[str] = []
+        # POSIX: start_new_session=True (process_group_popen_kwargs) puts the
+        # MCP server in its own process group so timeout/close tears down the
+        # whole tree (Windows: CREATE_NEW_PROCESS_GROUP + taskkill /T).
         self.proc = subprocess.Popen(  # type: ignore[assignment]
             [sys.executable, script, *(extra_args or [])],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            bufsize=0,
+            bufsize=1,
+            **process_group_popen_kwargs(),
         )
-        self._id = 0
-        self._name = name
-        self._scopes = {s.name: s for s in (scopes or [])}
-        self._call(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": name, "version": "0.2"},
+        self._stdout_thread = threading.Thread(
+            target=self._drain_stdout, name=f"mcp-{name}-stdout", daemon=True)
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, name=f"mcp-{name}-stderr", daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+        try:
+            self._call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": name, "version": "0.2"},
+                    },
                 },
-            }
-        )
-        self._w(
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
-        )
+                timeout=timeout,
+            )
+            self._w(
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+            )
+        except Exception:
+            terminate_process_tree(self.proc)
+            raise
+
+    def _drain_stdout(self) -> None:
+        stdout = getattr(self.proc, "stdout", None)
+        try:
+            if stdout is not None:
+                for line in iter(stdout.readline, ""):
+                    if not line:
+                        break
+                    self._stdout_q.put(line)
+        except Exception:
+            pass
+        finally:
+            self._stdout_q.put(None)
+
+    def _drain_stderr(self) -> None:
+        stderr = getattr(self.proc, "stderr", None)
+        try:
+            if stderr is not None:
+                for line in iter(stderr.readline, ""):
+                    if not line:
+                        break
+                    with self._stderr_lock:
+                        self._stderr_tail.append(line[:500])
+                        if len(self._stderr_tail) > 200:
+                            del self._stderr_tail[:100]
+        except Exception:
+            pass
 
     def _enforce_scope(self, tool: str, arguments: dict) -> None:
         """Reject + raise if a scope is configured for `tool` and its rules
@@ -2476,12 +2536,12 @@ class McpJsonClient:
                         f"MCP {self._name}: tool {tool} read_only - {k}={v!r} blocked (no cwd_allowlist configured)"
                     )
 
-    def _call(self, msg: dict) -> dict:
+    def _call(self, msg: dict, timeout: float | None = None) -> dict:
         self._w(json.dumps(msg) + "\n")
-        line = self._r()
+        line = self._r(timeout=self._timeout_override if timeout is None else timeout)
         return json.loads(line)
 
-    def call_tool(self, tool: str, arguments: dict) -> Any:
+    def call_tool(self, tool: str, arguments: dict, timeout: float | None = None) -> Any:
         self._enforce_scope(tool, arguments)
         self._id += 1
         resp = self._call(
@@ -2490,7 +2550,8 @@ class McpJsonClient:
                 "id": self._id,
                 "method": "tools/call",
                 "params": {"name": tool, "arguments": arguments},
-            }
+            },
+            timeout=timeout,
         )
         result = resp.get("result", {})
         if result.get("isError"):
@@ -2502,7 +2563,9 @@ class McpJsonClient:
             return text
 
     def close(self):
-        proc = self.proc
+        proc = getattr(self, "proc", None)
+        if proc is None:
+            return
         stdin = getattr(proc, "stdin", None)
         if stdin is not None:
             try:
@@ -2510,6 +2573,16 @@ class McpJsonClient:
             except Exception:
                 pass
         try:
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                proc.wait(timeout=1.0)
         except Exception:
-            proc.kill()
+            pass
+        if proc.poll() is None or self._timed_out:
+            terminate_process_tree(proc)
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass

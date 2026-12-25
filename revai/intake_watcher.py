@@ -18,6 +18,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 INCOMING = Path("/opt/samples/incoming/manual-drop")
 STATE = Path("/opt/samples/staging/intake-watcher-state.json")
 SKIP = {".gitkeep", "README.md"}
@@ -35,11 +40,11 @@ def save_state(state: dict) -> None:
 
 
 def process_file(path: Path, family: str) -> dict:
-    proc = subprocess.run(
+    proc = run_process_group(
         [sys.executable, "/opt/scripts/intake_v2.py", str(path), "--project-name", family],
+        timeout=900,
         capture_output=True,
         text=True,
-        timeout=900,
     )
     return {
         "path": str(path),

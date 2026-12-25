@@ -42,6 +42,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 CONFIG_PATH = Path(os.environ.get("REVAI_PIPELINE_CONFIG", "/opt/samples/pipeline-config.json"))
 DEFAULT_ROOT = Path("/opt/winre")
 DEFAULT_LOGS = Path("/opt/winre/logs")
@@ -276,7 +281,7 @@ def remote_clock_skew(cfg: dict, timeout: int = 20) -> dict:
         "powershell -NoProfile -Command \"[DateTime]::UtcNow.ToString('o')\"",
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = run_process_group(cmd, timeout=timeout, capture_output=True, text=True)
         raw = (r.stdout or "").strip().splitlines()
         if r.returncode != 0 or not raw:
             out["detail"] = (r.stderr or r.stdout or f"rc={r.returncode}").strip()[:160]
@@ -324,9 +329,9 @@ def probe(timeout: int = 15, s: dict | None = None) -> dict:
         out["error"] = f"flare_key_missing: {cfg['flare_ssh_key']}"
         return out
     try:
-        r = subprocess.run(
+        r = run_process_group(
             _ssh_base(cfg) + ["echo WINRE_SSH_OK"],
-            capture_output=True, text=True, timeout=timeout,
+            timeout=timeout, capture_output=True, text=True,
         )
         detail = (r.stdout or "").strip() or (r.stderr or "").strip()
         out["ssh_ok"] = r.returncode == 0 and "WINRE_SSH_OK" in (r.stdout or "")
@@ -559,6 +564,123 @@ RUNTIME_LEADS_DOMAINS = frozenset({
     "crypto",
 })
 
+# Windows OS DLL stems: never stage as unpacked payloads (Frida/Malcat/pe-sieve
+# memory captures routinely contain loaded system DLLs). Rejected by basename
+# before any copy/Ghidra indexing.
+_OS_DLL_STEMS = frozenset({
+    "ntdll", "kernel32", "kernelbase", "user32", "gdi32", "advapi32",
+    "ws2_32", "wsock32", "ole32", "oleaut32", "shell32", "shlwapi", "msvcrt",
+    "ucrtbase", "rpcrt4", "sechost", "bcrypt", "bcryptprimitives", "crypt32",
+    "wininet", "winhttp", "nsi", "combase", "clbcatq", "msctf", "imm32",
+    "version", "psapi", "dbghelp", "setupapi", "cfgmgr32", "netapi32",
+    "wtsapi32", "userenv", "profapi", "sspicli", "mswsock", "dnsapi",
+    "iphlpapi", "winmm", "uxtheme", "dwmapi", "comctl32", "comdlg32", "mpr",
+    "winspool", "odbc32", "cryptsp", "secur32", "schannel", "ncrypt",
+    "wldp", "iertutil", "urlmon", "cscapi", "ntmarta", "samcli", "netutils",
+    "wkscli", "wkstapi", "winsta", "wtsapi32", "sxs", "actxprxy", "propsys",
+})
+
+
+def _winre_max_dump_bytes() -> int:
+    raw = os.environ.get("REVAI_WINRE_MAX_DUMP_MB", "").strip()
+    try:
+        mb = float(raw) if raw else 25.0
+    except ValueError:
+        mb = 25.0
+    if mb <= 0:
+        mb = 25.0
+    return int(mb * 1024 * 1024)
+
+
+def _winre_max_pe_dumps() -> int:
+    raw = os.environ.get("REVAI_WINRE_MAX_PE_DUMPS", "").strip()
+    try:
+        val = int(raw) if raw else 8
+    except ValueError:
+        val = 8
+    return max(1, val)
+
+
+def _winre_index_budget_s() -> float:
+    raw = os.environ.get("REVAI_WINRE_INDEX_BUDGET_S", "").strip()
+    try:
+        val = float(raw) if raw else 900.0
+    except ValueError:
+        val = 900.0
+    return max(1.0, val)
+
+
+def _reject_os_dll_or_harness(name: str) -> bool:
+    low = Path(str(name or "")).name.lower()
+    if not low:
+        return True
+    if "frida-agent" in low or "frida_agent" in low:
+        return True
+    if low.startswith(("api-ms-win-", "ext-ms-win-")):
+        return True
+    stem = low.split(".", 1)[0]
+    return stem in _OS_DLL_STEMS
+
+
+def _validate_winre_pe(path: Path) -> bool:
+    """Strict PE check shared with intake_v2 (optional header + sections)."""
+    try:
+        from intake_v2 import is_pe_binary
+        return bool(is_pe_binary(path))
+    except Exception:
+        return False
+
+
+def index_winre_pe_dumps(
+    sha: str,
+    stage_result: dict,
+    *,
+    budget_s: float | None = None,
+    per_dump_timeout_s: int = 300,
+) -> list[dict]:
+    """Ghidra-index staged PE dumps inside a wall-clock budget.
+
+    Never indexes shellcode blobs or minidumps; stops cleanly when the total
+    budget is exhausted and records a skipped entry for the remainder.
+    """
+    dumps = [
+        d for d in (stage_result.get("staged_dumps") or [])
+        if isinstance(d, dict) and d.get("path")
+    ]
+    if not dumps:
+        return []
+    total_budget = float(budget_s) if budget_s is not None else _winre_index_budget_s()
+    started = time.monotonic()
+    results: list[dict] = []
+    try:
+        from intake_v2 import index_unpacked_dump_with_ghidra, is_pe_binary
+    except Exception as exc:
+        return [{"ok": False, "reason": f"intake_unavailable: {exc}",
+                 "staged": len(dumps)}]
+    for entry in dumps:
+        p = Path(str(entry.get("path") or ""))
+        if not p.is_file() or not is_pe_binary(p):
+            results.append({
+                "ok": False, "skipped": True, "reason": "not_pe_binary",
+                "dump_path": str(p),
+                "relative_path": entry.get("relative_path"),
+            })
+            continue
+        remaining = total_budget - (time.monotonic() - started)
+        if remaining <= 0:
+            results.append({
+                "ok": False, "skipped": True,
+                "reason": f"winre_index_budget_exhausted:{total_budget:g}s",
+                "dump_path": str(p),
+                "relative_path": entry.get("relative_path"),
+            })
+            continue
+        timeout_s = int(max(1, min(per_dump_timeout_s, remaining)))
+        res = index_unpacked_dump_with_ghidra(sha, p, timeout_s=timeout_s)
+        res["relative_path"] = entry.get("relative_path")
+        results.append(res)
+    return results
+
 
 def ingest_winre_feedback(
     sha: str,
@@ -585,7 +707,18 @@ def ingest_winre_feedback(
             meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             meta = {}
-    pack_run_id = meta.get("run_id")
+    job_meta: dict = {}
+    job_meta_path = pack_root / "META.job.json"
+    if job_meta_path.is_file():
+        try:
+            parsed_job = json.loads(job_meta_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed_job, dict):
+                job_meta = parsed_job
+        except (OSError, json.JSONDecodeError):
+            job_meta = {}
+    # META.job.json is the job-identity authority when present (same rule as
+    # load_dynamic_pack); META.json is the fallback for older packs.
+    pack_run_id = job_meta.get("run_id") or meta.get("run_id")
     if expected_run_id and pack_run_id != expected_run_id:
         return {
             "ok": False,
@@ -657,6 +790,29 @@ def ingest_winre_feedback(
             "runtime_apis": [],
             "dropped_files": [],
             "attributed_writes": [],
+        }
+
+    # Validate the leads identity before staging anything. A leads block from
+    # another sample/run must never contaminate this case.
+    leads_sha = str(leads.get("sha256") or "").strip().lower()
+    if leads_sha and leads_sha != str(sha).strip().lower():
+        return {
+            "ok": False,
+            "error": "leads_sha_mismatch",
+            "expected_sha256": sha,
+            "leads_sha256": leads_sha,
+            "staged_dumps": [],
+            "leads": {},
+        }
+    leads_run_id = str(leads.get("run_id") or "").strip()
+    if expected_run_id and leads_run_id and leads_run_id != expected_run_id:
+        return {
+            "ok": False,
+            "error": "run_id_mismatch",
+            "expected_run_id": expected_run_id,
+            "leads_run_id": leads_run_id,
+            "staged_dumps": [],
+            "leads": {},
         }
 
     # Filter reverse-DNS / multicast / PKI CRL / OS harness noise out of c2_endpoints.
@@ -798,19 +954,38 @@ def ingest_winre_feedback(
         target_case_dir = _cd(sha)
     case = Path(target_case_dir)
     unpack_dir = case / "unpack"
-    _MAX_COPY_BYTES = 64 * 1024 * 1024
-    staged_dumps: list[dict] = []
+    shellcode_dir = case / "shellcode"
+    max_dump_bytes = _winre_max_dump_bytes()
+    max_pe_dumps = _winre_max_pe_dumps()
+    pe_dumps: list[dict] = []
+    shellcode_blobs: list[dict] = []
+    memory_minidumps: list[dict] = []
+    skipped_dumps: list[dict] = []
     dumped_files_meta: list[dict] = list(pe_sieve_summary.get("dumped_files") or [])
     seen_df = {str(x.get("relative_path") or x.get("path") or "") for x in dumped_files_meta if isinstance(x, dict)}
-    staged_rel_seen: set[str] = set()
     staged_sha_seen: set[str] = set()
+    used_unpack_names: dict[str, str] = {}
+    pack_resolved = pack_root.resolve()
+    input_sha = str(sha or "").strip().lower()
+
+    def _skip(name: str, reason: str, **extra: Any) -> None:
+        skipped_dumps.append({"name": name, "reason": reason, **extra})
+
     for item in leads.get("unpacked_dumps") or []:
         if not isinstance(item, dict) or not item.get("path"):
             continue
         rel = str(item["path"]).replace("\\", "/").lstrip("/")
-        if "frida-agent" in rel.lower():
+        if _reject_os_dll_or_harness(rel):
+            _skip(Path(rel).name, "os_dll_or_harness", relative_path=rel)
             continue
-        src = pack_root / rel
+        try:
+            src = (pack_root / rel).resolve()
+        except OSError:
+            _skip(Path(rel).name, "path_unresolvable", relative_path=rel)
+            continue
+        if src != pack_resolved and pack_resolved not in src.parents:
+            _skip(Path(rel).name, "path_traversal", relative_path=rel)
+            continue
         if not src.is_file():
             continue
         sz = src.stat().st_size
@@ -823,64 +998,124 @@ def ingest_winre_feedback(
         actual_sha = h.hexdigest()
         expected_sha = str(item.get("sha256") or "").strip().lower()
         if expected_sha and actual_sha != expected_sha:
+            _skip(src.name, "sha_mismatch", relative_path=rel)
             continue
-        rel_out = f"unpack/{src.name}" if sz <= _MAX_COPY_BYTES else rel
-        # Full-process memory minidumps (ProcDump / pe-sieve .dmp) are WinRE/
-        # WinDbg evidence, NOT unpacked PE payloads. Keep their metadata for the
-        # pe-sieve summary, but never copy them into unpack/ or feed them to
-        # Ghidra headless (raw minidumps cannot be imported and burn the 600s
-        # timeout each — observed live on A2 runs).
+        if input_sha and actual_sha == input_sha:
+            _skip(src.name, "input_sample_sha", relative_path=rel)
+            continue
+        is_shc = bool(item.get("is_shellcode")) or src.suffix.lower() == ".shc"
+        # Minidumps are WinRE/WinDbg evidence, never unpacked payloads.
         if src.suffix.lower() == ".dmp":
+            rel_out = rel
             if rel_out not in seen_df:
                 seen_df.add(rel_out)
-                dumped_files_meta.append({
+                md_meta = {
                     "name": src.name,
                     "relative_path": rel_out,
                     "size_bytes": sz,
                     "sha256": actual_sha,
                     "va": None,
                     "source_tool": item.get("source_tool") or "memory_dump",
+                    "is_shellcode": False,
+                    "dump_kind": "memory_minidump",
+                }
+                memory_minidumps.append(md_meta)
+                dumped_files_meta.append(dict(md_meta))
+            continue
+        if sz > max_dump_bytes:
+            _skip(src.name, "dump_too_large",
+                  relative_path=rel, size_bytes=sz, limit_bytes=max_dump_bytes)
+            continue
+        # Same bytes can arrive from multiple pe-sieve process dirs
+        # (process_<pid> and hollows_hunter/process_<pid>); stage once.
+        if actual_sha in staged_sha_seen:
+            continue
+        if is_shc:
+            staged_sha_seen.add(actual_sha)
+            out_name = src.name
+            if any(b.get("relative_path") == f"shellcode/{out_name}"
+                   and b.get("sha256") != actual_sha for b in shellcode_blobs):
+                out_name = f"{src.stem}-{actual_sha[:8]}{src.suffix}"
+            shellcode_dir.mkdir(parents=True, exist_ok=True)
+            dest = shellcode_dir / out_name
+            shutil.copy2(src, dest)
+            entry_meta = {
+                "path": str(dest),
+                "relative_path": f"shellcode/{out_name}",
+                "sha256": actual_sha,
+                "size_bytes": sz,
+                "va": item.get("va"),
+                "source_tool": item.get("source_tool") or "unpack_artifact",
+                "is_shellcode": True,
+                "dump_kind": "shellcode",
+            }
+            shellcode_blobs.append(entry_meta)
+            if entry_meta["relative_path"] not in seen_df:
+                seen_df.add(entry_meta["relative_path"])
+                dumped_files_meta.append({
+                    "name": dest.name,
+                    "relative_path": entry_meta["relative_path"],
+                    "size_bytes": sz,
+                    "sha256": actual_sha,
+                    "va": item.get("va"),
+                    "source_tool": entry_meta["source_tool"],
+                    "is_shellcode": True,
+                    "dump_kind": "shellcode",
                 })
             continue
-        # Same basename/sha can arrive from multiple pe-sieve process dirs
-        # (process_<pid> and hollows_hunter/process_<pid>); stage/index once.
-        if rel_out in staged_rel_seen or actual_sha in staged_sha_seen:
+        if len(pe_dumps) >= max_pe_dumps:
+            _skip(src.name, "max_pe_dumps_reached",
+                  relative_path=rel, limit=max_pe_dumps)
             continue
-        staged_rel_seen.add(rel_out)
+        if not _validate_winre_pe(src):
+            _skip(src.name, "not_pe_binary", relative_path=rel)
+            continue
         staged_sha_seen.add(actual_sha)
+        out_name = src.name
+        prior_sha = used_unpack_names.get(out_name)
+        if prior_sha is not None and prior_sha != actual_sha:
+            out_name = f"{src.stem}-{actual_sha[:8]}{src.suffix}"
+            if out_name in used_unpack_names and used_unpack_names[out_name] != actual_sha:
+                out_name = f"{src.stem}-{actual_sha[:16]}{src.suffix}"
+        used_unpack_names[out_name] = actual_sha
+        rel_out = f"unpack/{out_name}"
+        unpack_dir.mkdir(parents=True, exist_ok=True)
+        dest = unpack_dir / out_name
+        shutil.copy2(src, dest)
         entry_meta = {
-            "path": str(src),
+            "path": str(dest),
             "relative_path": rel_out,
             "sha256": actual_sha,
             "size_bytes": sz,
             "va": item.get("va"),
             "source_tool": item.get("source_tool") or "unpack_artifact",
+            "is_shellcode": False,
+            "dump_kind": item.get("dump_kind") or "pe",
         }
-        if sz <= _MAX_COPY_BYTES:
-            unpack_dir.mkdir(parents=True, exist_ok=True)
-            dest = unpack_dir / src.name
-            shutil.copy2(src, dest)
-            entry_meta["path"] = str(dest)
-            staged_dumps.append(entry_meta)
-        else:
-            entry_meta["copy_skipped"] = f"exceeds_{_MAX_COPY_BYTES}_bytes"
-            staged_dumps.append(entry_meta)
-        if entry_meta["relative_path"] not in seen_df:
-            seen_df.add(entry_meta["relative_path"])
+        pe_dumps.append(entry_meta)
+        if rel_out not in seen_df:
+            seen_df.add(rel_out)
             dumped_files_meta.append({
-                "name": src.name,
-                "relative_path": entry_meta["relative_path"],
+                "name": out_name,
+                "relative_path": rel_out,
                 "size_bytes": sz,
                 "sha256": actual_sha,
                 "va": item.get("va"),
                 "source_tool": entry_meta["source_tool"],
+                "is_shellcode": False,
+                "dump_kind": entry_meta["dump_kind"],
             })
     pe_sieve_summary["dumped_files"] = dumped_files_meta
+    staged_dumps = pe_dumps
 
     out_doc = {
         **leads,
         "pe_sieve_summary": pe_sieve_summary,
         "staged_dumps": staged_dumps,
+        "unpacked_pe_dumps": pe_dumps,
+        "shellcode_blobs": shellcode_blobs,
+        "memory_minidumps": memory_minidumps,
+        "skipped_dumps": skipped_dumps,
         "ingested_at": datetime.now(timezone.utc).isoformat(),
     }
     if os.environ.get("REVAI_RUN_ID"):
@@ -902,6 +1137,7 @@ def ingest_winre_feedback(
             if isinstance(das, dict):
                 das["pe_sieve_summary"] = pe_sieve_summary
                 das["staged_dumps_count"] = len(staged_dumps)
+                das["shellcode_blobs_count"] = len(shellcode_blobs)
                 das_path.write_text(json.dumps(das, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -909,6 +1145,10 @@ def ingest_winre_feedback(
         "ok": True,
         "run_id": pack_run_id,
         "staged_dumps": staged_dumps,
+        "unpacked_pe_dumps": pe_dumps,
+        "shellcode_blobs": shellcode_blobs,
+        "memory_minidumps": memory_minidumps,
+        "skipped_dumps": skipped_dumps,
         "pe_sieve_summary": pe_sieve_summary,
         "leads": out_doc,
         "leads_path": str(case / RUNTIME_LEADS_ARTIFACT),
@@ -930,23 +1170,48 @@ def format_runtime_leads_prompt_block(leads: dict | None, *, domain: str | None 
             f"(patched={ps.get('patched', 0)}, implanted_shc={ps.get('implanted_shc', 0)}), "
             f"dumped_files={len(ps.get('dumped_files') or [])}"
         )
-    if leads.get("staged_dumps") or leads.get("unpacked_dumps"):
-        dumps = [
-            d for d in (leads.get("staged_dumps") or leads.get("unpacked_dumps") or [])
-            if isinstance(d, dict)
-            and not str(d.get("relative_path") or d.get("path") or "").lower().endswith(".dmp")
-        ]
-        if dumps:
-            sections.append("Unpacked dumps (treat as primary image): " + ", ".join(
-                f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
-                for d in dumps[:6]
-            ))
+    def _is_pe_candidate(d: Any) -> bool:
+        if not isinstance(d, dict):
+            return False
+        rel = str(d.get("relative_path") or d.get("path") or "").lower()
+        if d.get("is_shellcode") or str(d.get("dump_kind") or "") in {
+                "shellcode", "memory_minidump"}:
+            return False
+        if rel.endswith((".dmp", ".shc")):
+            return False
+        if _reject_os_dll_or_harness(rel):
+            return False
+        return True
+
+    pe_source = (
+        leads.get("unpacked_pe_dumps")
+        if isinstance(leads.get("unpacked_pe_dumps"), list)
+        else (leads.get("staged_dumps") or leads.get("unpacked_dumps") or [])
+    )
+    dumps = [d for d in pe_source if _is_pe_candidate(d)]
+    if dumps:
+        sections.append("Unpacked PE dumps (treat as primary image): " + ", ".join(
+            f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
+            for d in dumps[:6]
+        ))
+    shellcodes = [
+        d for d in (leads.get("shellcode_blobs") or [])
+        if isinstance(d, dict)
+        and (d.get("is_shellcode") or str(d.get("dump_kind") or "") == "shellcode"
+             or str(d.get("relative_path") or d.get("path") or "").lower().endswith(".shc"))
+    ]
+    if shellcodes:
+        sections.append("Shellcode blobs (raw code, NOT a PE image): " + ", ".join(
+            f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
+            for d in shellcodes[:6]
+        ))
     for key, label in (
         ("c2_endpoints", "Observed C2/network endpoints"),
         ("frida_decoded_strings", "Frida decoded strings/buffers"),
         ("runtime_apis", "Runtime-resolved/invoked APIs"),
         ("dropped_files", "Dropped file paths"),
         ("attributed_writes", "Attributed Procmon/Frida writes"),
+        ("network_callers", "Network callers (runtime APIs/stack)"),
     ):
         vals = [str(v) for v in (leads.get(key) or []) if str(v).strip()]
         if vals:
@@ -969,9 +1234,9 @@ def snapshot_state(cfg: dict | None = None) -> dict:
     """
     cfg = cfg or settings()
     try:
-        r = subprocess.run(
+        r = run_process_group(
             [str(cfg["python"]), "-m", "winre.snapshot_gate", "status"],
-            cwd=str(cfg["root"]), capture_output=True, text=True, timeout=60)
+            timeout=60, cwd=str(cfg["root"]), capture_output=True, text=True)
     except Exception as e:  # noqa: BLE001
         return {"error": f"{type(e).__name__}: {e}"}
     try:
@@ -989,10 +1254,10 @@ def attest_clean(cfg: dict | None = None) -> dict:
     """
     cfg = cfg or settings()
     try:
-        r = subprocess.run(
+        r = run_process_group(
             [str(cfg["python"]), "-m", "winre.snapshot_gate", "attest",
              "--action", "verified_clean"],
-            cwd=str(cfg["root"]), capture_output=True, text=True, timeout=120)
+            timeout=120, cwd=str(cfg["root"]), capture_output=True, text=True)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     out = (r.stdout or "").strip()
@@ -1041,6 +1306,43 @@ def _restore_required_payload(sha: str, cfg: dict, run_id: str,
 
 
 def run_dynamic(
+    sha: str,
+    *,
+    sample_path: str | None = None,
+    s: dict | None = None,
+    timeout: int | None = None,
+    force: bool = False,
+    run_id: str | None = None,
+    case_mode: str | None = None,
+) -> dict:
+    """Fail-safe wrapper: any runner failure is persisted as state=failed.
+
+    A Console or scripted caller must never be left reading state=running
+    forever after an unexpected exception.
+    """
+    try:
+        return _run_dynamic_impl(
+            sha, sample_path=sample_path, s=s, timeout=timeout,
+            force=force, run_id=run_id, case_mode=case_mode)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        payload = {
+            "state": "failed",
+            "ok": False,
+            "sha256": sha,
+            "mode": case_mode,
+            "run_id": run_id,
+            "error": err,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            _write_status(sha, payload, mode=case_mode)
+        except Exception:
+            pass
+        return payload
+
+
+def _run_dynamic_impl(
     sha: str,
     *,
     sample_path: str | None = None,
@@ -1152,9 +1454,10 @@ def run_dynamic(
         with log_path.open("a", encoding="utf-8") as lf:
             lf.write(f"\n===== {started.isoformat()} CMD {' '.join(cmd)}\n")
             lf.flush()
-            p = subprocess.run(
-                cmd, cwd=str(cfg["root"]), env=_child_env(cfg),
-                stdout=lf, stderr=subprocess.STDOUT, timeout=limit,
+            p = run_process_group(
+                cmd, timeout=limit, cwd=str(cfg["root"]), env=_child_env(cfg),
+                capture_output=False, text=False, stdin=subprocess.DEVNULL,
+                stdout=lf, stderr=subprocess.STDOUT,
             )
             rc = int(p.returncode)
             lf.write(f"===== rc={rc}\n")
@@ -1187,7 +1490,7 @@ def run_dynamic(
 
     payload = {
         "state": ("restore_required" if restore_required else
-                  "ok" if rc == 0 and pack_present else
+                  "ok" if pack_present else
                   ("ok_no_pack" if rc == 0 else "failed")),
         "rc": rc,
         "duration_s": duration,
@@ -1214,7 +1517,11 @@ def run_dynamic(
         f"pack={pack_present} {error}",
         flush=True,
     )
-    return {"ok": rc == 0 and pack_present, **payload}
+    # Stage OK contract: a correlated, complete dynamic pack is the stage's
+    # product even when WinRE's driver exits rc=1 on its own report claim-review
+    # tail (observed on every live run of the arc). Offline/unavailable runs
+    # (no pack) remain red.
+    return {"ok": bool(pack_present), **payload}
 
 
 def main() -> int:
@@ -1240,6 +1547,42 @@ def main() -> int:
         args.sha, sample_path=args.sample, s=cfg, timeout=args.timeout, force=args.force,
         run_id=args.run_id,
     )
+    # RE-4: scripted runs get the same feedback ingestion + bounded Ghidra
+    # indexing as the agentic orchestrator (previously only run_winre_dynamic
+    # in stage_orchestrator did this, so scripted runs had leads on disk but
+    # never ingested/staged/indexed).
+    pack_corr = out.get("pack_correlation")
+    if out.get("pack_present") and not (
+            isinstance(pack_corr, dict) and pack_corr.get("ok") is False):
+        try:
+            from v2_lib import case_dir as _case_dir
+            fb = ingest_winre_feedback(
+                args.sha,
+                cfg["logs_root"],
+                expected_run_id=str(out.get("run_id") or args.run_id or ""),
+                target_case_dir=_case_dir(args.sha),
+            )
+            out["feedback_ingestion"] = {
+                "ok": bool(fb.get("ok")),
+                "error": fb.get("error"),
+                "staged_dumps": len(fb.get("staged_dumps") or []),
+                "shellcode_blobs": len(fb.get("shellcode_blobs") or []),
+                "memory_minidumps": len(fb.get("memory_minidumps") or []),
+                "skipped_dumps": len(fb.get("skipped_dumps") or []),
+            }
+            if fb.get("ok") and fb.get("staged_dumps"):
+                idx_results = index_winre_pe_dumps(args.sha, fb)
+                out["ghidra_dump_indexing"] = idx_results
+                leads_path = Path(str(fb.get("leads_path") or ""))
+                if leads_path.is_file():
+                    _ld = json.loads(leads_path.read_text(encoding="utf-8"))
+                    _ld["ghidra_dump_indexing"] = idx_results
+                    leads_path.write_text(
+                        json.dumps(_ld, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            out["feedback_ingestion"] = {
+                "ok": False, "error": f"{type(exc).__name__}: {exc}",
+            }
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("ok") or out.get("skipped") else 1
 

@@ -106,9 +106,14 @@ def test_a2_winre_runner_harvests_pe_sieve_and_filters_noise_endpoints(tmp_path)
     assert res["ok"] is True
     assert res["pe_sieve_summary"]["modified"] == 9
     assert res["pe_sieve_summary"]["implanted_shc"] == 7
+    # `.shc` is categorised as a shellcode blob, never in staged PE dumps.
     names = [d["relative_path"] for d in res["staged_dumps"]]
-    assert "unpack/3500000.shc" in names
+    assert "unpack/3500000.shc" not in names
     assert all("frida-agent" not in n for n in names)
+    shc_names = [d["relative_path"] for d in res["shellcode_blobs"]]
+    assert "shellcode/3500000.shc" in shc_names
+    assert res["shellcode_blobs"][0]["is_shellcode"] is True
+    assert res["shellcode_blobs"][0]["dump_kind"] == "shellcode"
     c2 = res["leads"]["c2_endpoints"]
     assert "wecan.hasthe.technology" in c2
     assert "192.0.2.123:80" in c2

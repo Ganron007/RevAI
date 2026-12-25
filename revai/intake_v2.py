@@ -33,6 +33,10 @@ sys.path.insert(0, "/opt/scripts")
 from file_type import detect_file_type
 from ghidra_sql_client import get_ghidra_sql_client
 from ida_sql_client import get_ida_sql_client
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
 from v2_lib import (  # noqa: E402
     case_dir,
     malcat_analyze,
@@ -78,24 +82,70 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
-def is_pe_binary(dump_path: Path) -> bool:
-    """True only for a real PE image (MZ + valid e_lfanew PE signature).
+def _winre_max_dump_bytes() -> int:
+    raw = os.environ.get("REVAI_WINRE_MAX_DUMP_MB", "").strip()
+    try:
+        mb = float(raw) if raw else 25.0
+    except ValueError:
+        mb = 25.0
+    if mb <= 0:
+        mb = 25.0
+    return int(mb * 1024 * 1024)
 
-    Memory minidumps (MDMP), raw shellcode `.shc` regions and truncated memory
-    fragments are NOT executables; importing them into Ghidra headless cannot
-    succeed and burns the 600s timeout (observed live on A2 runs).
+
+def _winre_max_pe_dumps() -> int:
+    raw = os.environ.get("REVAI_WINRE_MAX_PE_DUMPS", "").strip()
+    try:
+        val = int(raw) if raw else 8
+    except ValueError:
+        val = 8
+    return max(1, val)
+
+
+def is_pe_binary(dump_path: Path) -> bool:
+    """True only for a plausible PE image (MZ + valid e_lfanew + PE signature).
+
+    Validates optional-header magic (0x10b/0x20b) and section headers within
+    file bounds when those headers are present. Memory minidumps (MDMP), raw
+    shellcode `.shc` regions, truncated fragments and files over
+    REVAI_WINRE_MAX_DUMP_MB are NOT accepted. A tiny header-only synthetic PE
+    (zero optional-header size and zero sections) remains accepted for legacy
+    unit fixtures.
     """
     try:
         p = Path(dump_path)
+        size = p.stat().st_size
+        if size <= 0 or size > _winre_max_dump_bytes():
+            return False
         with p.open("rb") as fh:
             dos = fh.read(64)
             if len(dos) < 64 or dos[:2] != b"MZ":
                 return False
             e_lfanew = int.from_bytes(dos[0x3C:0x40], "little")
-            if e_lfanew <= 0 or e_lfanew > max(64, p.stat().st_size - 4):
+            if e_lfanew <= 0 or e_lfanew > max(64, size - 4):
                 return False
             fh.seek(e_lfanew)
-            return fh.read(4) == b"PE\x00\x00"
+            if fh.read(4) != b"PE\x00\x00":
+                return False
+            fh.seek(e_lfanew + 4)
+            coff = fh.read(20)
+            if len(coff) < 20:
+                return False
+            num_sections = int.from_bytes(coff[2:4], "little")
+            opt_size = int.from_bytes(coff[16:18], "little")
+            opt_off = e_lfanew + 24
+            if opt_size == 0 and num_sections == 0:
+                return True
+            if opt_size < 2 or opt_off + opt_size > size:
+                return False
+            fh.seek(opt_off)
+            magic = int.from_bytes(fh.read(2), "little")
+            if magic not in (0x10B, 0x20B):
+                return False
+            sec_table = opt_off + opt_size
+            if num_sections <= 0 or sec_table + num_sections * 40 > size:
+                return False
+            return True
     except OSError:
         return False
 
@@ -111,6 +161,13 @@ def index_unpacked_dump_with_ghidra(
     dump = Path(dump_path)
     if not dump.is_file():
         return {"ok": False, "reason": "dump_missing", "dump_path": str(dump)}
+    if dump.stat().st_size > _winre_max_dump_bytes():
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": f"dump_too_large:{dump.stat().st_size}",
+            "dump_path": str(dump),
+        }
     if not is_pe_binary(dump):
         return {
             "ok": False,
@@ -236,7 +293,7 @@ def run_doc_triage(sample: Path, sha: str) -> dict:
     ]
     print(f"[intake_v2] doc_triage -> {script.name}", flush=True)
     try:
-        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=180, errors="replace")
+        cp = run_process_group(cmd, timeout=180, capture_output=True, text=True, errors="replace")
     except subprocess.TimeoutExpired:
         stub = {"ok": False, "error": "doc_triage timeout", "sha256": sha}
         out_json.write_text(json.dumps(stub, indent=2) + "\n", encoding="utf-8")
@@ -367,10 +424,24 @@ def import_into_ghidra(
     # Import-only should finish quickly; full analysis may take hours.
     proc_timeout = 1800 if no_analysis else 10800
     with log_path.open("wb") as logf:
-        rc = subprocess.call(
-            cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            timeout=proc_timeout,
-        )
+        try:
+            proc = run_process_group(
+                cmd, timeout=proc_timeout, capture_output=False, text=False,
+                stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            for stale in (gpr, rep, proj_dir / f"{sha}.lock", proj_dir / f"{sha}.lock~"):
+                try:
+                    if stale.is_dir():
+                        shutil.rmtree(stale, ignore_errors=True)
+                    elif stale.exists():
+                        stale.unlink()
+                except OSError:
+                    pass
+            raise RuntimeError(
+                f"analyzeHeadless timed out after {proc_timeout}s; see {log_path}"
+            ) from None
     if rc != 0:
         raise RuntimeError(f"analyzeHeadless failed rc={rc}; see {log_path}")
     if not gpr.exists() and not _ghidra_project_ready(gpr, rep):
@@ -408,8 +479,16 @@ def import_into_ida(sample: Path, sha: str) -> Path | None:
     cmd = ["idasql", "-s", str(sample), "-w", "-q", "SELECT COUNT(*) AS cnt FROM funcs;"]
     print(f"[intake_v2] idasql bootstrap -> {sample.name}", flush=True)
     with log_path.open("wb") as logf:
-        rc = subprocess.call(cmd, stdout=logf, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, timeout=1800)
+        try:
+            proc = run_process_group(
+                cmd, timeout=1800, capture_output=False, text=False,
+                stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            print(f"[intake_v2] idasql bootstrap timed out after 1800s; see {log_path}",
+                  flush=True)
+            return None
     if rc != 0 or not i64.exists():
         tail = log_path.read_text(errors="replace")[-500:]
         print(f"[intake_v2] idasql bootstrap warning: rc={rc}, see {log_path}\n{tail}",
@@ -907,12 +986,26 @@ def main():
     # Fast Malcat triage first: gives us file type, packer hints, .NET bundle
     # detection, import count, and anomalies before we spend time on Ghidra/IDA.
     malcat_profile_path = str(case_dir(sha) / "malcat-triage.json")
-    if Path(malcat_profile_path).exists() and args.resume_after_ghidra:
+    _force_intake_malcat = os.environ.get(
+        "REVAI_INTAKE_MALCAT_TRIAGE", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    if Path(malcat_profile_path).exists() and (
+            args.resume_after_ghidra or not _force_intake_malcat):
         malcat_summary = json.loads(Path(malcat_profile_path).read_text(encoding="utf-8", errors="replace"))
-        print(f"[intake_v2] resume: reusing malcat triage -> {malcat_profile_path}", flush=True)
-    else:
+        print(f"[intake_v2] reusing malcat triage -> {malcat_profile_path}", flush=True)
+    elif _force_intake_malcat:
         malcat_summary = run_malcat_triage(staged, sha)
         malcat_profile_path = str(case_dir(sha) / "malcat-triage.json") if isinstance(malcat_summary, dict) else None
+    else:
+        # R-P1-2: quick_scan runs Malcat deep profile for this same sample, so
+        # the intake triage pass is a redundant ~1-8 s MCP round-trip. Defer
+        # to quick_scan by default; opt in with REVAI_INTAKE_MALCAT_TRIAGE=1.
+        malcat_summary = {
+            "skipped": True,
+            "reason": "deferred_to_quick_scan_malcat_deep",
+        }
+        malcat_profile_path = None
+        print("[intake_v2] malcat triage deferred to quick_scan (deep profile)", flush=True)
     malcat_analysis_id = malcat_summary.get("analysis_id") if isinstance(malcat_summary, dict) else None
 
     # Early mode decision BEFORE Ghidra: large → import-only (-noanalysis);
@@ -949,9 +1042,13 @@ def main():
             flush=True,
         )
     else:
-        gpr = import_into_ghidra(
-            staged, sha, file_type_info=file_type_info, no_analysis=no_analysis,
-        )
+        try:
+            gpr = import_into_ghidra(
+                staged, sha, file_type_info=file_type_info, no_analysis=no_analysis,
+            )
+        except Exception as exc:  # clean failure, never an unhandled traceback
+            print(f"[intake_v2] Ghidra import failed: {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
     print(f"[intake_v2] gpr -> {gpr}", flush=True)
 
     # Local IDA bootstrap: run idasql -w -q to create .i64 + persist.
@@ -966,7 +1063,7 @@ def main():
 
     session_path = write_session(
         sha, staged, gpr, args.project_name, file_type_info,
-        ida_session_id=f"ida-{sha}",
+        ida_session_id=(f"ida-{sha}" if ida_db_path else None),
         ida_db_path=str(ida_db_path) if ida_db_path else None,
         malcat_profile_path=malcat_profile_path,
         malcat_analysis_id=malcat_analysis_id,
@@ -979,7 +1076,7 @@ def main():
     if fmt in ("pe", "dotnet") and not no_analysis:
         cff_session_id = f"ghidra-{fmt}-{sha}"
         try:
-            cff_result = subprocess.run(
+            cff_result = run_process_group(
                 ["python3", "/opt/scripts/cff_detect.py", cff_session_id],
                 check=False, timeout=1200,
             )

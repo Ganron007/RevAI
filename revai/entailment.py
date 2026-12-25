@@ -24,11 +24,13 @@ and never silently passed -- an unverifiable claim must stay visible.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -37,6 +39,70 @@ from citation_syntax import parse_citation_annotations
 
 # Citation field values are parsed by citation_syntax, which tracks balanced
 # delimiters instead of treating punctuation inside query/row locators as syntax.
+
+# Per-path parsed-artifact cache (mtime+size keyed) and a cross-thread/process
+# lock for the claim-entailment checkpoint file.
+_JSON_CACHE_LOCK = threading.Lock()
+_JSON_CACHE: dict[tuple[str, int, int], Any] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _load_json_artifact(path: Path) -> Any:
+    """Parse a JSON artifact once per (path, mtime_ns, size)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    with _JSON_CACHE_LOCK:
+        if key in _JSON_CACHE:
+            return _JSON_CACHE[key]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        data = None
+    with _JSON_CACHE_LOCK:
+        if len(_JSON_CACHE) > 64:
+            _JSON_CACHE.clear()
+        _JSON_CACHE[key] = data
+    return data
+
+
+@contextlib.contextmanager
+def _cache_file_guard(path: Path):
+    """Serialize claim-entailment cache reads/writes across threads and processes."""
+    lock_path = Path(str(path) + ".lock")
+    with _CACHE_LOCK:
+        fd = None
+        deadline = time.monotonic() + 30.0
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            while fd is None:
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    try:
+                        if time.time() - lock_path.stat().st_mtime > 120:
+                            lock_path.unlink(missing_ok=True)
+                            continue
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+                except OSError:
+                    break
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 #: An assertion worth checking: a sentence that claims something about the
 #: sample and carries at least one citation.
@@ -1537,14 +1603,9 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
     wanted = re.sub(r"\s+", " ", (row or "").strip().strip('"').strip("'")).casefold()
     if not wanted:
         return None
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    if not path.is_file():
         return None
-    try:
-        decoded = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        decoded = None
+    decoded = _load_json_artifact(path)
     artifact_provenance = (
         decoded.get("_cadre_provenance")
         if isinstance(decoded, dict) else None
@@ -2048,6 +2109,10 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                     jp, val = ea_res
                     return {"artifact": path.name, "json_path": jp,
                             "excerpt": json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:800]}
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
     normalized_raw = re.sub(r"\s+", " ", raw).casefold()
     if not source_filtered and wanted in normalized_raw:
         at = normalized_raw.find(wanted)
@@ -2324,10 +2389,8 @@ def _ground_citation(citation: dict, root: Path) -> tuple[dict | None, dict]:
     # exist). Ambiguous EAs stay unresolved: the locator names ONE row.
     if _EA_ROW_RE.match(row):
         for path in paths:
-            try:
-                data = json.loads(
-                    path.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, json.JSONDecodeError, TypeError):
+            data = _load_json_artifact(path)
+            if data is None:
                 continue
             hit = _resolve_ea_row(row, data)
             if hit is None:
@@ -2669,10 +2732,8 @@ def _row_index_drift(root: Path, claim_text: str,
         return None
     distinct: dict[str, str] = {}
     for path in artifact_paths:
-        try:
-            decoded = json.loads(path.read_text(encoding="utf-8",
-                                                errors="replace"))
-        except (OSError, json.JSONDecodeError):
+        decoded = _load_json_artifact(path)
+        if decoded is None:
             continue
 
         def _walk(value: Any) -> None:
@@ -2715,7 +2776,8 @@ _FINGERPRINT_SCHEMA = 10
 def check_report_entailment(sha: str, logs_dir: Path | None = None,
                             *, case_root: Path | None = None,
                             semantic_reviewer: Callable[[list[dict]], dict] | None = None,
-                            use_cache: bool = True) -> dict:
+                            use_cache: bool = True,
+                            cached_only: bool = False) -> dict:
     """Check literal source traceability and semantic support for report claims."""
     try:
         from v2_lib import LOGS_DIR
@@ -2849,18 +2911,37 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
         sort_keys=True, separators=(",", ":"),
     ).encode()).hexdigest()
     cache_path = root / "publish" / "claim-entailment.json"
+    resume_cache: dict[str, Any] | None = None
     if use_cache and semantic_reviewer is None and cache_path.is_file():
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if (cached.get("schema_version") == 10
-                    and cached.get("input_fingerprint") == fingerprint
-                    and cached.get("status") in {
-                        "complete", "failed", "no-cited-claims"
-                    }
-                    and not cached.get("review_error")):
+        cached = None
+        with _cache_file_guard(cache_path):
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, AttributeError):
+                cached = None
+        if isinstance(cached, dict) and cached.get("schema_version") == 10 \
+                and cached.get("input_fingerprint") == fingerprint:
+            if cached.get("status") in {
+                "complete", "failed", "no-cited-claims", "verification-error"
+            }:
                 return cached
-        except (OSError, json.JSONDecodeError, AttributeError):
-            pass
+            if cached.get("status") == "in_progress":
+                resume_cache = cached
+    if cached_only:
+        # UI/quality reads must never start an LLM claim review. Only a
+        # fingerprint-valid terminal cache may answer; otherwise report that no
+        # cached result exists (ok=True/applicable=False so a GET cannot turn
+        # a missing cache into a false red or a synchronous LLM call).
+        return {
+            "schema_version": 10,
+            "ok": True,
+            "applicable": False,
+            "status": "not-cached",
+            "reason": "cached-only quality read: no fingerprint-valid claim-entailment cache",
+            "review_error": None,
+            "violations": [],
+            "violations_total": 0,
+        }
 
     evidence = _case_evidence_text(root)
     results: list[dict] = []
@@ -3044,6 +3125,32 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
     review_error = None
     failed_batches: list[int] = []
     last_batch_error = ""
+    review_attempts: list[dict] = []
+    batch_total = (len(pending) + 11) // 12
+    resume_batch_offset = 0
+    completed_claim_ids: set[str] = set()
+    if resume_cache is not None:
+        try:
+            prior_results = resume_cache.get("results_so_far")
+            if isinstance(prior_results, list):
+                results = list(prior_results)
+            prior_attempts = resume_cache.get("review_attempts")
+            if isinstance(prior_attempts, list):
+                review_attempts = list(prior_attempts)
+            prior_failed = resume_cache.get("failed_batches")
+            if isinstance(prior_failed, list):
+                failed_batches = [int(x) for x in prior_failed if str(x).isdigit()]
+            last_batch_error = str(resume_cache.get("last_batch_error") or "")
+            done_ids = {str(x) for x in (resume_cache.get("completed_claim_ids") or [])}
+            completed_claim_ids = set(done_ids)
+            pending = [item for item in pending if str(item["id"]) not in done_ids]
+            progress = resume_cache.get("review_progress") or {}
+            resume_batch_offset = int(progress.get("completed_batches") or 0)
+            batch_total = int(progress.get("total_batches") or batch_total)
+        except Exception:  # malformed resume cache: recompute cleanly
+            resume_batch_offset = 0
+            completed_claim_ids = set()
+            batch_total = (len(pending) + 11) // 12
     # RC-09: one batch used to have NO overall budget (3 attempts x 600 s of
     # llm_judge), so a stalled batch could consume ~30 minutes of the audit
     # stage. The batch now carries its own wall-clock budget; llm_judge
@@ -3053,28 +3160,54 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
             "REVAI_REVIEW_BATCH_BUDGET_S", "300") or "300"))
     except (TypeError, ValueError):
         batch_budget_s = 300
-    if semantic_reviewer is None:
-        reviewer = lambda batch: _semantic_review_batch(
-            batch, review_context=analysis_identity,
-            methodology_block=review_methodology, budget_s=batch_budget_s)
-    else:
-        reviewer = semantic_reviewer
-    review_attempts: list[dict] = []
-    batch_total = (len(pending) + 11) // 12
+    try:
+        entailment_deadline_s = max(1.0, float(os.environ.get(
+            "REVAI_ENTAILMENT_DEADLINE_S", "900") or "900"))
+    except (TypeError, ValueError):
+        entailment_deadline_s = 900.0
+    global_deadline = time.monotonic() + entailment_deadline_s
+    deadline_exhausted = False
+
+    def _remaining_s() -> float:
+        return max(0.0, global_deadline - time.monotonic())
+
+    def _invoke_reviewer(batch: list[dict], budget_s: float) -> dict:
+        if semantic_reviewer is None:
+            return _semantic_review_batch(
+                batch, review_context=analysis_identity,
+                methodology_block=review_methodology, budget_s=int(budget_s))
+        return semantic_reviewer(batch)
+
     for offset in range(0, len(pending), 12):
+        remaining_s = _remaining_s()
+        if remaining_s <= 0:
+            deadline_exhausted = True
+            for item in pending[offset:]:
+                for reference in item["references"]:
+                    results.append({
+                        "report": reference["report"],
+                        "claim": reference["claim"][:240],
+                        "status": "not-reviewed",
+                        "reason": (
+                            f"entailment global deadline exceeded "
+                            f"(REVAI_ENTAILMENT_DEADLINE_S="
+                            f"{entailment_deadline_s:g})"),
+                    })
+            break
         batch = pending[offset:offset + 12]
-        batch_index = offset // 12 + 1
+        batch_index = resume_batch_offset + offset // 12 + 1
+        effective_budget_s = min(batch_budget_s, max(1, int(remaining_s)))
         started = time.monotonic()
         print(f"[report_entailment] batch={batch_index}/{batch_total} "
-              f"claims={len(batch)} started (budget {batch_budget_s}s)",
+              f"claims={len(batch)} started (budget {effective_budget_s}s)",
               file=sys.stderr, flush=True)
         response: dict = {}
         try:
-            response = reviewer(batch)
+            response = _invoke_reviewer(batch, effective_budget_s)
             elapsed_probe = time.monotonic() - started
-            if batch_budget_s and elapsed_probe > batch_budget_s:
+            if effective_budget_s and elapsed_probe > effective_budget_s:
                 raise TimeoutError(
-                    f"claim-review batch exceeded its {batch_budget_s}s "
+                    f"claim-review batch exceeded its {effective_budget_s}s "
                     f"wall-clock budget ({elapsed_probe:.0f}s)")
             raw_reviews = response.get("reviews") if isinstance(response, dict) else None
             if not isinstance(raw_reviews, list):
@@ -3176,10 +3309,12 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
             # violation, with a per-claim reason), instead of the batch
             # failing whole and discarding every valid decision with it.
             missing_ids = expected_ids - set(review_by_id)
-            if missing_ids and semantic_reviewer is None and 0 < len(missing_ids) <= 4:
+            if (missing_ids and semantic_reviewer is None
+                    and 0 < len(missing_ids) <= 4 and _remaining_s() > 0):
                 retry_batch = [item for item in batch if item["id"] in missing_ids]
+                retry_budget_s = min(batch_budget_s, max(1, int(_remaining_s())))
                 try:
-                    retry_resp = reviewer(retry_batch)
+                    retry_resp = _invoke_reviewer(retry_batch, retry_budget_s)
                     for raw_row in (retry_resp.get("reviews") or []) if isinstance(retry_resp, dict) else []:
                         if (isinstance(raw_row, dict)
                                 and set(raw_row) == {"id", "verdict", "evidence_ids"}
@@ -3331,6 +3466,7 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                       if evidence_id in evidence_by_id],
                 })
 
+        completed_claim_ids.update(str(item["id"]) for item in batch)
         remaining = pending[offset + len(batch):]
         if use_cache and semantic_reviewer is None:
             try:
@@ -3344,11 +3480,16 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                                         "total_batches": batch_total,
                                         "completed_claims": sum(
                                             len(item["references"]) for item in pending[:offset + len(batch)])},
+                    "completed_claim_ids": sorted(completed_claim_ids),
+                    "results_so_far": results,
+                    "failed_batches": failed_batches,
+                    "last_batch_error": last_batch_error,
                     "review_attempts": review_attempts, "review_error": None,
                 }
                 temporary_path = cache_path.with_name(cache_path.name + ".tmp")
-                temporary_path.write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
-                temporary_path.replace(cache_path)
+                with _cache_file_guard(cache_path):
+                    temporary_path.write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
+                    temporary_path.replace(cache_path)
             except OSError:
                 pass
         print(f"[report_entailment] batch={batch_index}/{batch_total} "
@@ -3364,6 +3505,11 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
             f"{len(failed_batches)} of {batch_total} claim-review batches "
             f"failed; {not_reviewed} claim(s) not-reviewed "
             f"(last error: {last_batch_error})")
+    if deadline_exhausted:
+        deadline_msg = (
+            f"entailment global wall-clock budget deadline exceeded after "
+            f"{entailment_deadline_s:g}s; remaining claims marked not-reviewed")
+        review_error = f"{review_error}; {deadline_msg}" if review_error else deadline_msg
     for rel in missing_expected_reports:
         results.append({
             "report": Path(rel).name,
@@ -3448,8 +3594,9 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             temporary_path = cache_path.with_name(cache_path.name + ".tmp")
-            temporary_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-            temporary_path.replace(cache_path)
+            with _cache_file_guard(cache_path):
+                temporary_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                temporary_path.replace(cache_path)
         except OSError:
             pass
     return result

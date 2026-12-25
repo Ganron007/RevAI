@@ -36,6 +36,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 DEFAULT_WALL_BUDGET = 60
 DEFAULT_EMU_SECONDS = 6
 MAX_EXECUTED_ADDRS = 4000
@@ -370,7 +375,7 @@ def run_unpack_pass(sample_path: str, out_dir: str,
         sample_path, str(wall_budget), str(emu_seconds),
     ]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=hard_timeout)
+        proc = run_process_group(argv, timeout=hard_timeout, capture_output=True, text=True)
         if proc.returncode != 0:
             return {"ok": False, "error": f"unpack subprocess rc={proc.returncode}: {proc.stderr[-300:]}"}
         data = json.loads(proc.stdout.strip().splitlines()[-1])

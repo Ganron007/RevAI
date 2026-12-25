@@ -17,6 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, "/opt/scripts")
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group  # noqa: E402
 from ioc_confidence import annotate as annotate_ioc_confidence  # noqa: E402
 from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
@@ -282,7 +286,10 @@ def distinctive_strings(strings: list[str], limit: int = 12) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for s in strings:
-        if s in seen or is_generic_rule_string(s):
+        if not isinstance(s, str):
+            continue
+        s = s.strip()
+        if len(s) < 8 or s in seen or is_generic_rule_string(s):
             continue
         seen.add(s)
         out.append(s)
@@ -308,9 +315,14 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
     is_benign = severity == "informational"
     chosen = distinctive_strings(strings)
     degraded = False
-    if not chosen and not imphash:
-        # No distinctive strings and no imphash: do NOT stuff generic/garbage
-        # strings into a rule condition; emit an honest low-confidence stub.
+    # Medium confidence requires >=2 distinctive strings OR an exact imphash
+    # fingerprint. A lone string is never given a 1-of-1 PE-wide condition
+    # (that matches every PE containing one common token); with an imphash the
+    # rule keeps only the exact fingerprint branch.
+    if len(chosen) < 2 and not imphash:
+        # A lone string is never given a 1-of-1 PE-wide condition (that matches
+        # every PE containing one common token). With an exact imphash the
+        # rule keeps the string branch alongside the strong fingerprint.
         chosen = []
         degraded = True
     is_elf = False
@@ -342,6 +354,7 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
         f'        revai_engine = "{_yara_string_literal(_prov["engine"])}"',
         f'        severity = "{severity}"',
         '        confidence = "low"' if (degraded or is_benign) else '        confidence = "medium"',
+        '        quality = "stub"' if degraded else '        quality = "detection"',
     ]
     if chosen:
         lines.append("    strings:")
@@ -359,7 +372,9 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
     if imphash:
         conds.append(f'pe.imphash() == "{imphash}"')
     if not conds:
-        conds.append("uint16(0) == 0x5A4D or uint32(0) == 0x464C457F")
+        # Impossible stub condition: must never match every PE/ELF. A degraded
+        # rule with no distinctive strings and no imphash is metadata only.
+        conds.append("uint16(0) == 0x5A4D and uint32(0) == 0x464C457F")
     lines += [
         "    condition:",
         "        " + " or ".join(conds),
@@ -382,7 +397,37 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
     # manifests, and the published reports).
     url_re = re.compile(r"(?:https?|ftp)://[^\s\x00-\x1f\x7f\"']+", re.IGNORECASE)
     file_re = re.compile(r"\b[\w.-]+\.(?:exe|dll|scr|bat|cmd|ps1|vbs|js|tmp|dat)\b", re.IGNORECASE)
-    reg_re = re.compile(r"\bHK(?:LM|CU|CR|U)\\[A-Za-z0-9_\\ .-]+", re.IGNORECASE)
+    # Atomic registry path: ends where the next complete hive path begins and
+    # captures space-bearing segments only when another separator follows.
+    _rk_root = r"(?:HKEY_[A-Z_]+|HKLM|HKCU|HKCR|HKU)"
+    reg_re = re.compile(
+        r"(?i)\b(?:" + _rk_root + r")"
+        r"(?:\\[A-Za-z0-9_.\\-]+"
+        r"(?:[ \t]+(?!" + _rk_root + r"\\)[A-Za-z0-9_.-]+(?=\s*\\))*)+"
+    )
+    _private_v4 = re.compile(
+        r"^(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.|22[4-9]\.|23\d\.|24\d\.|25[0-5]\.)"
+    )
+
+    def _valid_ipv4_ioc(m: str) -> bool:
+        parts = m.split(".")
+        if len(parts) != 4:
+            return False
+        try:
+            nums = [int(p) for p in parts]
+        except ValueError:
+            return False
+        if not all(0 <= n <= 255 for n in nums):
+            return False
+        if _private_v4.match(m):
+            return False
+        # Manifest/PE version quads (e.g. 6.0.0.0, 1.0.0.0, 5.1.0.0) and
+        # clearly version-like sequences (1.2.3.4).
+        if nums[0] == 0 or (nums[2] == 0 and nums[3] == 0 and nums[0] <= 12):
+            return False
+        if len(set(nums)) == 4 and nums == sorted(nums) and max(nums) <= 20:
+            return False
+        return True
     mutex_re = re.compile(r"\b(?:Global\\|Local\\)?[A-Za-z0-9_]{8,64}(?:Mutex|_mutex|msi|shell)\b", re.IGNORECASE)
 
     text_pool: list[str] = []
@@ -428,18 +473,8 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                 continue
             if _loopback_re.match(m):
                 continue
-            if validate_ipv4:
-                _parts = m.split(".")
-                if len(_parts) != 4:
-                    continue
-                try:
-                    _nums = [int(p) for p in _parts]
-                except ValueError:
-                    continue
-                if not all(0 <= n <= 255 for n in _nums):
-                    continue
-                if _nums[0] == 0 or (_nums[1] == 0 and _nums[2] == 0 and _nums[3] == 0 and _nums[0] <= 12):
-                    continue
+            if validate_ipv4 and not _valid_ipv4_ioc(m):
+                continue
             low = m.lower()
             if exclude_os_dlls and low in _GENERIC_OS_DLLS:
                 continue
@@ -520,7 +555,8 @@ def build_sigma_rule(family: str, sha256: str, strings: list[str],
     ][:3]
     selection = []
     for s in distinctive:
-        esc = s.replace("\\", "\\\\").replace('"', '\\"')[:80]
+        esc = (s.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("*", "\\*").replace("?", "\\?"))[:80]
         selection.append(f'            CommandLine|contains: "*{esc}*"')
     if not selection:
         selection.append(f'            Hashes|contains: "{sha256}"')
@@ -551,7 +587,7 @@ def run_yargen(sample_path: Path, family: str) -> dict:
     """Optional yarGen bootstrap when binary is staged alone."""
     out: dict = {"yargen_ok": False}
     try:
-        subprocess.run(["which", YARGEN_BIN], check=True, capture_output=True)
+        run_process_group(["which", YARGEN_BIN], timeout=30, check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError):
         out["error"] = "yarGen not installed"
         return out
@@ -566,7 +602,7 @@ def run_yargen(sample_path: Path, family: str) -> dict:
             shutil.copy2(sample_path, link)
         yar_out = Path(td) / "yargen.yar"
         cmd = [YARGEN_BIN, "-m", str(mal_dir), "-o", str(yar_out), "-a", family[:32]]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        proc = run_process_group(cmd, timeout=300, capture_output=True, text=True)
         out["yargen_ok"] = proc.returncode == 0 and yar_out.is_file()
         if yar_out.is_file():
             out["rule_excerpt"] = yar_out.read_text()[:2000]
@@ -670,14 +706,27 @@ def main():
             iocs["revai_tools"] = {"error": str(rt.get("error")), "source": "revai_tools_iocs"}
     except Exception as e:
         iocs["revai_tools"] = {"error": str(e), "source": "revai_tools_iocs"}
-    # Gap #14a: deterministic per-IOC confidence tiers (additive; the per-type
-    # lists above are unchanged so existing consumers keep working).
-    iocs["confidence"] = annotate_ioc_confidence(iocs)
+    # Gap #14a: deterministic per-IOC confidence tiers are additive annotation,
+    # never overwriting the numeric verdict confidence scalar in `confidence`.
+    iocs["confidence_annotation"] = annotate_ioc_confidence(iocs)
     iocs = stamp_case_artifact(iocs, args.sha256, "iocs.json")
     ioc_path.write_text(json.dumps(iocs, indent=2))
 
     valid, vmsg = yara_rule_validate(yar_path)
     fp = goodware_fp_scan(yar_path)
+    fp_count = int((fp or {}).get("fp_count") or 0)
+    if fp_count > 0:
+        # A rule matching staged goodware is downgraded, never left high.
+        try:
+            _txt = yar_path.read_text(encoding="utf-8", errors="replace")
+            _txt = re.sub(r'severity = "(?:high|medium)"',
+                          'severity = "low"', _txt)
+            _txt = re.sub(r'confidence = "(?:medium|high)"',
+                          'confidence = "low"', _txt)
+            yar_path.write_text(_txt, encoding="utf-8")
+            valid, vmsg = yara_rule_validate(yar_path)
+        except Exception:
+            pass
 
     meta = {
         "sha256": args.sha256,
@@ -692,6 +741,8 @@ def main():
         "yara_valid": valid,
         "yara_check": vmsg,
         "goodware_fp": fp,
+        "fp_count": fp_count,
+        "fp_risk": fp_count > 0,
         "yargen": yargen_meta,
         "revai": True,
         "provenance": revai_provenance(),

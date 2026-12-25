@@ -31,6 +31,11 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+if __package__ and __package__.startswith("revai"):
+    from revai.core.process_util import run_process_group
+else:
+    from core.process_util import run_process_group
+
 # Imported at module level, not lazily: `run_packer_scan` was referenced in the
 # packed-stub acceptance path (line ~4113) without ever being imported here, so
 # the call raised NameError and the surrounding `except Exception` swallowed it.
@@ -2240,19 +2245,50 @@ def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
     rules = high_signal_yara_matches(yara)
     if not rules:
         return verdict
-    # Prefer CADRE_* and explicit malware-family tokens
-    strong = [
-        r for r in rules
-        if r.upper().startswith("CADRE_")
-        or any(h in r.lower() for h in _YARA_FAMILY_HINTS)
-    ]
-    if not strong:
-        strong = rules  # any non-noise rule still blocks clean
+    # Inspect rule metadata (severity / family / FP-risk) rather than treating
+    # every CADRE_* pattern as a family rule. Family hint = explicit malware
+    # family token in the rule name, or a meaningful metadata `family`.
+    meta_by_rule: dict[str, dict] = {}
+    for h in (yara.get("matches") or yara.get("hits") or []):
+        if not isinstance(h, dict):
+            continue
+        nm = str(h.get("rule") or h.get("name") or "").strip()
+        if not nm:
+            continue
+        meta = h.get("meta") if isinstance(h.get("meta"), dict) else {}
+        sev = str(h.get("severity") or meta.get("severity") or "").strip().lower()
+        fam = str(h.get("family") or meta.get("family") or "").strip().lower()
+        conf = str(h.get("confidence") or meta.get("confidence") or "").strip().lower()
+        fp_risk = bool(h.get("fp_risk") or meta.get("fp_risk") or
+                       h.get("false_positive") or meta.get("false_positive"))
+        meta_by_rule[nm] = {"severity": sev, "family": fam,
+                            "confidence": conf, "fp_risk": fp_risk}
+
+    def _is_family(r: str) -> bool:
+        meta = meta_by_rule.get(r, {})
+        if meta.get("fp_risk") or meta.get("confidence") == "low":
+            return False
+        if meta.get("family") and meta["family"] not in {
+                "unknown", "generic", "none", "auto"}:
+            return True
+        return any(h in r.lower() for h in _YARA_FAMILY_HINTS)
+
+    def _is_generic_cadre(r: str) -> bool:
+        return r.upper().startswith("CADRE_") and not _is_family(r)
+
+    family_rules = [r for r in rules if _is_family(r)]
+    # Generic CADRE auto-rules still block clean, but only as suspicious.
+    strong = family_rules or [r for r in rules if not _is_generic_cadre(r)] or rules
     v_label = (verdict.get("verdict") or "").strip().lower()
     benignish = any(x in v_label for x in ("benign", "clean", "legitimate"))
     if not benignish:
         verdict["yara_family_hits"] = strong
         return verdict
+    # Malicious is allowed ONLY for an explicit family rule carrying high
+    # severity metadata. A bare `rat` name / CADRE pattern gives suspicious.
+    high_severity_family = any(
+        meta_by_rule.get(r, {}).get("severity") == "high" for r in family_rules
+    )
     hold = dict(verdict.get("accuracy_hold") or {})
     hold["yara_family_block"] = True
     hold["yara_rules"] = strong[:12]
@@ -2260,10 +2296,13 @@ def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
     hold["original_score"] = verdict.get("score")
     verdict["accuracy_hold"] = hold
     verdict["yara_family_hits"] = strong
-    verdict["verdict"] = "malicious" if any(
-        r.upper().startswith("CADRE_") or "rat" in r.lower() or "stealer" in r.lower()
-        for r in strong
-    ) else "suspicious"
+    verdict["yara_family_override"] = {
+        "rules": strong[:12],
+        "family_rules": family_rules[:12],
+        "high_severity_family": high_severity_family,
+        "verdict": "malicious" if high_severity_family else "suspicious",
+    }
+    verdict["verdict"] = "malicious" if high_severity_family else "suspicious"
     try:
         score = float(verdict.get("score") or 0)
     except (TypeError, ValueError):
@@ -2271,7 +2310,8 @@ def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
     verdict["score"] = max(score, 70.0) if "malicious" in verdict["verdict"] else max(score, 50.0)
     if verdict.get("confidence") is not None:
         try:
-            verdict["confidence"] = max(int(verdict.get("confidence") or 0), 60)
+            verdict["confidence"] = max(int(verdict.get("confidence") or 0),
+                                        60 if "malicious" in verdict["verdict"] else 45)
         except (TypeError, ValueError):
             pass
     verdict["agreement"] = verdict.get("agreement") or "yara_family_override"
@@ -4410,18 +4450,44 @@ def dynamic_pack_counts(pack: dict | None) -> dict:
     }
 
 
+_UNPACK_ANALYSIS_CACHE: dict[tuple[str, int, int, int], dict] = {}
+_UNPACK_ANALYSIS_LOCK = threading.Lock()
+
+
 def analyze_unpack_artifact(path: str | Path, *, capa_timeout: int = 420) -> dict:
     """Deterministic static pass over a debugger unpack artifact.
 
     pefile parse first (machine/imports); capa attempted when binary + rule /
     signature dirs exist. Fail-open: never raises, never gates. Used only as
-    corroborating evidence for the agentic-dbg dump.
+    corroborating evidence for the agentic-dbg dump. Results are cached by
+    (resolved path, mtime_ns, size, timeout) so publishers/deep dive/what-we-
+    don't-know do not re-run the 420s capa subprocess on the same file.
     """
     out: dict = {"ok": False, "path": str(path)}
     p = Path(path)
     if not p.is_file():
         out["error"] = "artifact missing"
         return out
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size),
+                     int(capa_timeout))
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _UNPACK_ANALYSIS_LOCK:
+            cached = _UNPACK_ANALYSIS_CACHE.get(cache_key)
+        if isinstance(cached, dict):
+            return dict(cached)
+
+    def _store() -> dict:
+        if cache_key is not None:
+            with _UNPACK_ANALYSIS_LOCK:
+                if len(_UNPACK_ANALYSIS_CACHE) > 32:
+                    _UNPACK_ANALYSIS_CACHE.clear()
+                _UNPACK_ANALYSIS_CACHE[cache_key] = dict(out)
+        return out
+
     try:
         import pefile  # installed on the analysis VM; fail-open elsewhere
         pe = pefile.PE(str(p), fast_load=True)
@@ -4436,7 +4502,7 @@ def analyze_unpack_artifact(path: str | Path, *, capa_timeout: int = 420) -> dic
     except Exception as e:
         out["parses"] = False
         out["error"] = f"pefile: {e}"[:200]
-        return out
+        return _store()
 
     out["ok"] = True
     rules_dir = Path(os.environ.get("REVAI_CAPA_RULES", "/opt/capa-rules"))
@@ -4444,7 +4510,7 @@ def analyze_unpack_artifact(path: str | Path, *, capa_timeout: int = 420) -> dic
     capa = shutil.which("capa")
     if not capa:
         out["capa"] = {"ok": False, "error": "capa not on PATH"}
-        return out
+        return _store()
     # JSON mode: fixed keys are the matched capability rules (table parsing of
     # the quick view misleadingly returns header/tactic rows).
     cmd = [capa, "-j"]
@@ -4454,10 +4520,10 @@ def analyze_unpack_artifact(path: str | Path, *, capa_timeout: int = 420) -> dic
         cmd += ["-s", str(sig_dir)]
     cmd.append(str(p))
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=capa_timeout)
+        r = run_process_group(cmd, timeout=capa_timeout, capture_output=True, text=True)
     except Exception as e:
         out["capa"] = {"ok": False, "error": str(e)[:200]}
-        return out
+        return _store()
     caps: list[str] = []
     try:
         data = json.loads(r.stdout or "{}")
@@ -4467,10 +4533,35 @@ def analyze_unpack_artifact(path: str | Path, *, capa_timeout: int = 420) -> dic
     except Exception as e:
         out["capa"] = {"ok": False, "error": f"capa json: {e}"[:200],
                        "stderr": (r.stderr or "")[:200]}
-        return out
+        return _store()
     out["capa"] = {"ok": r.returncode == 0, "rules": len(caps),
                    "capabilities": caps[:25], "stderr": (r.stderr or "")[:200]}
-    return out
+    return _store()
+
+
+def _unpack_analysis_for_pack(art: dict, pack: dict) -> dict:
+    """Per-pack cache of analyze_unpack_artifact keyed by path+mtime+size."""
+    path = str((art or {}).get("path") or "")
+    if not path:
+        return {}
+    key = None
+    try:
+        st = Path(path).stat()
+        key = (path, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        key = (path, 0, 0)
+    cache = None
+    if isinstance(pack, dict):
+        cache = pack.setdefault("_unpack_analysis_cache", {})
+    if isinstance(cache, dict) and key in cache:
+        return cache[key]
+    try:
+        analysis = analyze_unpack_artifact(path)
+    except Exception as e:  # pragma: no cover
+        analysis = {"ok": False, "error": str(e)[:150]}
+    if isinstance(cache, dict):
+        cache[key] = analysis
+    return analysis
 
 
 def winre_dynamic_status(sha: str, mode: str | None = None) -> dict:
@@ -4695,10 +4786,7 @@ def format_flare_dynamic_evidence(pack: dict | None, *,
             lines.append(f"- **rebuild hint**: {art.get('rebuild_hint')} "
                          + _dynamic_citation("agentic-dbg artifact metadata", "rebuild_hint"))
         if art.get("path"):
-            try:
-                analysis = analyze_unpack_artifact(art["path"])
-            except Exception as e:  # pragma: no cover
-                analysis = {"ok": False, "error": str(e)[:150]}
+            analysis = _unpack_analysis_for_pack(art, pack)
             if analysis.get("parses"):
                 lines.append(
                     f"- **static re-analysis**: parses=true machine={analysis.get('machine')} "
@@ -5015,7 +5103,10 @@ def format_ioc_confidence_block(iocs: dict, limit: int = 40) -> str:
     Pure formatter: takes the `confidence` block written into iocs.json by
     yara_gen and returns markdown (empty string when there is nothing to show).
     """
-    block = (iocs or {}).get("confidence") or {}
+    block = ((iocs or {}).get("confidence_annotation")
+             or (iocs or {}).get("confidence") or {})
+    if not isinstance(block, dict):
+        return ""
     items = block.get("items") or []
     if not items:
         return ""
@@ -5239,7 +5330,7 @@ def format_dynamic_analysis_section(pack: dict | None, *,
                     f"- **{field.replace('_', ' ')}**: {art.get(field)} "
                     + _dynamic_citation("agentic-dbg artifact metadata", field)
                 )
-        analysis = analyze_unpack_artifact(art["path"]) if art.get("path") else {}
+        analysis = _unpack_analysis_for_pack(art, pack) if art.get("path") else {}
         if analysis.get("parses"):
             lines.append(f"- **static re-analysis**: parses=true machine={analysis.get('machine')} "
                          f"imports={analysis.get('imports')} "

@@ -20,6 +20,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from revai.core.process_util import run_process_group
+except ImportError:
+    from core.process_util import run_process_group
+
 CFF_DEFLATTEN_PY = os.environ.get(
     "CFF_DEFLATTEN_PY", "/opt/revai/cff-deflatten/cff_deflatten.py"
 )
@@ -41,9 +46,9 @@ def _clip(text: str | None, limit: int = _STDERR_CLIP) -> str:
 def _can_import(module: str) -> bool:
     """True when `module` imports under this interpreter. Never raises."""
     try:
-        proc = subprocess.run(
+        proc = run_process_group(
             [sys.executable, "-c", f"import {module}"],
-            capture_output=True, text=True, timeout=60)
+            timeout=60, capture_output=True, text=True)
         return proc.returncode == 0
     except Exception:
         return False
@@ -232,9 +237,9 @@ class DeobfuscatorPass:
             return {"error": f"sample not found: {self.sample_path}",
                     "unavailable": "missing_sample"}
         try:
-            proc = subprocess.run(
+            proc = run_process_group(
                 [sys.executable, CFF_DEFLATTEN_PY, "--input", self.sample_path, "--json"],
-                capture_output=True, text=True, timeout=timeout,
+                timeout=timeout, capture_output=True, text=True,
             )
             if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
                 return json.loads(proc.stdout)
@@ -320,9 +325,9 @@ r = iza.invoke_z3_or_angr(
 print(json.dumps(r, default=str))
 '''
         try:
-            proc = subprocess.run(
+            proc = run_process_group(
                 [sys.executable, "-c", inline],
-                capture_output=True, text=True, timeout=timeout + 30,
+                timeout=timeout + 30, capture_output=True, text=True,
             )
             last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
             if last.startswith("{"):
