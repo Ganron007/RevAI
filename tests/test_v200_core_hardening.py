@@ -909,7 +909,9 @@ def test_yara_family_gate_severity_and_generic_cadre():
     assert out_high["verdict"] == "malicious"
     generic = {"matches": [{"rule": "CADRE_v2_unknown_abc", "meta": {}}]}
     out_generic = ep.apply_yara_family_verdict_gate(dict(verdict), generic)
-    assert out_generic["verdict"] == "suspicious"
+    # v3.0.0 Blocker 1: bare CADRE_v2_* lacking explicit family metadata,
+    # family tag, or high severity must NOT override a benign verdict.
+    assert out_generic["verdict"] == "benign"
 
 
 # --------------------------------------------------------------- R-P1-9

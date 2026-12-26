@@ -198,6 +198,12 @@ _GENERIC_MARKERS = (
     "ecs.office.com", "g.live.com", "clients.config.office.net",
     "slscr.update.microsoft.com", "tzres.dll", "winsock2\\parameters",
     "xx.cpp", "libgcj_s.dll", "this program must be run under win32",
+    "afxwin1.inl", "afxwin2.inl", "afxwin.h", "appcore.cpp", "notepad.cpp",
+    "xxtype.cpp", 'version="6.0.0.0"', "ftp://%s:%s@%s",
+    "schemas.microsoft.com", "www.w3.org", "whale_update.pdb",
+)
+_GENERIC_SOURCE_SUFFIXES = (
+    ".inl", ".cpp", ".hpp", ".cxx", ".pdb", ".obj", ".lib",
 )
 
 _GENERIC_OS_DLLS = {
@@ -270,6 +276,10 @@ def is_generic_rule_string(s: str) -> bool:
         return True
     if _is_packed_garbage(s):
         return True
+    if "://" in t and "%s" in t.split("://", 1)[-1].split("/", 1)[0]:
+        return True
+    if t.endswith(_GENERIC_SOURCE_SUFFIXES):
+        return True
     return any(m in t for m in _GENERIC_MARKERS)
 
 
@@ -305,26 +315,97 @@ def _yara_string_literal(value: object) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def collect_verified_decoded_payload(
+    case_path: Path, sample_path: Path | None = None
+) -> tuple[list[str], str | None]:
+    """Extract strings and optional overlay hex signature from verified_decodings.json.
+
+    When a static decoder verification succeeded (e.g. XOR-0xC5 post-cert PE
+    overlay), rule generation MUST prefer the decoded payload's indicators
+    over the trojanized host binary's legitimate vendor/MFC strings.
+    """
+    vd_doc = None
+    for cand in (
+        case_path / "verified_decodings.json",
+        case_path / "decoder_verify" / "verified_decodings.json",
+    ):
+        if cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict) and raw.get("verified") is True:
+                    vd_doc = raw
+                    break
+            except Exception:
+                continue
+    if not vd_doc:
+        return [], None
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add_s(val: object) -> None:
+        s = str(val or "").strip()
+        if 8 <= len(s) <= 128 and s.isprintable() and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    for item in vd_doc.get("decoded_outputs") or []:
+        _add_s(item)
+
+    overlay_hex_sig: str | None = None
+    src_va = str(vd_doc.get("source_va") or "")
+    alg = str(vd_doc.get("algorithm") or "").lower()
+    key_hex = str(vd_doc.get("key_hex") or "").strip()
+    if sample_path and sample_path.is_file() and src_va.startswith("overlay+"):
+        try:
+            off = int(src_va.split("+", 1)[1], 16)
+            data = sample_path.read_bytes()
+            if 0 <= off < len(data):
+                raw_slice = data[off:off + 256 * 1024]
+                if len(raw_slice) >= 16:
+                    overlay_hex_sig = " ".join(f"{b:02X}" for b in raw_slice[:16])
+                if alg == "xor" and key_hex:
+                    key = bytes.fromhex(key_hex)
+                    if key:
+                        decoded = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw_slice))
+                        for m in re.findall(rb"[\x20-\x7e]{8,120}", decoded):
+                            _add_s(m.decode("ascii", "ignore"))
+        except Exception:
+            pass
+    return out[:24], overlay_hex_sig
+
+
 def build_yara_rule(family: str, sha256: str, strings: list[str],
                     imphash: str | None = None,
                     sample_path: Path | None = None,
-                    verdict_label: str | None = None) -> str:
+                    verdict_label: str | None = None,
+                    payload_strings: list[str] | None = None,
+                    overlay_hex: str | None = None) -> str:
     name = f"CADRE_v2_{slugify(family)}_{sha256[:12]}"
     _prov = revai_provenance()
     severity = _rule_severity_for_verdict(verdict_label)
     is_benign = severity == "informational"
-    chosen = distinctive_strings(strings)
-    degraded = False
-    # Medium confidence requires >=2 distinctive strings OR an exact imphash
-    # fingerprint. A lone string is never given a 1-of-1 PE-wide condition
-    # (that matches every PE containing one common token); with an imphash the
-    # rule keeps only the exact fingerprint branch.
-    if len(chosen) < 2 and not imphash:
-        # A lone string is never given a 1-of-1 PE-wide condition (that matches
-        # every PE containing one common token). With an exact imphash the
-        # rule keeps the string branch alongside the strong fingerprint.
-        chosen = []
+    if is_benign:
+        chosen: list[str] = []
         degraded = True
+        use_imphash = None
+        use_overlay_hex = None
+    else:
+        use_imphash = imphash
+        use_overlay_hex = overlay_hex
+        # When a verified decoded payload exists, prefer its distinctive
+        # strings exclusively over the trojanized host's vendor/MFC strings.
+        if payload_strings is not None:
+            payload_chosen = distinctive_strings(payload_strings)
+            chosen = payload_chosen if len(payload_chosen) >= 2 or overlay_hex else distinctive_strings(strings)
+        else:
+            chosen = distinctive_strings(strings)
+        degraded = False
+        # Medium confidence requires >=2 distinctive strings OR an exact imphash
+        # OR a verified decoded overlay hex signature.
+        if len(chosen) < 2 and not use_imphash and not use_overlay_hex:
+            chosen = []
+            degraded = True
     is_elf = False
     if sample_path is not None and sample_path.is_file():
         try:
@@ -335,7 +416,7 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
     lines = [
         f"// yara_gen_v2.py — {datetime.now(timezone.utc).isoformat()}",
     ]
-    if imphash:
+    if use_imphash:
         # yara-x validates pe.imphash() only with the module imported (verified 2026-08-09)
         lines.append('import "pe"')
     desc = f"RevAI v2 auto rule for {family}"
@@ -354,27 +435,36 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
         f'        revai_engine = "{_yara_string_literal(_prov["engine"])}"',
         f'        severity = "{severity}"',
         '        confidence = "low"' if (degraded or is_benign) else '        confidence = "medium"',
-        '        quality = "stub"' if degraded else '        quality = "detection"',
+        '        quality = "stub"' if (degraded or is_benign) else '        quality = "detection"',
     ]
-    if chosen:
+    if chosen or use_overlay_hex:
         lines.append("    strings:")
         for i, s in enumerate(chosen[:12]):
             esc = _yara_string_literal(s)
             lines.append(f'        $s{i} = "{esc}" ascii wide')
-    # Condition: file-type gate + distinctive strings only ($s* — no header
-    # bytes), with imphash as an independent exact fingerprint branch.
+        if use_overlay_hex:
+            lines.append(f"        $ovl0 = {{ {use_overlay_hex} }}")
+    # Condition: file-type gate + distinctive strings / overlay hex signature,
+    # with imphash as an independent exact fingerprint branch. Benign rules
+    # ALWAYS emit `condition: false` so they never match goodware.
     conds: list[str] = []
-    if chosen:
-        n = len(chosen)
-        k = 2 if n >= 2 else 1
+    if is_benign:
+        conds.append("false")
+    else:
         fmt = "uint32(0) == 0x464C457F" if is_elf else "uint16(0) == 0x5A4D"
-        conds.append(f"{fmt} and {k} of ($s*)")
-    if imphash:
-        conds.append(f'pe.imphash() == "{imphash}"')
-    if not conds:
-        # Impossible stub condition: must never match every PE/ELF. A degraded
-        # rule with no distinctive strings and no imphash is metadata only.
-        conds.append("uint16(0) == 0x5A4D and uint32(0) == 0x464C457F")
+        if chosen and use_overlay_hex:
+            k = 2 if len(chosen) >= 2 else 1
+            conds.append(f"{fmt} and ($ovl0 or {k} of ($s*))")
+        elif chosen:
+            k = 2 if len(chosen) >= 2 else 1
+            conds.append(f"{fmt} and {k} of ($s*)")
+        elif use_overlay_hex:
+            conds.append(f"{fmt} and $ovl0")
+        if use_imphash:
+            conds.append(f'pe.imphash() == "{use_imphash}"')
+        if not conds:
+            # Impossible stub condition: must never match every PE/ELF.
+            conds.append("uint16(0) == 0x5A4D and uint32(0) == 0x464C457F")
     lines += [
         "    condition:",
         "        " + " or ".join(conds),
@@ -443,7 +533,8 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
 
     _FILE_EXTS = (".exe", ".dll", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js",
                   ".tmp", ".dat", ".sys", ".bin", ".doc", ".docx", ".pdf", ".zip",
-                  ".txt", ".cpl", ".cpp", ".cxx", ".hpp", ".pdb", ".obj", ".lib",
+                  ".txt", ".cpl", ".cpp", ".cxx", ".hpp", ".h", ".c", ".cs", ".inl",
+                  ".rc", ".pdb", ".obj", ".lib",
                   ".ini", ".cfg", ".conf", ".log", ".xml", ".json", ".yaml", ".yml",
                   ".csv", ".htm", ".html", ".css", ".png", ".jpg", ".jpeg", ".gif",
                   ".bmp", ".ico", ".svg", ".reg", ".lnk", ".inf", ".ocx", ".drv",
@@ -482,18 +573,21 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                 continue
             if exclude_generic_net:
                 _net_host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].rstrip(".")
+                if "://" in low and "%s" in _net_host:
+                    continue
                 if (
                     _net_host in (
                         "example.com", "www.example.com", "curl.haxx.se",
                         "ecs.office.com", "g.live.com", "clients.config.office.net",
                         "slscr.update.microsoft.com", "ctldl.windowsupdate.com",
                         "dns.msftncsi.com", "digicert.com",
+                        "schemas.microsoft.com", "www.w3.org", "w3.org",
                     )
                     or _net_host.startswith(("ocsp.", "crl."))
                     or _net_host.endswith((
                         ".digicert.com", ".sectigo.com", ".globalsign.com",
                         ".verisign.com", ".letsencrypt.org", ".lencr.org",
-                        ".in-addr.arpa", ".ip6.arpa", ".local",
+                        ".in-addr.arpa", ".ip6.arpa", ".local", ".w3.org",
                     ))
                     or low == "ftp@example.com"
                 ):
@@ -516,6 +610,9 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
         return [v for v in values if not any(w != v and w.startswith(v) for w in values)]
 
     hashes = file_hashes(sample_path)
+    _raw_conf = (verdict or {}).get("confidence") if verdict else None
+    if _raw_conf is None and verdict and verdict.get("score") is not None:
+        _raw_conf = verdict.get("score")
     return {
         "sha256": sha256,
         "family": (verdict or {}).get("family_guess") or "unknown",
@@ -524,10 +621,9 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
         # "suspicious@", and every report citing $.verdict was then judged
         # contradicted against its own "suspicious" (2026-10-26, run 7e51a300).
         "verdict": ((verdict or {}).get("verdict") or "unknown"),
-        "confidence": ((verdict or {}).get("confidence")
-                       if verdict else None),
+        "confidence": _raw_conf,
         "verdict_raw": f"{((verdict or {}).get('verdict') or 'unknown')}"
-                       f"@{((verdict or {}).get('confidence') or '')}",
+                       f"@{(_raw_conf if _raw_conf is not None else '')}",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "hashes": hashes,
         "domains": _complete_entries(_clean([m.group(0) for m in domain_re.finditer(joined)], exclude_ext=True, exclude_generic_net=True)),
@@ -640,10 +736,14 @@ def main():
     hitl_checkpoint("yara_gen_v2", "pre_emit", {"string_count": len(strings), "family": family})
 
     verdict_label = (verdict or {}).get("verdict")
+    payload_strings, overlay_hex = collect_verified_decoded_payload(case, sample_path)
     rule = build_yara_rule(family, args.sha256, strings,
                            imphash=imphash, sample_path=sample_path,
-                           verdict_label=verdict_label)
-    sigma = build_sigma_rule(family, args.sha256, strings,
+                           verdict_label=verdict_label,
+                           payload_strings=payload_strings if (payload_strings or overlay_hex) else None,
+                           overlay_hex=overlay_hex)
+    sigma = build_sigma_rule(family, args.sha256,
+                             payload_strings if payload_strings else strings,
                              verdict_label=verdict_label)
 
     yargen_meta = run_yargen(sample_path, family) if args.yargen else {"skipped": True}

@@ -862,6 +862,16 @@ Breaking changes and module layout updates in RevAI `v2.0.0`:
   - `revai/report_quality.py` is now a slim facade over `revai/quality/{gates,ioc_verify}.py`; deterministic report repairs live in `revai/quality/repairs.py`.
 - **Manifest-driven deploy:** `scripts/deploy.sh` reads `deploy-manifest.json`, writes `/opt/scripts/.deploy-receipt.json`, and prunes stale files from prior receipts without touching protected runtime paths (`/opt/samples/`, `/opt/revai/config/llm.env`, `/opt/revai/api_index/api_index.db`).
 
+## Migration Guide (v2.x -> v3.0.0)
+
+Precision and final audit-blocker release notes for RevAI `v3.0.0`:
+
+- **Benign-control YARA gate tightening:** Generic Windows capability/OS rules (`win_files_operation`, `win_registry`, `win_mutex`, `win_token`, `win_hook`, `win_private_profile`, `pe_features`, `anti_dbg`, `screenshot`, `keylogger`, `IsPE*`, `IsWindows*`, `HasDebugData`, `HasDigitalSignature`, `Microsoft_*`, `MSVC_*`, and bare `CADRE_v2_*` lacking explicit family metadata, `family` tag, or `severity="high"`) never override a `benign` verdict to `suspicious` or `malicious`.
+- **Master/Technical v3 benign lock:** Both `REPORT-MASTER-v3.md` and `REPORT-TECHNICAL-v3.md` lock onto the calibrated `verdict.json` label on `benign` samples so cross-report mismatch errors cannot fire on clean controls.
+- **Benign YARA stubs & decoded-payload priority:** `benign` samples emit `quality="stub"`, `severity="informational"`, and `condition: false` in `rule.yar`. When `verified_decodings.json` records `verified=true` (such as XOR-encoded post-certificate PE overlays), `yara_gen_v2.py` extracts distinctive strings and an overlay hex signature from the decoded payload instead of the trojanized host binary's vendor/MFC strings.
+- **IoC & Sigma precision:** `iocs.json` always populates scalar `confidence` (falling back to verdict score), excludes source/header extensions (`.inl`, `.cpp`, `.h`, `.hpp`, `.c`, `.cs`, `.pdb`, `.obj`, `.lib`, `.rc`) and XML schema namespaces (`schemas.microsoft.com`, `www.w3.org`) from `domains`, and drops format-placeholder URLs (`ftp://%s:%s@%s`) and MFC/CRT boilerplate from both YARA and Sigma rules.
+- **Malcat personal-use stderr detection:** `malcat_analyze()` detects `"PERSONAL use only"` on MCP `stderr` as well as stdout/exceptions, sets `license_limited=True`, stops the `fn_decompile` loop early, and lets `payload_decompilation` fall back cleanly to Ghidra or radare2.
+
 ## More
 
 - Prerequisites: [`PREREQUISITES.md`](PREREQUISITES.md)  

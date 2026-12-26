@@ -89,6 +89,7 @@ from v2_lib import (
     cross_stage_verdict_lock,
     infer_publish_verdict_from_markdown,
     ensure_verdict_panel,
+    normalize_verdict_label,
     prepend_verdict_calibration_note,
     require_execution_context,
     validate_report_input_manifest,
@@ -1561,6 +1562,14 @@ def run_section_based_publish(sha: str, tools_results: dict,
             report_markdown, _cal_data)
     if expected_master_verdict:
         report_markdown = ensure_verdict_panel(report_markdown, expected_master_verdict)
+        _norm_mv = normalize_verdict_label(expected_master_verdict)
+        if _norm_mv == "benign" and infer_publish_verdict_from_markdown(report_markdown) != "benign":
+            report_markdown = prepend_verdict_calibration_note(
+                report_markdown,
+                {"from": infer_publish_verdict_from_markdown(report_markdown) or "unknown",
+                 "to": "benign",
+                 "reason": "locked to calibrated verdict-of-record in verdict.json."},
+            )
     report_markdown = _upgrade_truncated_urls(report_markdown, sha)
     report_markdown = _strip_frida_harness_noise(report_markdown)
     report_markdown = sanitize_report_markdown(report_markdown)
@@ -2167,6 +2176,14 @@ def _finalize_technical(sha: str, technical_report: dict,
         tech_md = prepend_verdict_calibration_note(tech_md, _cal_data)
     if _expected_verdict:
         tech_md = ensure_verdict_panel(tech_md, _expected_verdict)
+        _norm_tv = normalize_verdict_label(_expected_verdict)
+        if _norm_tv == "benign" and infer_publish_verdict_from_markdown(tech_md) != "benign":
+            tech_md = prepend_verdict_calibration_note(
+                tech_md,
+                {"from": infer_publish_verdict_from_markdown(tech_md) or "unknown",
+                 "to": "benign",
+                 "reason": "locked to calibrated verdict-of-record in verdict.json."},
+            )
     tech_md = _upgrade_truncated_urls(tech_md, sha)
     tech_md = _strip_frida_harness_noise(tech_md)
     technical_verdict_lock = cross_stage_verdict_lock(

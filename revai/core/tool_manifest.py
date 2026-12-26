@@ -2418,13 +2418,17 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
                 try:
                     decomp = cli.call_tool("fn_decompile", {"analysis_id": analysis_id, "ea": ea})
                     text = str(decomp) if decomp else ""
-                    if "personal use only" in text.lower():
-                        # Malcat personal-use builds return a license stub
-                        # instead of decompiled code; never count it as a
-                        # real decompilation.
+                    _stderr_fn = getattr(cli, "_stderr_text", None)
+                    _stderr_txt = _stderr_fn() if callable(_stderr_fn) else ""
+                    _combined_low = (text + "\n" + str(_stderr_txt or "")).lower()
+                    if "personal use only" in _combined_low or "personal-use" in _combined_low:
+                        # Malcat personal-use builds return a license stub or
+                        # stderr warning instead of decompiled code; stop early
+                        # so callers fall back cleanly to Ghidra/r2.
                         out["license_limited"] = True
+                        out["license_status"] = "personal_use_only"
                         cov["license_skipped"] += 1
-                        continue
+                        break
                     if decomp:
                         out["decompilations"][str(ea)] = {
                             "name": fn.get("name", ""),
@@ -2438,6 +2442,15 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
                     else:
                         cov["failed"] += 1
                 except Exception as e:
+                    _err_s = str(e)
+                    _stderr_fn = getattr(cli, "_stderr_text", None)
+                    _stderr_txt = _stderr_fn() if callable(_stderr_fn) else ""
+                    if any(tok in (_err_s + "\n" + str(_stderr_txt or "")).lower()
+                           for tok in ("personal use only", "personal-use")):
+                        out["license_limited"] = True
+                        out["license_status"] = "personal_use_only"
+                        cov["license_skipped"] += 1
+                        break
                     out["errors"].append(f"fn_decompile({ea}): {e}")
                     cov["failed"] += 1
             cov["decompiled"] = len(out["decompilations"])
@@ -2476,8 +2489,11 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
         return out
     except Exception as e:
         msg = str(e)
+        _stderr_fn = getattr(cli, "_stderr_text", None)
+        _stderr_txt = _stderr_fn() if callable(_stderr_fn) else ""
         out["error"] = f"malcat_analyze top-level: {msg}"
-        if "personal use only" in msg.lower() or "personal-use" in msg.lower():
+        if any(tok in (msg + "\n" + str(_stderr_txt or "")).lower()
+               for tok in ("personal use only", "personal-use")):
             out["license_limited"] = True
             out["license_status"] = "personal_use_only"
         return out

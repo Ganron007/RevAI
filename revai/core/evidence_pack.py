@@ -2207,36 +2207,89 @@ def run_post_upx_second_pass(
 _YARA_NOISE_RULES = {
     "domain", "ip", "url", "contains_base64", "base64", "http", "https",
     "email", "md5", "sha1", "sha256",
+    "win_files_operation", "win_registry", "win_mutex", "win_token",
+    "win_hook", "win_private_profile", "pe_features", "anti_dbg",
+    "screenshot", "keylogger", "hasdebugdata", "hasdigitalsignature",
 }
+_YARA_NOISE_PREFIXES = (
+    "ispe", "iswindows", "microsoft_", "msvc_",
+)
 _YARA_FAMILY_HINTS = (
     "rat", "stealer", "trojan", "backdoor", "ransomware", "loader", "botnet",
     "worm", "rootkit", "spyware", "keylogger", "banker", "infostealer",
 )
 
 
+def _yara_entry_meta(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {"severity": "", "family": "", "confidence": "",
+                "fp_risk": False, "has_family_tag": False}
+    meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+    tags = entry.get("tags") or meta.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    has_family_tag = any(
+        str(t).strip().lower() == "family"
+        or str(t).strip().lower().startswith("family:")
+        for t in (tags if isinstance(tags, (list, tuple)) else [])
+    )
+    return {
+        "severity": str(entry.get("severity") or meta.get("severity") or "").strip().lower(),
+        "family": str(entry.get("family") or meta.get("family") or "").strip().lower(),
+        "confidence": str(entry.get("confidence") or meta.get("confidence") or "").strip().lower(),
+        "fp_risk": bool(entry.get("fp_risk") or meta.get("fp_risk")
+                        or entry.get("false_positive") or meta.get("false_positive")),
+        "has_family_tag": has_family_tag,
+    }
+
+
+def _is_explicit_family_rule(rule: str, meta: dict[str, Any]) -> bool:
+    if meta.get("fp_risk") or meta.get("confidence") == "low":
+        return False
+    if meta.get("family") and meta["family"] not in {
+        "unknown", "generic", "none", "auto",
+    }:
+        return True
+    if meta.get("has_family_tag"):
+        return True
+    low = rule.lower()
+    if low in _YARA_NOISE_RULES or low.startswith(_YARA_NOISE_PREFIXES):
+        return False
+    if low.startswith("cadre_v2_"):
+        # Bare CADRE_v2_* rules only count as family rules when metadata says so.
+        return meta.get("severity") == "high"
+    return any(h in low for h in _YARA_FAMILY_HINTS)
+
+
 def high_signal_yara_matches(yara: dict | None) -> list[str]:
-    """Return non-noise YARA rule names (family / CADRE lab rules)."""
+    """Return non-noise YARA rule names (excluding generic capability/OS rules)."""
     yara = yara if isinstance(yara, dict) else {}
     out: list[str] = []
     for h in (yara.get("matches") or yara.get("hits") or []):
         if isinstance(h, dict):
             rule = str(h.get("rule") or h.get("name") or "").strip()
+            meta = _yara_entry_meta(h)
         else:
             rule = str(h).strip()
+            meta = _yara_entry_meta(None)
         if not rule:
             continue
         low = rule.lower()
-        if low in _YARA_NOISE_RULES:
+        if low in _YARA_NOISE_RULES or low.startswith(_YARA_NOISE_PREFIXES):
+            continue
+        if low.startswith("cadre_v2_") and not _is_explicit_family_rule(rule, meta):
             continue
         out.append(rule)
     return out
 
 
 def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
-    """Block clean/benign when high-signal YARA family rules fired.
+    """Block clean/benign ONLY when genuine malware-family YARA rules fired.
 
     Dual-use RATs (NetSupport, etc.) are often branded 'legitimate' by LLMs.
-    CADRE lab + family rules must not be cleared solely on signing/PDB branding.
+    Generic Windows capability rules (`win_files_operation`, `win_registry`,
+    `IsPE*`, `MSVC_*`, bare `CADRE_v2_*`, etc.) lacking explicit family
+    metadata / `family` tag / high severity NEVER override a `benign` verdict.
     """
     if not isinstance(verdict, dict):
         return verdict
@@ -2245,9 +2298,6 @@ def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
     rules = high_signal_yara_matches(yara)
     if not rules:
         return verdict
-    # Inspect rule metadata (severity / family / FP-risk) rather than treating
-    # every CADRE_* pattern as a family rule. Family hint = explicit malware
-    # family token in the rule name, or a meaningful metadata `family`.
     meta_by_rule: dict[str, dict] = {}
     for h in (yara.get("matches") or yara.get("hits") or []):
         if not isinstance(h, dict):
@@ -2255,32 +2305,22 @@ def apply_yara_family_verdict_gate(verdict: dict, yara: dict | None) -> dict:
         nm = str(h.get("rule") or h.get("name") or "").strip()
         if not nm:
             continue
-        meta = h.get("meta") if isinstance(h.get("meta"), dict) else {}
-        sev = str(h.get("severity") or meta.get("severity") or "").strip().lower()
-        fam = str(h.get("family") or meta.get("family") or "").strip().lower()
-        conf = str(h.get("confidence") or meta.get("confidence") or "").strip().lower()
-        fp_risk = bool(h.get("fp_risk") or meta.get("fp_risk") or
-                       h.get("false_positive") or meta.get("false_positive"))
-        meta_by_rule[nm] = {"severity": sev, "family": fam,
-                            "confidence": conf, "fp_risk": fp_risk}
+        meta_by_rule[nm] = _yara_entry_meta(h)
 
     def _is_family(r: str) -> bool:
-        meta = meta_by_rule.get(r, {})
-        if meta.get("fp_risk") or meta.get("confidence") == "low":
-            return False
-        if meta.get("family") and meta["family"] not in {
-                "unknown", "generic", "none", "auto"}:
-            return True
-        return any(h in r.lower() for h in _YARA_FAMILY_HINTS)
+        return _is_explicit_family_rule(r, meta_by_rule.get(r, {}))
 
     def _is_generic_cadre(r: str) -> bool:
         return r.upper().startswith("CADRE_") and not _is_family(r)
 
     family_rules = [r for r in rules if _is_family(r)]
-    # Generic CADRE auto-rules still block clean, but only as suspicious.
-    strong = family_rules or [r for r in rules if not _is_generic_cadre(r)] or rules
     v_label = (verdict.get("verdict") or "").strip().lower()
     benignish = any(x in v_label for x in ("benign", "clean", "legitimate"))
+    if benignish and not family_rules:
+        # Generic non-family rules must NEVER turn a benign sample suspicious.
+        return verdict
+    # When already non-benign, retain non-generic matches as corroboration.
+    strong = family_rules or [r for r in rules if not _is_generic_cadre(r)] or rules
     if not benignish:
         verdict["yara_family_hits"] = strong
         return verdict

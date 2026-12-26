@@ -1557,38 +1557,60 @@ def _decompile_payload(payload_path: str, engine: str, tools_raw: dict,
         })
         return
     funcs = decomp.get("decompilations") or {}
-    # Fallback: when Malcat's deep decompile view returns empty OR contains
-    # license-gated "PERSONAL use only!" stubs, populate real bodies via r2_decompile.
+    # Fallback: when Malcat's deep decompile view returns empty, license-limited,
+    # OR contains "PERSONAL use only!" stubs, populate real bodies via Ghidra
+    # (when a payload SQL session exists) or r2_decompile.
     _has_usable = any(
         isinstance(v, dict)
         and str(v.get("decompilation") or "").strip()
         and "personal use only" not in str(v.get("decompilation") or "").lower()
         for v in funcs.values()
     ) if isinstance(funcs, dict) else False
-    if not funcs or not _has_usable:
+    _used_engine = "malcat fn_decompile"
+    if decomp.get("license_limited") or not funcs or not _has_usable:
+        stub_addrs = [
+            hex(int(fn["ea"])) for fn in (decomp.get("functions") or [])[:15]
+            if isinstance(fn, dict) and fn.get("ea") is not None
+        ]
+        synth: dict[str, dict] = {}
         try:
-            stub_addrs = [
-                hex(int(fn["ea"])) for fn in (decomp.get("functions") or [])[:15]
-                if isinstance(fn, dict) and fn.get("ea") is not None
-            ]
-            r2_res = r2_decompile(payload_path, function_addrs=stub_addrs or None)
-            if isinstance(r2_res, dict) and r2_res.get("functions"):
-                synth: dict[str, dict] = {}
-                for k, v in (r2_res.get("functions") or {}).items():
-                    body = v.get("pseudocode") or v.get("disasm") or v.get("code") or "" if isinstance(v, dict) else str(v)
-                    if body:
-                        synth[str(k)] = {"name": (v.get("name") if isinstance(v, dict) else str(k)) or str(k), "decompilation": body, "engine": "r2_fallback"}
+            _pg = ((tools_raw.get("payload_sql") or {}).get("ghidra") or {})
+            _pg_sid = str(_pg.get("session_id") or "").strip()
+            if _pg_sid and stub_addrs:
+                from v2_lib import ghidra_decompile as _gd
+                for _addr in stub_addrs[:10]:
+                    _gres = _gd(_pg_sid, _addr)
+                    _body = (
+                        str(_gres.get("pseudocode") or _gres.get("decompilation") or "").strip()
+                        if isinstance(_gres, dict) else ""
+                    )
+                    if _body:
+                        synth[str(_addr)] = {"name": str(_addr), "decompilation": _body[:4000], "engine": "ghidra_fallback"}
                 if synth:
-                    decomp["decompilations"] = synth
-                    funcs = synth
+                    _used_engine = "ghidra_fallback"
         except Exception:
-            pass
+            synth = {}
+        if not synth:
+            try:
+                r2_res = r2_decompile(payload_path, function_addrs=stub_addrs or None)
+                if isinstance(r2_res, dict) and r2_res.get("functions"):
+                    for k, v in (r2_res.get("functions") or {}).items():
+                        body = v.get("pseudocode") or v.get("disasm") or v.get("code") or "" if isinstance(v, dict) else str(v)
+                        if body:
+                            synth[str(k)] = {"name": (v.get("name") if isinstance(v, dict) else str(k)) or str(k), "decompilation": body, "engine": "r2_fallback"}
+                    if synth:
+                        _used_engine = "r2_fallback"
+            except Exception:
+                pass
+        if synth:
+            decomp["decompilations"] = synth
+            funcs = synth
     ok = bool(funcs)
     chars = sum(len(str((v or {}).get("decompilation") or ""))
                 for v in funcs.values() if isinstance(v, dict))
     tools_raw["payload_decompilation"] = decomp
     findings["payload_decompilation"] = {
-        "engine": "malcat fn_decompile",
+        "engine": _used_engine,
         "payload_path": payload_path,
         "unpacked_by": engine,
         "ok": ok,

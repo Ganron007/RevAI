@@ -107,10 +107,12 @@ _GENERIC_DOMAINS = frozenset({
     "digicert.com", "sectigo.com", "globalsign.com", "verisign.com", "letsencrypt.org",
     "ecs.office.com", "g.live.com", "clients.config.office.net",
     "slscr.update.microsoft.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
+    "schemas.microsoft.com", "www.w3.org", "w3.org",
 })
 _NOISE_DOMAIN_SUFFIXES = (
     ".digicert.com", ".sectigo.com", ".globalsign.com", ".verisign.com",
     ".letsencrypt.org", ".lencr.org", ".in-addr.arpa", ".ip6.arpa", ".local",
+    ".w3.org", ".inl", ".cpp", ".hpp", ".pdb", ".obj", ".lib", ".rc",
 )
 
 
