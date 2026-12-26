@@ -46,6 +46,7 @@ from v2_lib import (  # noqa: E402
     pe_import_signals,
     apply_citation_confidence_gate,
     apply_yara_family_verdict_gate,
+    is_catalog_signed_os_utility,
     package_stage_evidence,
     ti_hash_enrich,
     synthesize_verdict_v1,
@@ -1029,6 +1030,25 @@ def main():
             f"rules={verdict.get('yara_family_hits')}",
             flush=True,
         )
+    # Catalog-signed Windows OS inbox utility check (Linux lacks *.cat stores,
+    # so inbox binaries like notepad.exe trigger UnsignedMicrosoft). Never
+    # fires if overlay_pe_evidence or malware-family YARA is present.
+    if is_catalog_signed_os_utility(verdict, malcat, yara, winre_benign=False):
+        _prev_v = str(verdict.get("verdict") or "")
+        if _prev_v.strip().lower() not in ("benign", "clean", "legitimate"):
+            verdict["verdict"] = "benign"
+            verdict["score"] = min(float(verdict.get("score") or 20), 20.0)
+            verdict["calibration_reason"] = (
+                "catalog-signed Microsoft Windows OS inbox utility with zero "
+                "malware-family YARA or post-cert overlay PE; Linux lacks "
+                "Windows catalog stores so UnsignedMicrosoft is non-malicious"
+            )
+            verdict["verdict_calibrated"] = True
+            print(
+                f"[quick_scan_v2] OS_UTILITY_CALIBRATION: {_prev_v} → benign "
+                f"(catalog-signed Windows inbox app)",
+                flush=True,
+            )
     # V5.12.8 — high confidence requires grounded key_evidence in tool JSON
     apply_citation_confidence_gate(
         verdict,

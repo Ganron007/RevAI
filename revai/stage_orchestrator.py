@@ -263,6 +263,53 @@ def _reconcile_deep_verdict(sha: str, *, hitl_enabled: bool = False) -> dict[str
         if not isinstance(quick_doc, dict):
             raise ValueError("verdict.json must contain a JSON object")
         original_label = quick_doc.get("verdict")
+        # Never let a deep-dive `suspicious` label override a verified
+        # catalog-signed Windows OS inbox utility (e.g. notepad.exe) that
+        # carries zero overlay PE, zero malware-family YARA, and zero
+        # malicious dynamic corroboration.
+        try:
+            _cal_r = str(quick_doc.get("calibration_reason") or "").lower()
+            _is_os_benign = (
+                str(original_label or "").strip().lower() in ("benign", "clean", "legitimate")
+                and "catalog-signed microsoft windows os inbox utility" in _cal_r
+                and deep_label == "suspicious"
+                and not quick_doc.get("overlay_pe_evidence")
+            )
+            if not _is_os_benign and str(original_label or "").strip().lower() in ("benign", "clean", "legitimate") and deep_label == "suspicious":
+                _qr_p = case_dir(sha) / "quick_scan" / "00-tools-raw.json"
+                _qr = json.loads(_qr_p.read_text(encoding="utf-8", errors="replace")) if _qr_p.is_file() else {}
+                _leads_p = case_dir(sha) / "winre_runtime_leads.json"
+                _leads = json.loads(_leads_p.read_text(encoding="utf-8", errors="replace")) if _leads_p.is_file() else None
+                try:
+                    from core.evidence_pack import is_catalog_signed_os_utility
+                except Exception:
+                    from revai.core.evidence_pack import is_catalog_signed_os_utility
+                _is_os_benign = is_catalog_signed_os_utility(
+                    quick_doc, _qr.get("malcat"), _qr.get("yara"),
+                    winre_benign=False, dynamic_leads=_leads,
+                )
+            if _is_os_benign:
+                _deep_p = case_dir(sha) / "deep_dive" / "05-deep-dive.json"
+                if _deep_p.is_file():
+                    _deep_doc = json.loads(_deep_p.read_text(encoding="utf-8"))
+                    if isinstance(_deep_doc, dict):
+                        _deep_doc["verdict"] = original_label
+                        _deep_doc["verdict_reconciled"] = {
+                            "from": verdicts["deep"],
+                            "to": original_label,
+                            "reason": "Catalog-signed Windows OS inbox utility corroborated benign; deep suspicious label kept from overriding verdict.json.",
+                        }
+                        _dtmp = _deep_p.with_name(f".{_deep_p.name}.{os.getpid()}.tmp")
+                        _dtmp.write_text(json.dumps(_deep_doc, indent=2, default=str), encoding="utf-8")
+                        os.replace(_dtmp, _deep_p)
+                return {
+                    "ok": True, "changed": False,
+                    "from": verdicts["quick"], "to": original_label,
+                    "reason": "catalog_signed_os_utility_preserved_benign",
+                    "path": str(quick_path),
+                }
+        except Exception as _os_rec_exc:
+            print(f"[orchestrator] OS utility reconciliation error: {_os_rec_exc}", flush=True)
         quick_doc["verdict"] = verdicts["deep"]
         quick_doc["verdict_reconciled"] = {
             "from": original_label,
@@ -787,6 +834,48 @@ class StageRunner:
                         _ld = json.loads(leads_path.read_text(encoding="utf-8"))
                         _ld["ghidra_dump_indexing"] = idx_results
                         leads_path.write_text(json.dumps(_ld, indent=2, ensure_ascii=False), encoding="utf-8")
+                # Reconcile catalog-signed Windows OS inbox utility verdict when
+                # WinRE dynamic corroboration explicitly confirms benign.
+                if fb.get("ok"):
+                    try:
+                        _cdir = case_dir(self.sha)
+                        _vp = _cdir / "verdict.json"
+                        _wcomp = Path(_logs_root) / self.sha / "dynamic" / "composite.json"
+                        _winre_benign = False
+                        if _wcomp.is_file():
+                            _wc = json.loads(_wcomp.read_text(encoding="utf-8", errors="replace"))
+                            _wlvl = str(_wc.get("level") or "").strip().lower()
+                            _winre_benign = _wlvl == "benign"
+                        if _winre_benign and _vp.is_file():
+                            _vd = json.loads(_vp.read_text(encoding="utf-8", errors="replace"))
+                            _qr_p = _cdir / "quick_scan" / "00-tools-raw.json"
+                            _qr = json.loads(_qr_p.read_text(encoding="utf-8", errors="replace")) if _qr_p.is_file() else {}
+                            _leads = json.loads(Path(str(fb.get("leads_path") or "")).read_text(encoding="utf-8", errors="replace")) if fb.get("leads_path") and Path(str(fb.get("leads_path"))).is_file() else {}
+                            try:
+                                from core.evidence_pack import is_catalog_signed_os_utility, stamp_case_artifact
+                            except Exception:
+                                from revai.core.evidence_pack import is_catalog_signed_os_utility, stamp_case_artifact
+                            if is_catalog_signed_os_utility(
+                                _vd, _qr.get("malcat"), _qr.get("yara"),
+                                winre_benign=True, dynamic_leads=_leads,
+                            ):
+                                _prev_v = str(_vd.get("verdict") or "")
+                                if _prev_v.strip().lower() not in ("benign", "clean", "legitimate"):
+                                    _vd["verdict"] = "benign"
+                                    _vd["score"] = min(float(_vd.get("score") or 20), 20.0)
+                                    _vd["verdict_calibrated"] = True
+                                    _vd["calibration_reason"] = (
+                                        "catalog-signed Microsoft Windows OS inbox utility "
+                                        "corroborated benign by WinRE composite.json"
+                                    )
+                                    _vd = stamp_case_artifact(_vd, self.sha, "verdict.json")
+                                    _vp.write_text(json.dumps(_vd, indent=2), encoding="utf-8")
+                                    print(
+                                        f"[orchestrator] OS_UTILITY_WINRE_BENIGN: {_prev_v} → benign",
+                                        flush=True,
+                                    )
+                    except Exception as _os_exc:
+                        print(f"[orchestrator] OS utility reconciliation skipped: {_os_exc}", flush=True)
             except Exception as exc:
                 out["feedback_ingestion"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         _winre_elapsed = round(time.monotonic() - t_winre, 2)

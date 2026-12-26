@@ -2686,24 +2686,68 @@ def synthesize_verdict_v1(evidence: dict) -> dict:
         "botnet", "worm", "rootkit", "spyware", "keylogger", "banker",
         "infostealer",
     )
+    try:
+        from core.evidence_pack import (  # type: ignore
+            _YARA_NOISE_PREFIXES, _YARA_NOISE_RULES,
+        )
+    except Exception:
+        try:
+            from revai.core.evidence_pack import (  # type: ignore
+                _YARA_NOISE_PREFIXES, _YARA_NOISE_RULES,
+            )
+        except Exception:
+            _YARA_NOISE_RULES = {
+                "hasrichsignature", "hasdebugdata", "hasdigitalsignature",
+                "ispe32", "ispe64", "isconsole", "isgui", "isdll",
+                "win_files_operation", "win_registry", "win_mutex",
+                "win_token", "win_hook", "win_private_profile",
+                "anti_dbg", "screenshot", "pe_features",
+            }
+            _YARA_NOISE_PREFIXES = (
+                "ispe", "iswindows", "microsoft_", "microsoft_visual_", "msvc_",
+            )
+
+    def _is_noise_yara(name: str) -> bool:
+        low = name.strip().lower()
+        return (
+            not low
+            or low in _YARA_NOISE_RULES
+            or low.startswith(_YARA_NOISE_PREFIXES)
+            or (low.startswith("cadre_v2_") and not family_high)
+        )
+
     for m in (yara.get("matches") or yara.get("hits") or []):
         if isinstance(m, dict):
             nm = str(m.get("rule") or m.get("name") or "").strip()
             meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
             sev = str(m.get("severity") or meta.get("severity") or "").lower()
             fam = str(m.get("family") or meta.get("family") or "").lower()
-            if nm and (any(t in nm.lower() for t in _family_tokens)
-                       or (fam and fam not in {"unknown", "generic", "auto"})):
+            low_nm = nm.lower()
+            is_noise = (
+                not low_nm
+                or low_nm in _YARA_NOISE_RULES
+                or low_nm.startswith(_YARA_NOISE_PREFIXES)
+            )
+            if nm and not is_noise and (
+                any(t in low_nm for t in _family_tokens)
+                or (fam and fam not in {"unknown", "generic", "auto"})
+            ):
                 family_hints.append(nm)
                 if sev == "high":
                     family_high = True
         else:
             nm = str(m or "").strip()
-            if nm and any(t in nm.lower() for t in _family_tokens):
+            low_nm = nm.lower()
+            is_noise = (
+                not low_nm
+                or low_nm in _YARA_NOISE_RULES
+                or low_nm.startswith(_YARA_NOISE_PREFIXES)
+            )
+            if nm and not is_noise and any(t in low_nm for t in _family_tokens):
                 family_hints.append(nm)
-        if nm:
+        if nm and not _is_noise_yara(nm):
             yara_names.append(nm)
-    yara_count = int(yara.get("rule_count") or len(yara_names) or 0)
+    yara_count = len(yara_names)
     if yara_count > 0:
         # Generic rule-count alone can only raise the verdict to suspicious;
         # malicious additionally requires behavioral intent (or a high-severity

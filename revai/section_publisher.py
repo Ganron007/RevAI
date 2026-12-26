@@ -1542,6 +1542,7 @@ def run_section_based_publish(sha: str, tools_results: dict,
     report_markdown = attach_capability_coverage(report_markdown, sha)
     report_markdown = attach_behavioural_model(report_markdown, sha)
     report_markdown = _attach_pe_sieve_summary(report_markdown, sha)
+    report_markdown = _attach_verified_decodings(report_markdown, sha)
     report_markdown = _fix_orphan_tables(report_markdown)
     report_markdown = _strip_unverified_indicators(report_markdown, sha)
     (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
@@ -2273,11 +2274,18 @@ def _upgrade_truncated_urls(report_markdown: str, sha: str) -> str:
         while literal and literal[-1] in ".,;:":
             trail = literal[-1] + trail
             literal = literal[:-1]
+        # Preserve Malcat-style `@<offset>` suffix attached to a URL literal
+        # (e.g. `http://wecan.hasthe.techno@75362`).
+        ea_suffix = ""
+        ea_m = re.search(r"(@\d+)$", literal)
+        if ea_m:
+            ea_suffix = ea_m.group(1)
+            literal = literal[:ea_m.start()]
         if literal in complete:
-            return literal + trail
+            return literal + ea_suffix + trail
         for full in complete_sorted:
             if full.startswith(literal) and len(full) > len(literal):
-                return full + trail
+                return full + ea_suffix + trail
         return m.group(0)
 
     return _URL_LITERAL_RE.sub(_repl, report_markdown)
@@ -2380,6 +2388,57 @@ def _attach_pe_sieve_summary(report_markdown: str, sha: str) -> str:
         pos = m.end()
         return report_markdown[:pos] + "\n" + line + "\n" + report_markdown[pos:]
     return report_markdown.rstrip() + f"\n\n### pe-sieve Memory Scan\n\n{line}\n"
+
+
+def _attach_verified_decodings(report_markdown: str, sha: str) -> str:
+    """Ensure REPORT-MASTER-v3.md surfaces verified_decodings.json in Section 4."""
+    if not report_markdown or not sha:
+        return report_markdown
+    case = case_dir(sha)
+    vd_doc = None
+    for cand in (
+        case / "verified_decodings.json",
+        case / "decoder_verify" / "verified_decodings.json",
+    ):
+        if cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict) and raw.get("verified") is True:
+                    vd_doc = raw
+                    break
+            except Exception:
+                continue
+    if not vd_doc:
+        return report_markdown
+    src_va = str(vd_doc.get("source_va") or "unknown")
+    alg = str(vd_doc.get("algorithm") or "unknown")
+    key_hex = str(vd_doc.get("key_hex") or "").strip()
+    ov_bytes = vd_doc.get("overlay_bytes")
+    if src_va != "unknown" and src_va.lower() in report_markdown.lower() and (
+        not key_hex or key_hex.lower() in report_markdown.lower()
+    ):
+        return report_markdown
+    key_part = f", key=`0x{key_hex}`" if key_hex else ""
+    size_part = f", overlay_bytes={int(ov_bytes)}" if ov_bytes is not None else ""
+    sample_out = ""
+    outs = [str(x).strip() for x in (vd_doc.get("decoded_outputs") or []) if str(x).strip()]
+    if outs:
+        sample_out = f", decoded_sample=`{outs[0][:80]}`"
+    line = (
+        f"- **Verified payload decoding (`verified_decodings.json`):** "
+        f"algorithm=`{alg}`{key_part}, source_va=`{src_va}`{size_part}{sample_out} "
+        f"(source: verified_decodings, query_or_table: verified_decodings.json, "
+        f"row_or_rule: $.source_va)"
+    )
+    m = re.search(r"(?im)^(##\s+4\.\s*Static[^\n]*\n)", report_markdown)
+    if m:
+        pos = m.end()
+        return report_markdown[:pos] + "\n" + line + "\n" + report_markdown[pos:]
+    m2 = re.search(r"(?im)^(##\s+(?:1\.\s*)?Executive Summary[^\n]*\n)", report_markdown)
+    if m2:
+        pos = m2.end()
+        return report_markdown[:pos] + "\n" + line + "\n" + report_markdown[pos:]
+    return report_markdown.rstrip() + f"\n\n### Verified Payload Decoding\n\n{line}\n"
 
 
 def ensure_v3_input_manifest(sha: str, context: dict, mode_dir: Path) -> dict:

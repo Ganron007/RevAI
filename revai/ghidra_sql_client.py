@@ -310,7 +310,7 @@ class GhidraSqlClient:
         max_rows: int = 200,
         *,
         sha: str | None = None,
-        timeout: int = 180,
+        timeout: int = 300,
     ) -> dict:
         """RC-97/A2 Phase 2: run one read-only SQL query against a raw binary
         (e.g. an unpacked payload) using `ghidrasql --binary` in an isolated

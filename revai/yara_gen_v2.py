@@ -226,25 +226,52 @@ _API_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]{4,39}(ExA|ExW|Ex|A|W)?$")
 
 
 def _is_packed_garbage(s: str) -> bool:
-    """Reject packed/table noise like '()*+,-./C' or 'C2345678C9:;<=>?@AB'."""
+    """Reject packed/table/compressed noise like '()*+,-./C', 'C2345678C9:;<=>?@AB',
+    'yHDrrrrSLWD2`qry%', or 'i2222xMor2222~xnn'."""
     t = s.strip()
     if len(t) < 6:
         return True
-    # High punctuation density (>45% non-alnum) with no URL/path separator structure
+    # Repeated single-character runs of 4+ (e.g. 'rrrr', '2222', 'FFFF')
+    # outside legitimate URL/path/hex dividers indicate compressed streams.
+    if not any(ch in t for ch in ("://", "\\")) and re.search(r"(.)\1{3,}", t):
+        if not re.fullmatch(r"[-_=*# ]+", t):
+            return True
+    # Mixed rare punctuation/symbol soup without URL/path/sentence/filename structure
+    _is_filename_fmt = bool(re.search(r"\.(?:exe|dll|cpl|bat|cmd|ps1|vbs|scr|tmp|dat)$", t, re.I))
+    if not any(ch in t for ch in ("\\", "://")) and not _is_filename_fmt:
+        _stripped_fmt = re.sub(r"%[-+0-9.]*[sdixXufeEgG%]", "", t)
+        rare_syms = sum(1 for ch in _stripped_fmt if ch in "`~$^|<>[]{}%!@#&*()")
+        if rare_syms >= 2 and not re.search(r"\s[a-z]{3,}\s", t):
+            return True
+        if " " not in t and rare_syms >= 1 and sum(1 for ch in _stripped_fmt if ch.isdigit()) >= 1:
+            return True
+    # High punctuation density (>40% non-alnum) with no URL/path separator structure
     if not any(ch in t for ch in ("\\", "://", " ")):
         non_alnum = sum(1 for ch in t if not ch.isalnum())
-        if non_alnum / max(1, len(t)) > 0.45:
+        if non_alnum / max(1, len(t)) > 0.40:
             return True
-    # Short x86 opcode fragments (e.g. 'VSQRPh 0', 'QQj jg.F', 'w&RPh|,8')
-    if len(t) <= 12 and not any(ch in t for ch in ("\\", "://")) and sum(1 for ch in t if ch.isupper()) >= 3 and " " in t:
-        return True
+    # Short x86 opcode / compressed fragments (e.g. 'VSQRPh 0', 'QQj jg.F',
+    # '(9hD9r W', 'iuX9222sB').
+    if len(t) <= 12 and not any(ch in t for ch in ("\\", "://")):
+        if sum(1 for ch in t if ch.isupper()) >= 3 and " " in t:
+            return True
+        if (
+            sum(1 for ch in t if ch.isdigit()) >= 2
+            and sum(1 for ch in t if ch.isupper()) >= 2
+            and sum(1 for ch in t if ch.islower()) >= 2
+            and not _is_filename_fmt
+        ):
+            return True
+        if t.startswith("(") and sum(1 for ch in t if ch.isdigit()) >= 1 and " " in t:
+            return True
     # Short no-space binary fragments (e.g. "t'QQhh0B", ":/tbPPj/R",
-    # "8[uqQQj%P", "<itk<ntA<g"): punctuation-heavy random bytes, not prose.
+    # "8[uqQQj%P", "<itk<ntA<g", 'dLM"cNOF', 'ihjvk"lop'): punctuation-heavy
+    # random bytes, not prose.
     if (
         len(t) <= 14
         and not any(ch in t for ch in ("\\", "://", " "))
         and (
-            any(ch in t for ch in "'`[]{}<>|^~")
+            any(ch in t for ch in "'`\"[]{}<>|^~")
             or sum(1 for ch in t if not ch.isalnum()) >= 2
         )
     ):
@@ -303,6 +330,14 @@ def distinctive_strings(strings: list[str], limit: int = 12) -> list[str]:
             continue
         seen.add(s)
         out.append(s)
+    # Drop truncated URL prefixes when a longer complete URL exists.
+    out = [
+        v for v in out
+        if not (
+            "://" in v
+            and any(w != v and w.lower().startswith(v.lower()) for w in out)
+        )
+    ]
     return out[:limit]
 
 
@@ -393,11 +428,17 @@ def build_yara_rule(family: str, sha256: str, strings: list[str],
     else:
         use_imphash = imphash
         use_overlay_hex = overlay_hex
-        # When a verified decoded payload exists, prefer its distinctive
-        # strings exclusively over the trojanized host's vendor/MFC strings.
+        # When a verified decoded payload exists, prefer its clean indicators
+        # (and $ovl0 hex bytes) exclusively; never pad with noisy compressed
+        # wrapper strings when $ovl0 already provides an exact signature.
         if payload_strings is not None:
             payload_chosen = distinctive_strings(payload_strings)
-            chosen = payload_chosen if len(payload_chosen) >= 2 or overlay_hex else distinctive_strings(strings)
+            if payload_chosen:
+                chosen = payload_chosen
+            elif overlay_hex:
+                chosen = []
+            else:
+                chosen = distinctive_strings(strings)
         else:
             chosen = distinctive_strings(strings)
         degraded = False
@@ -582,12 +623,15 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
                         "slscr.update.microsoft.com", "ctldl.windowsupdate.com",
                         "dns.msftncsi.com", "digicert.com",
                         "schemas.microsoft.com", "www.w3.org", "w3.org",
+                        "go.microsoft.com", "support.microsoft.com",
+                        "learn.microsoft.com", "www.microsoft.com", "microsoft.com",
                     )
                     or _net_host.startswith(("ocsp.", "crl."))
                     or _net_host.endswith((
                         ".digicert.com", ".sectigo.com", ".globalsign.com",
                         ".verisign.com", ".letsencrypt.org", ".lencr.org",
                         ".in-addr.arpa", ".ip6.arpa", ".local", ".w3.org",
+                        ".microsoft.com",
                     ))
                     or low == "ftp@example.com"
                 ):

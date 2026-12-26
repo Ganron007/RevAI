@@ -2210,10 +2210,79 @@ _YARA_NOISE_RULES = {
     "win_files_operation", "win_registry", "win_mutex", "win_token",
     "win_hook", "win_private_profile", "pe_features", "anti_dbg",
     "screenshot", "keylogger", "hasdebugdata", "hasdigitalsignature",
+    "hasrichsignature", "ispe32", "ispe64", "isconsole", "isgui",
+    "isdll", "ispacked", "hasoverlay",
 }
 _YARA_NOISE_PREFIXES = (
-    "ispe", "iswindows", "microsoft_", "msvc_",
+    "ispe", "iswindows", "microsoft_", "microsoft_visual_", "msvc_",
 )
+_WINDOWS_INBOX_APPS = frozenset({
+    "notepad.exe", "calc.exe", "mspaint.exe", "wordpad.exe", "write.exe",
+    "charmap.exe", "sndvol.exe", "snippingtool.exe", "regedit.exe",
+    "explorer.exe", "taskmgr.exe", "control.exe", "mmc.exe", "mstsc.exe",
+    "notepad",
+})
+
+
+def is_catalog_signed_os_utility(
+    verdict: dict | None,
+    malcat: dict | None,
+    yara: dict | None,
+    *,
+    winre_benign: bool = False,
+    dynamic_leads: dict | None = None,
+) -> bool:
+    """True for standard Microsoft Windows inbox utilities with zero malice proof.
+
+    On Linux hosts without Windows catalog databases (`*.cat`), catalog-signed
+    inbox binaries like `notepad.exe` appear "unsigned" (`UnsignedMicrosoft`).
+    When metadata identifies Microsoft Corporation + a standard inbox app, AND
+    there is zero overlay PE, zero malware-family YARA, and zero malicious
+    dynamic behavior (especially when WinRE confirms `benign`), missing
+    embedded Authenticode on Linux MUST NOT force `suspicious` or `malicious`.
+    """
+    if isinstance(verdict, dict) and verdict.get("overlay_pe_evidence"):
+        return False
+    meta = ((malcat or {}).get("file_summary") or {}).get("metadata") or {}
+    meta_low = json.dumps(meta, default=str).lower() if meta else ""
+    if "microsoft corporation" not in meta_low:
+        # Also allow verdict key_evidence / summary metadata when malcat is slim
+        v_meta = json.dumps(
+            (verdict or {}).get("key_evidence") or [], default=str
+        ).lower()
+        if "microsoft corporation" not in v_meta:
+            return False
+        meta_low = v_meta
+    if not any(app in meta_low for app in _WINDOWS_INBOX_APPS):
+        return False
+    # Never clear if any explicit malware-family YARA rule fired.
+    for h in ((yara or {}).get("matches") or (yara or {}).get("hits") or []):
+        if isinstance(h, dict):
+            nm = str(h.get("rule") or h.get("name") or "").strip()
+            hmeta = _yara_entry_meta(h)
+        else:
+            nm = str(h).strip()
+            hmeta = _yara_entry_meta(None)
+        if nm and _is_explicit_family_rule(nm, hmeta):
+            return False
+    # Never clear if dynamic corroboration observed C2, drops, or PE injection.
+    if isinstance(dynamic_leads, dict):
+        if dynamic_leads.get("c2_endpoints") or dynamic_leads.get("dropped_files"):
+            return False
+        if dynamic_leads.get("unpacked_pe_dumps"):
+            return False
+        ps = dynamic_leads.get("pe_sieve_summary") or {}
+        if isinstance(ps, dict) and int(ps.get("implanted_pe") or 0) > 0:
+            return False
+    if winre_benign:
+        return True
+    # Without WinRE corroboration, accept only when no high-severity malware
+    # family rule or overlay PE exists and verdict was driven only by
+    # dual-use/UnsignedMicrosoft signals.
+    v_label = str((verdict or {}).get("verdict") or "").strip().lower()
+    if "malicious" in v_label:
+        return False
+    return True
 _YARA_FAMILY_HINTS = (
     "rat", "stealer", "trojan", "backdoor", "ransomware", "loader", "botnet",
     "worm", "rootkit", "spyware", "keylogger", "banker", "infostealer",

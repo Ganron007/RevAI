@@ -1415,10 +1415,10 @@ def _run_payload_feedback_pass(
             "error": None if second.get("ok") else second.get("skipped_reason"),
             "checklist": True,
         })
-        _decompile_payload(payload_path, engine, tools_raw, findings, history)
         _run_payload_sql_pass(payload_path, sha=sha,
                               tools_raw=tools_raw, findings=findings,
                               history=history)
+        _decompile_payload(payload_path, engine, tools_raw, findings, history)
 
 
 def _run_payload_sql_pass(payload_path: str, *, sha: str, tools_raw: dict,
@@ -1486,7 +1486,7 @@ def _run_payload_sql_pass(payload_path: str, *, sha: str, tools_raw: dict,
         gres = gclient.query_binary(
             payload_path,
             "SELECT COUNT(*) OVER() AS n, addr, name FROM funcs ORDER BY addr",
-            max_rows=400, sha=sha or None,
+            max_rows=400, sha=sha or None, timeout=300,
         )
         grows = gres.get("rows") or []
         gcount = int(grows[0].get("n") or len(grows)) if grows else 0
@@ -1568,17 +1568,38 @@ def _decompile_payload(payload_path: str, engine: str, tools_raw: dict,
     ) if isinstance(funcs, dict) else False
     _used_engine = "malcat fn_decompile"
     if decomp.get("license_limited") or not funcs or not _has_usable:
-        stub_addrs = [
-            hex(int(fn["ea"])) for fn in (decomp.get("functions") or [])[:15]
-            if isinstance(fn, dict) and fn.get("ea") is not None
-        ]
+        # Malcat `fn["ea"]` is a raw file offset (e.g. 0x17240), NOT a virtual
+        # address (e.g. sub_417040 -> 0x417040). Radare2/Ghidra expect VAs, so
+        # prefer payload_sql.ghidra.functions VAs and `sub_XXXXXX` names.
+        va_addrs: list[str] = []
+        _pg = ((tools_raw.get("payload_sql") or {}).get("ghidra") or {})
+        for _gfn in (_pg.get("functions") or [])[:15]:
+            if not isinstance(_gfn, dict):
+                continue
+            _ga = _gfn.get("addr")
+            if _ga is not None:
+                try:
+                    _gv = hex(int(str(_ga), 0)) if isinstance(_ga, str) else hex(int(_ga))
+                    if _gv not in va_addrs:
+                        va_addrs.append(_gv)
+                except (TypeError, ValueError):
+                    pass
+        if not va_addrs:
+            for fn in (decomp.get("functions") or [])[:15]:
+                if not isinstance(fn, dict):
+                    continue
+                _nm = str(fn.get("name") or "")
+                _m_va = re.search(r"^(?:sub|func|FUN)_([0-9a-fA-F]{5,16})$", _nm)
+                if _m_va:
+                    _gv = hex(int(_m_va.group(1), 16))
+                    if _gv not in va_addrs:
+                        va_addrs.append(_gv)
         synth: dict[str, dict] = {}
         try:
-            _pg = ((tools_raw.get("payload_sql") or {}).get("ghidra") or {})
             _pg_sid = str(_pg.get("session_id") or "").strip()
-            if _pg_sid and stub_addrs:
+            if _pg_sid and va_addrs:
                 from v2_lib import ghidra_decompile as _gd
-                for _addr in stub_addrs[:10]:
+                for _addr in va_addrs[:10]:
                     _gres = _gd(_pg_sid, _addr)
                     _body = (
                         str(_gres.get("pseudocode") or _gres.get("decompilation") or "").strip()
@@ -1588,22 +1609,42 @@ def _decompile_payload(payload_path: str, engine: str, tools_raw: dict,
                         synth[str(_addr)] = {"name": str(_addr), "decompilation": _body[:4000], "engine": "ghidra_fallback"}
                 if synth:
                     _used_engine = "ghidra_fallback"
-        except Exception:
+        except Exception as _gexc:
+            print(f"[deep_dive_agentic] payload ghidra_fallback error: "
+                  f"{type(_gexc).__name__}: {_gexc}", flush=True)
             synth = {}
         if not synth:
-            try:
-                r2_res = r2_decompile(payload_path, function_addrs=stub_addrs or None)
-                if isinstance(r2_res, dict) and r2_res.get("functions"):
-                    for k, v in (r2_res.get("functions") or {}).items():
-                        body = v.get("pseudocode") or v.get("disasm") or v.get("code") or "" if isinstance(v, dict) else str(v)
-                        if body:
-                            synth[str(k)] = {"name": (v.get("name") if isinstance(v, dict) else str(k)) or str(k), "decompilation": body, "engine": "r2_fallback"}
-                    if synth:
-                        _used_engine = "r2_fallback"
-            except Exception:
-                pass
+            for _attempt_addrs in ([va_addrs[:12]] if va_addrs else []) + [None]:
+                try:
+                    # r2_decompile returns {"r2_ok", "disassembly": {addr: text|dict}, ...}
+                    # (never "functions"); accept either shape safely.
+                    r2_res = r2_decompile(
+                        payload_path, function_addrs=_attempt_addrs, timeout=60
+                    )
+                    if isinstance(r2_res, dict):
+                        _r2_map = r2_res.get("disassembly") or r2_res.get("functions") or {}
+                        if isinstance(_r2_map, dict):
+                            for k, v in list(_r2_map.items())[:15]:
+                                if isinstance(v, dict):
+                                    body = str(v.get("pseudocode") or v.get("disasm") or v.get("code") or "").strip()
+                                    fname = str(v.get("name") or k)
+                                else:
+                                    body = str(v or "").strip()
+                                    fname = str(k)
+                                if body:
+                                    synth[str(k)] = {"name": fname, "decompilation": body[:4000], "engine": "r2_fallback"}
+                        if synth:
+                            _used_engine = "r2_fallback"
+                            break
+                except Exception as _rexc:
+                    print(f"[deep_dive_agentic] payload r2_fallback error: "
+                          f"{type(_rexc).__name__}: {_rexc}", flush=True)
         if synth:
             decomp["decompilations"] = synth
+            decomp["decompilation_rows"] = [
+                {"va": k, "name": v.get("name"), "engine": v.get("engine"), "chars": len(v.get("decompilation") or "")}
+                for k, v in synth.items()
+            ]
             funcs = synth
     ok = bool(funcs)
     chars = sum(len(str((v or {}).get("decompilation") or ""))
