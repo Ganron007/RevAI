@@ -203,7 +203,7 @@ _GENERIC_MARKERS = (
     "schemas.microsoft.com", "www.w3.org", "whale_update.pdb",
 )
 _GENERIC_SOURCE_SUFFIXES = (
-    ".inl", ".cpp", ".hpp", ".cxx", ".pdb", ".obj", ".lib",
+    ".inl", ".cpp", ".hpp", ".cxx", ".obj", ".lib",
 )
 
 _GENERIC_OS_DLLS = {
