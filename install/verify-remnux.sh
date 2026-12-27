@@ -84,15 +84,19 @@ if [[ -f /opt/winre/winre/pipeline.py ]]; then
   else
     warn "WinRE venv missing — python3 -m venv --system-site-packages /opt/winre/venv"
   fi
-  if [[ -f /opt/winre/.env ]]; then
-    ok "WinRE .env present (/opt/winre/.env)"
+  if [[ -f /opt/winre/config/llm.env || -f /opt/winre/config/lab.env ]]; then
+    ok "WinRE split config present (/opt/winre/config/{llm,lab}.env)"
+  elif [[ -f /opt/winre/.env ]]; then
+    ok "WinRE legacy .env present (/opt/winre/.env; consider migrating to config/{llm,lab}.env)"
   else
-    warn "WinRE .env missing — cp /opt/winre/.env.template /opt/winre/.env (fill, never commit)"
+    warn "WinRE config missing — cp /opt/winre/config/*.template /opt/winre/config/ (fill, never commit)"
   fi
-  if grep -qE "^FLARE_HOST=.+" /opt/winre/.env 2>/dev/null; then
-    ok "FlareVM address configured in /opt/winre/.env"
+  if grep -qE "^FLARE_HOST=.+" /opt/winre/config/lab.env 2>/dev/null; then
+    ok "FlareVM address configured in /opt/winre/config/lab.env"
+  elif grep -qE "^FLARE_HOST=.+" /opt/winre/.env 2>/dev/null; then
+    ok "FlareVM address configured in legacy /opt/winre/.env"
   else
-    warn "FlareVM address not in /opt/winre/.env — set it in Console Settings (Dynamic analysis) or FLARE_HOST"
+    warn "FlareVM address not in /opt/winre/config/lab.env (or legacy .env) — set FLARE_HOST or use Console Settings"
   fi
 else
   warn "WinRE not installed (optional) — static-only reports"

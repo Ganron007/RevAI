@@ -3,16 +3,25 @@
 # This script does not route guest traffic or configure FlareVM networking.
 set -euo pipefail
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Run as root: sudo $0 [--guest-ip <flare-ip>] [--host-ip <capture-ip>] [--interface <iface>]" >&2
-  exit 2
-fi
-
 GUEST_IP="${WINRE_GUEST_IP:-}"
 CAPTURE_HOST_IP="${WINRE_CAPTURE_HOST_IP:-}"
 IFACE="${WINRE_ANALYSIS_INTERFACE:-}"
 CONFIG_DIR=/etc/revai
 CONFIG_PATH="$CONFIG_DIR/winre-capture.json"
+
+for _arg in "$@"; do
+  if [[ "$_arg" == "--help" || "$_arg" == "-h" ]]; then
+    echo "Usage: sudo $0 --guest-ip <FLARE_IP> [--host-ip <CAPTURE_HOST_IP>] [--interface <IFACE>]"
+    echo "Env: WINRE_GUEST_IP, WINRE_CAPTURE_HOST_IP, WINRE_ANALYSIS_INTERFACE"
+    echo "If --guest-ip is omitted, FLARE_HOST is read from /opt/winre/config/lab.env or legacy /opt/winre/.env."
+    exit 0
+  fi
+done
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root: sudo $0 [--guest-ip <flare-ip>] [--host-ip <capture-ip>] [--interface <iface>]" >&2
+  exit 2
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

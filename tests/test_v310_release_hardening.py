@@ -65,7 +65,7 @@ def test_setup_remnux_fixes_apt_home_cadre_env_and_winre_ref():
     assert "python3-oletools" not in text
     assert "NEEDRESTART_MODE=l" in text
     assert "SUDO_USER" in text
-    assert 'REVAI_WINRE_REF:-v3.1.0' in text
+    assert 'REVAI_WINRE_REF:-v3.1.1' in text
     assert "config/llm.env" in text
     assert "config/lab.env" in text
     assert "What This Wizard Will Ask You" in text

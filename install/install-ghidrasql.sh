@@ -20,6 +20,8 @@ BIN_DST="${GHIDRASQL_BIN:-/usr/local/bin/ghidrasql}"
 # requires Ghidra 12.2 / JDK 25 and breaks readLock()/writeLock() on 12.1.x).
 LIBGHIDRA_REF="${REVAI_LIBGHIDRA_REF:-v0.0.8}"
 GHIDRASQL_REF="${REVAI_GHIDRASQL_REF:-v0.0.7}"
+LIBXSQL_REF="${REVAI_LIBXSQL_REF:-v1.0.20}"
+FROM_SOURCE="${REVAI_GHIDRASQL_FROM_SOURCE:-0}"
 
 if [[ ! -d "$GHIDRA_INSTALL_DIR" ]] || [[ ! -x "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" && ! -x "$GHIDRA_INSTALL_DIR/support/ghidraRun" ]]; then
   fail "Ghidra not found at $GHIDRA_INSTALL_DIR (need support/analyzeHeadless or ghidraRun)"
@@ -96,11 +98,96 @@ if [[ ! -d "$GHIDRA_INSTALL_DIR/Ghidra/Extensions/LibGhidraHost" ]]; then
 fi
 ok "LibGhidraHost installed"
 
-hdr "Build ghidrasql"
+hdr "Install ghidrasql ($GHIDRASQL_REF)"
+if [[ "$FROM_SOURCE" != "1" && -x "$BIN_DST" ]] && "$BIN_DST" --help >/dev/null 2>&1; then
+  ok "existing ghidrasql binary valid at $BIN_DST"
+  echo ""
+  echo "ghidrasql ready: $BIN_DST"
+  exit 0
+fi
+
+_install_prebuilt_ghidrasql() {
+  local tmp_dir api_url arch asset_info asset_url asset_name archive found
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir:-}"' RETURN
+  api_url="https://api.github.com/repos/0xeb/ghidrasql/releases/tags/${GHIDRASQL_REF}"
+  arch="$(uname -m)"
+  if ! _retry_net curl -fsSL -H "User-Agent: revai-installer" "$api_url" -o "$tmp_dir/release.json"; then
+    warn "Could not query $api_url for prebuilt ghidrasql release"
+    return 1
+  fi
+  asset_info="$(python3 - "$tmp_dir/release.json" "$arch" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+arch = sys.argv[2].lower()
+want_arm = arch in ("aarch64", "arm64")
+cands = []
+for a in data.get("assets") or []:
+    name = str(a.get("name") or "")
+    nl = name.lower()
+    if "linux" not in nl or "seed" in nl:
+        continue
+    if not (nl.endswith(".zip") or nl.endswith(".tar.gz") or nl.endswith(".tgz")):
+        continue
+    is_arm = ("arm64" in nl or "aarch64" in nl)
+    if want_arm != is_arm:
+        continue
+    score = 0 if "cli" in nl else 1
+    cands.append((score, name, str(a.get("browser_download_url") or "")))
+if cands:
+    cands.sort(key=lambda x: (x[0], x[1]))
+    print(f"{cands[0][1]}\t{cands[0][2]}")
+PY
+)"
+  if [[ -z "$asset_info" ]]; then
+    warn "No matching prebuilt Linux asset for arch=$arch on 0xeb/ghidrasql@$GHIDRASQL_REF"
+    return 1
+  fi
+  asset_name="${asset_info%%$'\t'*}"
+  asset_url="${asset_info#*$'\t'}"
+  archive="$tmp_dir/$asset_name"
+  echo "  downloading prebuilt $asset_name ..."
+  _retry_net curl -fsSL -L "$asset_url" -o "$archive" || {
+    warn "Failed downloading $asset_url"
+    return 1
+  }
+  mkdir -p "$tmp_dir/extract"
+  case "${asset_name,,}" in
+    *.zip) unzip -o -q "$archive" -d "$tmp_dir/extract" ;;
+    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$tmp_dir/extract" ;;
+    *) warn "Unsupported archive format: $asset_name"; return 1 ;;
+  esac
+  found="$(find "$tmp_dir/extract" -type f -name ghidrasql | head -1 || true)"
+  if [[ -z "$found" ]]; then
+    warn "ghidrasql binary not found inside $asset_name"
+    return 1
+  fi
+  install -m 0755 "$found" "$BIN_DST"
+  if ! "$BIN_DST" --help >/dev/null 2>&1; then
+    warn "Prebuilt $asset_name failed --help sanity check"
+    rm -f "$BIN_DST"
+    return 1
+  fi
+  ok "installed prebuilt $BIN_DST ($asset_name)"
+  return 0
+}
+
+if [[ "$FROM_SOURCE" != "1" ]] && _install_prebuilt_ghidrasql; then
+  ok "ghidrasql --help OK"
+  echo ""
+  echo "ghidrasql ready: $BIN_DST"
+  exit 0
+fi
+
+hdr "Build ghidrasql from source (pinned libxsql=$LIBXSQL_REF)"
+_sync_repo_ref "$BUILD_ROOT/libxsql" "https://github.com/0xeb/libxsql.git" "$LIBXSQL_REF"
 cd "$BUILD_ROOT/ghidrasql"
 rm -rf build
+# Pass FETCHCONTENT_SOURCE_DIR_LIBXSQL so CMake never floats upstream libxsql main.
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
-  -DGHIDRASQL_LIBGHIDRA_DIR="$BUILD_ROOT/libghidra/cpp"
+  -DGHIDRASQL_LIBGHIDRA_DIR="$BUILD_ROOT/libghidra/cpp" \
+  -DFETCHCONTENT_SOURCE_DIR_LIBXSQL="$BUILD_ROOT/libxsql"
 cmake --build build -j"$(nproc)"
 
 # Locate binary (layout varies by cmake version)
