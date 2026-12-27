@@ -50,15 +50,14 @@ creates `/opt/winre/venv`, installs the driver extras, and scaffolds
 archive at `internal/winre.zip` instead. Without the flag, the step just warns —
 RevAI stays static-only.
 
-When WinRE is present, setup also runs `install/setup-winre-capture.sh`. It
+When WinRE is present, setup also runs `install/setup-winre-capture.sh --guest-ip <FLARE_IP>`. It
 configures `/etc/revai/winre-capture.json` for a run-scoped `tcpdump` capture
-on REMnux's VMnet2 interface, with the exact filter `host 192.168.77.42` and
-promiscuous mode enabled. The default guest and sensor addresses are `.42` and
-`.43`; set `WINRE_GUEST_IP`, `WINRE_CAPTURE_HOST_IP`, and
-`WINRE_ANALYSIS_INTERFACE` when deploying elsewhere. REMnux forwarding remains
-disabled, but the capture setup does not install peer-block rules, redirect
-guest traffic, or act as a DNS/HTTP simulator. It also removes the legacy
-WinRE-specific nftables peer filters that could block guest access to `.43`.
+on the REMnux host-only interface (auto-detected via `ip route get <FLARE_IP>`), with the exact filter `host <FLARE_IP>` and
+promiscuous mode enabled. Set `WINRE_GUEST_IP`, `WINRE_CAPTURE_HOST_IP`, and
+`WINRE_ANALYSIS_INTERFACE` only if you need to override auto-detection. REMnux forwarding remains
+disabled, and the capture setup does not install peer-block rules, redirect
+guest traffic, or act as a DNS/HTTP simulator. It also removes any legacy
+WinRE-specific nftables peer filters.
 
 ### 2. Windows VM (FlareVM)
 
@@ -323,10 +322,10 @@ During the S1 validation campaign (`331bcdf17104`), all four combinations of int
 ## Snapshot Restore & Attestation Loop
 
 To ensure forensic containment and prevent guest pollution between runs, the snapshot gate operates in `enforce` mode:
-1. **Revert Guest:** Revert FlareVM to clean snapshot `GOLD-2026-11-30`:
+1. **Revert Guest (manual operator action):** Revert FlareVM to your clean snapshot (e.g., `CLEAN-GOLD`):
    ```bash
-   vmrun -T ws revertToSnapshot "D:\Virtual Machines\Flare-VM\Flare-VM.vmx" GOLD-2026-11-30
-   vmrun -T ws start "D:\Virtual Machines\Flare-VM\Flare-VM.vmx"
+   vmrun -T ws revertToSnapshot "<PATH_TO_FLARE_VMX>" <SNAPSHOT_NAME>
+   vmrun -T ws start "<PATH_TO_FLARE_VMX>"
    ```
 2. **Verify Connectivity:** Poll SSH until `echo ok` succeeds.
 3. **Attest Clean State:** Run attestation from the control plane:

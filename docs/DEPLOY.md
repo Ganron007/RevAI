@@ -4,7 +4,7 @@ RevAI deploys to a single REMnux VM. The `revai/` package is copied to `/opt/scr
 
 ## Prerequisites
 
-`install/setup-remnux.sh` must have completed successfully. Ghidra, ghidrasql, and LLM config must be in place — see [`PREREQUISITES.md`](PREREQUISITES.md) and [`INSTALL.md`](INSTALL.md). Malcat is optional (pipeline runs with `--skip-malcat`).
+`install/setup-remnux.sh` (interactive wizard supporting `--mode revai-only|combined` and `--link-winre` for Order B re-entry) must have completed successfully. Ghidra, ghidrasql, and LLM config must be in place — see [`PREREQUISITES.md`](PREREQUISITES.md) and [`INSTALL.md`](INSTALL.md). Malcat is optional (pipeline runs with `--skip-malcat`).
 
 ## Configure the environment
 

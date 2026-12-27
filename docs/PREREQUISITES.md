@@ -1,5 +1,17 @@
 # Prerequisites (required before or during setup)
 
+## Before You Run Setup (User Prerequisites)
+
+| # | Category | Requirement | Notes / Fix |
+|---|----------|-------------|-------------|
+| 1 | **Host Machine** | Workstation running VMware Workstation / VirtualBox / KVM; `ssh`, `scp`, `git` | For Combined mode, host also runs `WinRE/install/setup-winre.ps1` |
+| 2 | **VM Baselines** | **REMnux / Ubuntu 24.04** (`>= 8 GB` RAM, `>= 100 GB` disk, Python 3.12/3.13, Node >= 18) + optional **Windows 10 x64 FlareVM** | WinRE detonation targets Windows 10 x64 (not Win11) |
+| 3 | **3-Link Host-Only Network & Air-Gap** | Private host-only subnet connecting `<REMNUX_IP>` and `<FLARE_IP>`; **remove NAT/bridged internet from FlareVM after provisioning** | `setup-winre-capture.sh` auto-detects interface/source IP from `<FLARE_IP>` — no hardcoded subnet |
+| 4 | **Windows OpenSSH ACLs** | FlareVM `sshd` running, inbound TCP/`<FLARE_SSH_PORT>` allowed, key in `C:\ProgramData\ssh\administrators_authorized_keys` | Fix ACL: `icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F"` |
+| 5 | **Optional Commercial Tools** | **IDA Pro** (`/opt/ida`) + **Malcat** (`/opt/malcat`) — both optional; Ghidra-primary works fully without them | **IDA Free trap:** never leave IDA Free installed alongside IDA Pro on FlareVM (shadows IDAPython/idasql) |
+| 6 | **Secrets Strictly Off FlareVM** | Store LLM keys only in `/opt/revai/config/llm.env` (and `/opt/winre/.env` for Combined mode), `chmod 600` | **Never** place `.env` or API keys on the FlareVM guest |
+| 7 | **Manual Base + GOLD Snapshots** | Take a Base snapshot before provisioning and a clean `CLEAN-GOLD` snapshot after `verify-flarevm.ps1` passes (`0 FAIL`) | Snapshot creation & revert are strictly **manual operator actions** |
+
 RevAI expects these on the REMnux analysis VM. `install/setup-remnux.sh`
 installs Python deps and will **build `ghidrasql`** when possible. Two items
 are **vendor / licensed** and must be placed manually.

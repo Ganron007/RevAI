@@ -1,18 +1,52 @@
 #!/usr/bin/env bash
-# Configure REMnux as a passive, run-scoped WinRE VMnet2 packet sensor.
+# Configure REMnux as a passive, run-scoped WinRE host-only packet sensor.
 # This script does not route guest traffic or configure FlareVM networking.
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
-  echo "Run as root: sudo $0" >&2
+  echo "Run as root: sudo $0 [--guest-ip <flare-ip>] [--host-ip <capture-ip>] [--interface <iface>]" >&2
   exit 2
 fi
 
-GUEST_IP="${WINRE_GUEST_IP:-192.168.77.42}"
-CAPTURE_HOST_IP="${WINRE_CAPTURE_HOST_IP:-192.168.77.43}"
+GUEST_IP="${WINRE_GUEST_IP:-}"
+CAPTURE_HOST_IP="${WINRE_CAPTURE_HOST_IP:-}"
 IFACE="${WINRE_ANALYSIS_INTERFACE:-}"
 CONFIG_DIR=/etc/revai
 CONFIG_PATH="$CONFIG_DIR/winre-capture.json"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --guest-ip)
+      GUEST_IP="${2:-}"; shift 2 ;;
+    --guest-ip=*)
+      GUEST_IP="${1#*=}"; shift ;;
+    --host-ip)
+      CAPTURE_HOST_IP="${2:-}"; shift 2 ;;
+    --host-ip=*)
+      CAPTURE_HOST_IP="${1#*=}"; shift ;;
+    --interface)
+      IFACE="${2:-}"; shift 2 ;;
+    --interface=*)
+      IFACE="${1#*=}"; shift ;;
+    --help|-h)
+      echo "Usage: sudo $0 --guest-ip <FLARE_IP> [--host-ip <CAPTURE_HOST_IP>] [--interface <IFACE>]"
+      echo "Env: WINRE_GUEST_IP, WINRE_CAPTURE_HOST_IP, WINRE_ANALYSIS_INTERFACE"
+      echo "If --guest-ip is omitted, FLARE_HOST is read from /opt/winre/.env."
+      exit 0 ;;
+    *)
+      echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Fallback: read FLARE_HOST from /opt/winre/.env (never hardcode a lab IP).
+if [[ -z "$GUEST_IP" && -f /opt/winre/.env ]]; then
+  GUEST_IP="$(awk -F= '/^[[:space:]]*FLARE_HOST[[:space:]]*=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/,""); print; exit}' /opt/winre/.env)"
+fi
+
+[[ -n "$GUEST_IP" ]] || {
+  echo "Missing guest IP. Pass --guest-ip <FLARE_IP>, set WINRE_GUEST_IP, or set FLARE_HOST in /opt/winre/.env." >&2
+  exit 2
+}
 
 valid_ipv4() {
   python3 - "$1" <<'PY'
@@ -24,22 +58,39 @@ except ipaddress.AddressValueError:
 PY
 }
 
-valid_ipv4 "$GUEST_IP" || { echo "Invalid WINRE_GUEST_IP: $GUEST_IP" >&2; exit 2; }
-valid_ipv4 "$CAPTURE_HOST_IP" || { echo "Invalid WINRE_CAPTURE_HOST_IP: $CAPTURE_HOST_IP" >&2; exit 2; }
-[[ "$GUEST_IP" != "$CAPTURE_HOST_IP" ]] || {
-  echo "Guest and capture host IPs must differ" >&2
-  exit 2
-}
+valid_ipv4 "$GUEST_IP" || { echo "Invalid guest IP (WINRE_GUEST_IP): $GUEST_IP" >&2; exit 2; }
 
 for bin in ip sysctl systemctl python3 tcpdump setcap getcap nft; do
   command -v "$bin" >/dev/null || { echo "Required command missing: $bin" >&2; exit 2; }
 done
 
-if [[ -z "$IFACE" ]]; then
+# Auto-detect the local interface and source IP that route to GUEST_IP.
+if [[ -z "$IFACE" || -z "$CAPTURE_HOST_IP" ]]; then
+  _route_line="$(ip -o route get "$GUEST_IP" 2>/dev/null || true)"
+  if [[ -n "$_route_line" ]]; then
+    if [[ -z "$IFACE" ]]; then
+      IFACE="$(awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' <<<"$_route_line")"
+    fi
+    if [[ -z "$CAPTURE_HOST_IP" ]]; then
+      CAPTURE_HOST_IP="$(awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' <<<"$_route_line")"
+    fi
+  fi
+fi
+
+if [[ -z "$IFACE" && -n "$CAPTURE_HOST_IP" ]]; then
   IFACE="$(ip -o -4 addr show | awk -v want="$CAPTURE_HOST_IP" '{split($4,a,"/"); if (a[1] == want) {print $2; exit}}')"
 fi
-[[ -n "$IFACE" ]] || {
-  echo "No interface owns $CAPTURE_HOST_IP; set WINRE_ANALYSIS_INTERFACE" >&2
+if [[ -z "$CAPTURE_HOST_IP" && -n "$IFACE" ]]; then
+  CAPTURE_HOST_IP="$(ip -o -4 addr show dev "$IFACE" | awk '{split($4,a,"/"); print a[1]; exit}')"
+fi
+
+[[ -n "$IFACE" && -n "$CAPTURE_HOST_IP" ]] || {
+  echo "No route or local IPv4 interface reaches $GUEST_IP. Verify host-only networking and pass --interface / --host-ip if needed." >&2
+  exit 2
+}
+valid_ipv4 "$CAPTURE_HOST_IP" || { echo "Invalid capture host IP (WINRE_CAPTURE_HOST_IP): $CAPTURE_HOST_IP" >&2; exit 2; }
+[[ "$GUEST_IP" != "$CAPTURE_HOST_IP" ]] || {
+  echo "Guest and capture host IPs must differ" >&2
   exit 2
 }
 ip -o link show dev "$IFACE" | grep -Fq 'state UP' || {

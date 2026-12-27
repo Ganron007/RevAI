@@ -174,6 +174,8 @@ Distinctive capabilities — the things that set RevAI apart. For the full featu
 
 ## Quickstart
 
+Read [`docs/PREREQUISITES.md`](docs/PREREQUISITES.md) (7-category checklist) and [`docs/INSTALL.md`](docs/INSTALL.md) (3 deployment modes: RevAI Only, WinRE Only, Combined Order A / Order B) first.
+
 ### 1. Clone & install
 
 ```bash

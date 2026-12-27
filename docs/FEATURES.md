@@ -6,11 +6,9 @@ presence describes the implementation; it does not certify the current source
 revision or every sample path. The case studies retain run-specific evidence
 and historical results.
 
-## Current validation state — 2026-12-22
+## Current validation state — 2026-12-26 (v3.0.x)
 
-RevAI `v2.0.0` (WinRE `v2.0.0` / `GOLD-2026-11-30` synced) is deployed on the reference REMnux runtime (`.43`) via `deploy-manifest.json` pruning sync (`2,554` files, receipt written), and its preflight smoke + `verify_pipeline.py` (**12/12 checks, 0 failures, 0 warnings**) pass cleanly.
-The authoritative test suite on the reference REMnux VM reports **1,567 passed, 9 skipped** (0 failures; `verify-release.sh` PASS).
-Live `v2.0.0` Stage 3 3-approach E2E (`virussign.com_01f676d3f95a70f66a78c02fa4534c2d.vir` / `2a02b50282ab…`, PE32 UPX 4.22 libcurl uploader): Approach 1 Standalone (`REVAI_WINRE_RUN=0`: `re_seconds=801.6s`, `publish_seconds=229.6s`, `re_share_pct=77.73%`, `9/9` domains, `100` payload functions decompiled, `rule.yar` compiles & matches, `rule.yml` valid Sigma); Approach 2 Companion (`REVAI_WINRE_RUN=1`: `re_seconds=991.1s`, `publish_seconds=206.8s`, `re_share_pct=82.74%`, `winre_dynamic=True` correlated `run_id=c70e5d48…`, `124,851` chars dynamic evidence, `RE-4` `winre_runtime_leads.json` corroborating `wecan.hasthe.technology` + `rifaien2-fRBVsyOXdPnOAAHS.exe`, `REPORT-MASTER-v3.md` `ok=True` `0` uncited/`0` unverified IoCs, `674/760` supported claims); Approach 3 WinRE Standalone (`static` `64/64`, `agentic` `65/65`, `dbg` `71/71` OEP `0x401130`, `dynamic` `95/95` with `384` Frida events + `pe-sieve` + FakeNet PCAP + `37.1 MB` casepack). Both Console UIs pass Desktop + Mobile Playwright E2E with `0` console/page errors.
+RevAI `v3.0.0` (`40dccde`, paired with WinRE `0b43c00`) is live-verified across all 4 benchmark lanes (`da5807bb0997` benign `notepad.exe`, `70b500bbfe9f` trojanized Whale, `2a02b50282ab` UPX uploader, `8263fcdd1fd7` `s03.exe`). `verify_pipeline.py` passes **12/12 checks, 0 failures, 0 warnings**. First-time onboarding wizards (`setup-remnux.sh --mode|--link-winre`, dynamic `setup-winre-capture.sh`, and WinRE `install\setup-winre.ps1`) land in `v3.0.1`.
 
 Validated live across:
 - **S1 (`331bcdf17104`) 8-sample campaign & 4-mode matrix:** Mode (a) RevAI Agentic + WinRE, Mode (b) RevAI Scripted + WinRE (**0.47% violation rate**, 7 / 1,491 claims), Mode (c) Standalone WinRE Dynamic (**0%**, `all_green: true`), and Mode (d) Standalone WinRE Agentic-DBG (**0%**, `all_green: true`).

@@ -1,5 +1,25 @@
 # Installation
 
+## Before You Run Setup (User Prerequisites)
+
+Confirm all 7 items in [`PREREQUISITES.md`](PREREQUISITES.md) before running setup:
+1. Host workstation with `ssh`/`scp`/`git` (and hypervisor).
+2. Ubuntu 24.04 / REMnux VM (`>= 8 GB` RAM, `>= 100 GB` disk) + optional Windows 10 x64 FlareVM.
+3. Host-only network linking `<REMNUX_IP>` and `<FLARE_IP>` (air-gap FlareVM after setup).
+4. FlareVM OpenSSH `administrators_authorized_keys` ACLs (`SYSTEM:F`, `Administrators:F`).
+5. Optional IDA Pro / Malcat (Ghidra-primary works fully free; avoid IDA Free shadowing IDA Pro).
+6. Secrets kept strictly on REMnux (`/opt/revai/config/llm.env`, `/opt/winre/.env`, `chmod 600`) — never on FlareVM.
+7. Manual `Base` and `CLEAN-GOLD` hypervisor snapshots.
+
+## Deployment Modes (3 Supported Paths)
+
+| Mode | Command(s) |
+|---|---|
+| **1. RevAI Standalone Only** | `sudo ./install/setup-remnux.sh --mode revai-only` (static RE + Web UI `http://<REMNUX_IP>:5000`) |
+| **2. WinRE Standalone Only** | Run `install\setup-winre.ps1 -Mode standalone` in the [WinRE](https://github.com/Ganron007/WinRE) repo (Host UI `:5001` + FlareVM) |
+| **3A. Combined — Order A** *(WinRE already on FlareVM)* | Run `sudo ./install/setup-remnux.sh --mode combined --flare-host <FLARE_IP> --flare-user <FLARE_USER> --flare-ssh-key <SSH_KEY_PATH>` — auto-detects `C:\WinRE`, checks `.clean_snapshot`, configures passive capture & runs `smoke_flare.py` |
+| **3B. Combined — Order B** *(RevAI installed first, WinRE later)* | 1) Run `sudo ./install/setup-remnux.sh --mode revai-only` (or `--mode combined`) on REMnux<br>2) Run `powershell -ExecutionPolicy Bypass -File install\setup-winre.ps1 -Mode combined` on your Windows Host<br>3) Re-link idempotently on REMnux: `sudo ./install/setup-remnux.sh --link-winre --flare-host <FLARE_IP> --flare-user <FLARE_USER>` |
+
 ## Requirements
 
 - REMnux (Ubuntu 24.04 LTS-based) or equivalent isolated Ubuntu 24.04 analysis VM.

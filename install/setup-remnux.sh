@@ -3,29 +3,76 @@
 # Run as root or with sudo.
 #
 # Usage:
-#   sudo ./install/setup-remnux.sh
-#   sudo ./install/setup-remnux.sh --non-interactive   # skip prompts (or --yes / REVAI_NON_INTERACTIVE=1)
+#   sudo ./install/setup-remnux.sh                                  # interactive wizard
+#   sudo ./install/setup-remnux.sh --mode revai-only                # static RE only
+#   sudo ./install/setup-remnux.sh --mode combined --flare-host <IP>
+#   sudo ./install/setup-remnux.sh --link-winre                     # link/verify WinRE only (Order B re-entry)
+#   sudo ./install/setup-remnux.sh --non-interactive                # skip prompts (or --yes / REVAI_NON_INTERACTIVE=1)
 #
-# See docs/PREREQUISITES.md for Malcat (vendor) and Ghidra expectations.
+# See docs/PREREQUISITES.md for prerequisites, Malcat (vendor), and Ghidra expectations.
 
 set -euo pipefail
 
 NON_INTERACTIVE="${REVAI_NON_INTERACTIVE:-0}"
-for _arg in "$@"; do
-  case "$_arg" in
-    --non-interactive|--yes|-y) NON_INTERACTIVE=1 ;;
+SETUP_MODE="${REVAI_SETUP_MODE:-}"
+LINK_WINRE_ONLY=0
+FLARE_HOST="${FLARE_HOST:-}"
+FLARE_USER="${FLARE_USER:-FLARE-VM}"
+FLARE_SSH_KEY="${FLARE_SSH_KEY:-}"
+FLARE_SSH_PORT="${FLARE_SSH_PORT:-22}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --non-interactive|--yes|-y) NON_INTERACTIVE=1; shift ;;
+    --mode) SETUP_MODE="${2:-}"; shift 2 ;;
+    --mode=*) SETUP_MODE="${1#*=}"; shift ;;
+    --link-winre) LINK_WINRE_ONLY=1; shift ;;
+    --flare-host) FLARE_HOST="${2:-}"; shift 2 ;;
+    --flare-host=*) FLARE_HOST="${1#*=}"; shift ;;
+    --flare-user) FLARE_USER="${2:-}"; shift 2 ;;
+    --flare-user=*) FLARE_USER="${1#*=}"; shift ;;
+    --flare-ssh-key) FLARE_SSH_KEY="${2:-}"; shift 2 ;;
+    --flare-ssh-key=*) FLARE_SSH_KEY="${1#*=}"; shift ;;
+    --flare-ssh-port) FLARE_SSH_PORT="${2:-}"; shift 2 ;;
+    --flare-ssh-port=*) FLARE_SSH_PORT="${1#*=}"; shift ;;
     --help|-h)
-      echo "Usage: sudo $0 [--non-interactive|--yes|-y]"
-      echo "Env: REVAI_NON_INTERACTIVE=1 REVAI_WITH_WINRE=1 REVAI_IDA_DIR=/opt/ida REVAI_MALCAT_DIR=/opt/malcat"
+      cat <<'HELP'
+Usage: sudo ./install/setup-remnux.sh [OPTIONS]
+
+Options:
+  --mode revai-only|combined   Select deployment topology (skips topology prompt)
+  --link-winre                 Only configure/verify /opt/winre, FlareVM SSH & passive capture (Order B re-entry)
+  --flare-host <IP>            FlareVM host-only IP address
+  --flare-user <USER>          FlareVM SSH user (default: FLARE-VM)
+  --flare-ssh-key <PATH>       SSH private key path for FlareVM
+  --flare-ssh-port <PORT>      FlareVM SSH port (default: 22)
+  --non-interactive, --yes, -y Skip interactive prompts (or set REVAI_NON_INTERACTIVE=1)
+  --help, -h                   Show this help
+
+Environment:
+  REVAI_NON_INTERACTIVE=1  REVAI_SETUP_MODE=revai-only|combined
+  REVAI_WITH_WINRE=1       REVAI_WINRE_REF=<tag-or-branch>
+  REVAI_IDA_DIR=/opt/ida   REVAI_MALCAT_DIR=/opt/malcat
+  REVAI_WINRE_DIR=/opt/winre
+HELP
       exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (try --help)" >&2
+      exit 2
       ;;
   esac
 done
 
+if [[ -n "$SETUP_MODE" && "$SETUP_MODE" != "revai-only" && "$SETUP_MODE" != "combined" ]]; then
+  echo "Invalid --mode '$SETUP_MODE' (expected revai-only or combined)" >&2
+  exit 2
+fi
+
 if [[ -t 1 ]]; then
-  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
+  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 else
-  RED=''; GREEN=''; YELLOW=''; NC=''
+  RED=''; GREEN=''; YELLOW=''; CYAN=''; NC=''
 fi
 ok()   { echo -e "${GREEN}[OK]${NC}   $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -38,6 +85,294 @@ IDA_DIR="${REVAI_IDA_DIR:-/opt/ida}"
 MALCAT_DIR="${REVAI_MALCAT_DIR:-/opt/malcat}"
 WINRE_DIR="${REVAI_WINRE_DIR:-/opt/winre}"
 WITH_WINRE="${REVAI_WITH_WINRE:-0}"
+[[ "$SETUP_MODE" == "combined" ]] && WITH_WINRE=1
+[[ "$SETUP_MODE" == "revai-only" ]] && WITH_WINRE=0
+
+_read_env_val() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  awk -F= -v k="$key" '$1 ~ "^[[:space:]]*" k "[[:space:]]*$" {sub(/^[^=]*=/,""); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/,""); print; exit}' "$file"
+}
+
+_upsert_env_kv() {
+  local file="$1" key="$2" val="$3"
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
+  python3 - "$file" "$key" "$val" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+k, v = sys.argv[2], sys.argv[3]
+lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+out, found = [], False
+for ln in lines:
+    if ln.lstrip().startswith(f"{k}="):
+        out.append(f"{k}={v}")
+        found = True
+    else:
+        out.append(ln)
+if not found:
+    out.append(f"{k}={v}")
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+  chmod 600 "$file" 2>/dev/null || true
+}
+
+_print_winre_ssh_help() {
+  local pub_hint="$1"
+  cat <<EOF
+
+  [FlareVM OpenSSH / Network Troubleshooting — 3-Link Check]
+  1. Confirm FlareVM is reachable on the host-only network (same subnet as REMnux).
+  2. On FlareVM (Admin PowerShell), ensure sshd is running and allows your key:
+       Start-Service sshd; Set-Service -Name sshd -StartupType Automatic
+       Add-Content -Path C:\ProgramData\ssh\administrators_authorized_keys -Value '$pub_hint'
+       icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F"
+       Restart-Service sshd
+  3. Confirm Windows Firewall permits inbound TCP/$FLARE_SSH_PORT from this REMnux host.
+EOF
+}
+
+_install_winre_clone() {
+  if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+    ok "WinRE control plane already present at $WINRE_DIR"
+    return 0
+  fi
+  local _winre_ok=0
+  local _ref="${REVAI_WINRE_REF:-}"
+  if [[ -f "$REPO_ROOT/internal/winre.zip" ]]; then
+    mkdir -p "$WINRE_DIR"
+    if unzip -o -q "$REPO_ROOT/internal/winre.zip" -d "$WINRE_DIR"; then _winre_ok=1; fi
+  elif command -v git >/dev/null 2>&1; then
+    local _repo_url="${REVAI_WINRE_REPO:-https://github.com/Ganron007/WinRE.git}"
+    if [[ -n "$_ref" ]]; then
+      if git clone --depth 1 --branch "$_ref" "$_repo_url" "$WINRE_DIR" >/dev/null 2>&1; then
+        _winre_ok=1
+      else
+        warn "Failed to clone WinRE ref '$_ref' — retrying default branch 'master'"
+        rm -rf "$WINRE_DIR"
+      fi
+    fi
+    if [[ "$_winre_ok" != "1" ]]; then
+      if git clone --depth 1 --branch master "$_repo_url" "$WINRE_DIR" >/dev/null 2>&1; then
+        _winre_ok=1
+      fi
+    fi
+  fi
+  if [[ "$_winre_ok" != "1" ]]; then
+    warn "WinRE install failed (optional) — static-only; see docs/WINRE-REMOTE.md"
+    return 1
+  fi
+  python3 -m venv --system-site-packages "$WINRE_DIR/venv" >/dev/null 2>&1 || true
+  if [[ -x "$WINRE_DIR/venv/bin/pip" ]]; then
+    if [[ -f "$WINRE_DIR/requirements-host.txt" ]]; then
+      "$WINRE_DIR/venv/bin/pip" install -q -r "$WINRE_DIR/requirements-host.txt" >/dev/null 2>&1 \
+        || {
+          warn "WinRE requirements-host.txt install failed — retrying core agentic subset"
+          "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
+            langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
+        }
+    else
+      "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
+        langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
+    fi
+  fi
+  if [[ ! -f "$WINRE_DIR/.env" && -f "$WINRE_DIR/.env.template" ]]; then
+    cp "$WINRE_DIR/.env.template" "$WINRE_DIR/.env"
+    chmod 600 "$WINRE_DIR/.env" 2>/dev/null || true
+    ok "WinRE .env scaffolded ($WINRE_DIR/.env) — fill in your own values, never commit"
+  fi
+  chown -R remnux:remnux "$WINRE_DIR" 2>/dev/null || true
+  ok "WinRE installed at $WINRE_DIR (control plane)"
+  return 0
+}
+
+_configure_winre_link() {
+  hdr "WinRE Companion Linking (Order A / Order B Auto-Detection)"
+  _install_winre_clone || return 0
+
+  local _existing_env="$WINRE_DIR/.env"
+  [[ -z "$FLARE_HOST" ]] && FLARE_HOST="$(_read_env_val "$_existing_env" "FLARE_HOST")"
+  local _eu; _eu="$(_read_env_val "$_existing_env" "FLARE_USER")"
+  [[ -n "$_eu" && "$FLARE_USER" == "FLARE-VM" ]] && FLARE_USER="$_eu"
+  local _ep; _ep="$(_read_env_val "$_existing_env" "FLARE_SSH_PORT")"
+  [[ -n "$_ep" && "$FLARE_SSH_PORT" == "22" ]] && FLARE_SSH_PORT="$_ep"
+  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="$(_read_env_val "$_existing_env" "FLARE_SSH_KEY")"
+  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="/home/remnux/.ssh/winre_ed25519"
+
+  while true; do
+    if [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+      read -r -p "  FlareVM host-only IP [${FLARE_HOST:-none}]: " _in_host || true
+      [[ -n "${_in_host:-}" ]] && FLARE_HOST="$_in_host"
+      read -r -p "  FlareVM SSH user [${FLARE_USER}]: " _in_user || true
+      [[ -n "${_in_user:-}" ]] && FLARE_USER="$_in_user"
+      read -r -p "  FlareVM SSH port [${FLARE_SSH_PORT}]: " _in_port || true
+      [[ -n "${_in_port:-}" ]] && FLARE_SSH_PORT="$_in_port"
+      read -r -p "  SSH private key path [${FLARE_SSH_KEY}]: " _in_key || true
+      [[ -n "${_in_key:-}" ]] && FLARE_SSH_KEY="$_in_key"
+    fi
+
+    if [[ -z "$FLARE_HOST" ]]; then
+      warn "FLARE_HOST not provided — deferring WinRE linking. Re-run later with:"
+      warn "  sudo ./install/setup-remnux.sh --link-winre --flare-host <FLARE_IP>"
+      return 0
+    fi
+
+    if [[ ! -f "$FLARE_SSH_KEY" ]]; then
+      if [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+        read -r -p "  SSH key '$FLARE_SSH_KEY' not found. Generate an ed25519 key now? [Y/n]: " _gen_k || true
+        case "${_gen_k:-Y}" in
+          [Nn]*) warn "Continuing without key generation — linking deferred." ; return 0 ;;
+          *)
+            mkdir -p "$(dirname "$FLARE_SSH_KEY")"
+            ssh-keygen -t ed25519 -N "" -f "$FLARE_SSH_KEY" >/dev/null
+            chown remnux:remnux "$FLARE_SSH_KEY" "${FLARE_SSH_KEY}.pub" 2>/dev/null || true
+            chmod 600 "$FLARE_SSH_KEY"
+            ok "Generated SSH key: $FLARE_SSH_KEY"
+            _print_winre_ssh_help "$(cat "${FLARE_SSH_KEY}.pub")"
+            read -r -p "  Press Enter once the key is added to FlareVM (or type 'skip' to defer): " _wait_k || true
+            [[ "${_wait_k:-}" == "skip" ]] && return 0
+            ;;
+        esac
+      else
+        warn "SSH key '$FLARE_SSH_KEY' missing — deferring WinRE live check"
+        _upsert_env_kv "$_existing_env" "FLARE_HOST" "$FLARE_HOST"
+        _upsert_env_kv "$_existing_env" "FLARE_USER" "$FLARE_USER"
+        _upsert_env_kv "$_existing_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
+        _upsert_env_kv "$_existing_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
+        return 0
+      fi
+    fi
+
+    _upsert_env_kv "$_existing_env" "FLARE_HOST" "$FLARE_HOST"
+    _upsert_env_kv "$_existing_env" "FLARE_USER" "$FLARE_USER"
+    _upsert_env_kv "$_existing_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
+    _upsert_env_kv "$_existing_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
+    chown remnux:remnux "$_existing_env" 2>/dev/null || true
+
+    echo -e "  ${CYAN}[TEST]${NC} Probing SSH ${FLARE_USER}@${FLARE_HOST}:${FLARE_SSH_PORT} ..."
+    _probe_out="$(ssh -p "$FLARE_SSH_PORT" -i "$FLARE_SSH_KEY" \
+      -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+      "${FLARE_USER}@${FLARE_HOST}" \
+      'powershell -NoProfile -Command "if (Test-Path C:\WinRE\winre\pipeline.py) { \"HAS_WINRE\" } else { \"NO_WINRE\" }; if (Test-Path C:\WinRE\.clean_snapshot) { \"HAS_MARKER\" } else { \"NO_MARKER\" }"' \
+      2>/dev/null || true)"
+
+    if grep -q 'HAS_WINRE' <<<"$_probe_out"; then
+      ok "Order A detected: WinRE is already installed on FlareVM ($FLARE_HOST)"
+      if grep -q 'HAS_MARKER' <<<"$_probe_out"; then
+        ok "FlareVM clean-snapshot marker present (C:\\WinRE\\.clean_snapshot)"
+      else
+        warn "C:\\WinRE\\.clean_snapshot missing — finish setup-flarevm.ps1 and take a clean GOLD snapshot"
+      fi
+      if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
+        "$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" \
+          && ok "Passive tcpdump capture configured for $FLARE_HOST" \
+          || warn "Passive capture setup failed — verify host-only routing to $FLARE_HOST"
+      fi
+      if [[ -x "$WINRE_DIR/venv/bin/python" && -f "$WINRE_DIR/ops/smoke_flare.py" ]]; then
+        (cd "$WINRE_DIR" && set -a && . "$WINRE_DIR/.env" && set +a && "$WINRE_DIR/venv/bin/python" ops/smoke_flare.py) \
+          && ok "WinRE smoke_flare.py passed" \
+          || warn "smoke_flare.py reported warnings/failures — review output above"
+      fi
+      break
+    elif grep -q 'NO_WINRE' <<<"$_probe_out"; then
+      ok "Order B detected: FlareVM is reachable, but C:\\WinRE is not provisioned yet"
+      if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
+        "$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" \
+          && ok "Passive tcpdump capture pre-configured for $FLARE_HOST" \
+          || warn "Passive capture setup failed — verify host-only routing to $FLARE_HOST"
+      fi
+      warn "Next step on your Windows Host: run  powershell -ExecutionPolicy Bypass -File install\\setup-winre.ps1"
+      warn "Then re-link here with:  sudo ./install/setup-remnux.sh --link-winre"
+      break
+    else
+      warn "Could not reach ${FLARE_USER}@${FLARE_HOST}:${FLARE_SSH_PORT} via BatchMode SSH."
+      local _pub="<your public key>"
+      [[ -f "${FLARE_SSH_KEY}.pub" ]] && _pub="$(cat "${FLARE_SSH_KEY}.pub")"
+      _print_winre_ssh_help "$_pub"
+      if [[ "$NON_INTERACTIVE" == "1" || ! -t 0 ]]; then
+        warn "Deferring WinRE linking (RevAI static setup continues normally)."
+        break
+      fi
+      read -r -p "  Retry FlareVM connection? [y/N]: " _retry || true
+      case "${_retry:-N}" in
+        [Yy]*) continue ;;
+        *) warn "Deferred WinRE linking. Re-run later with: sudo ./install/setup-remnux.sh --link-winre" ; break ;;
+      esac
+    fi
+  done
+}
+
+# =========================================================================
+# Upfront Pre-Flight Check (Objective 1 Gate)
+# =========================================================================
+hdr "Pre-Flight Check"
+[[ $EUID -eq 0 ]] || fail "Run as root: sudo ./install/setup-remnux.sh"
+if [[ -f /etc/os-release ]]; then
+  _os_id="$(. /etc/os-release && echo "${PRETTY_NAME:-$ID}")"
+  if grep -qiE 'ubuntu 24\.04|remnux' /etc/os-release; then ok "OS: $_os_id"
+  else warn "OS '$_os_id' (tested target: Ubuntu 24.04 / REMnux)"
+  fi
+fi
+_mem_gb="$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ "${_mem_gb:-0}" -ge 8 ]]; then ok "RAM: ${_mem_gb} GB"
+else warn "RAM: ${_mem_gb} GB (< 8 GB recommended for Ghidra/SQL)"
+fi
+_disk_gb="$(df -BG /opt 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || echo 0)"
+if [[ "${_disk_gb:-0}" -ge 40 ]]; then ok "Free disk (/opt): ${_disk_gb} GB"
+else warn "Free disk (/opt): ${_disk_gb} GB (< 40 GB recommended)"
+fi
+if command -v python3 >/dev/null 2>&1; then
+  _pyv="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  if [[ "$_pyv" == "3.12" || "$_pyv" == "3.13" ]]; then ok "Python: $_pyv"
+  else warn "Python $_pyv detected (tested: 3.12 / 3.13)"
+  fi
+else
+  warn "python3 not found (fix: sudo apt-get update && sudo apt-get install -y python3 python3-venv python3-pip)"
+fi
+if command -v node >/dev/null 2>&1; then
+  _nv="$(node -v | sed 's/^v//;s/\..*//')"
+  if [[ "${_nv:-0}" -ge 18 ]]; then ok "Node.js: $(node -v)"
+  else warn "Node.js $(node -v) (< 18; Step 1 will attempt Node 20 upgrade)"
+  fi
+else
+  warn "Node.js missing (Step 1 will install Node 20 for the Console UI)"
+fi
+if command -v timedatectl >/dev/null 2>&1; then
+  if timedatectl status 2>/dev/null | grep -qi 'System clock synchronized: yes'; then ok "Clock synchronized"
+  else warn "Clock not synchronized (fix: sudo timedatectl set-ntp true)"
+  fi
+fi
+if curl -fsSL --max-time 5 https://github.com >/dev/null 2>&1; then ok "Internet reachable"
+else warn "Internet unreachable — apt/pip/git downloads may fail (offline caches still work)"
+fi
+
+# Fast idempotent --link-winre re-entry (Order B)
+if [[ "$LINK_WINRE_ONLY" == "1" ]]; then
+  _configure_winre_link
+  exit 0
+fi
+
+# Interactive Deployment Topology Prompt (Objective 2 Gate)
+if [[ -z "$SETUP_MODE" && "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  hdr "Deployment Topology"
+  echo "  [1] RevAI Standalone Only (REMnux static RE, Web UI :5000)"
+  echo "  [2] Combined RevAI + WinRE (REMnux static RE + FlareVM dynamic companion)"
+  _def_mode="1"
+  if [[ -f "$WINRE_DIR/winre/pipeline.py" || "$WITH_WINRE" == "1" ]]; then _def_mode="2"; fi
+  read -r -p "  Choose mode [${_def_mode}]: " _mode_in || true
+  case "${_mode_in:-$_def_mode}" in
+    2|combined) SETUP_MODE="combined"; WITH_WINRE=1 ;;
+    *) SETUP_MODE="revai-only"; WITH_WINRE=0 ;;
+  esac
+  ok "Selected topology: $SETUP_MODE"
+elif [[ -z "$SETUP_MODE" ]]; then
+  if [[ "$WITH_WINRE" == "1" || -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+    SETUP_MODE="combined"; WITH_WINRE=1
+  else
+    SETUP_MODE="revai-only"
+  fi
+fi
 
 # =========================================================================
 hdr "Tool & Companion Inventory"
@@ -535,76 +870,14 @@ hdr "Step 11/13 — Dynamic companion (WinRE — OPTIONAL, soft-fail)"
 # =========================================================================
 # RevAI is static-first. WinRE (github.com/Ganron007/WinRE) adds optional
 # Windows detonation on an isolated FlareVM; without it the pipeline and the
-# reports are unchanged (dynamic corroboration is presence-gated). Install it
-# here with:
-#     REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh
-# or drop a WinRE archive at internal/winre.zip (air-gapped installs).
-if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
-  ok "WinRE present at $WINRE_DIR"
-elif [[ "$WITH_WINRE" != "1" && ! -f "$REPO_ROOT/internal/winre.zip" ]]; then
-  warn "WinRE not installed (optional) — static-only reports"
-  warn "Enable dynamic analysis with: REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh"
+# reports are unchanged (dynamic corroboration is presence-gated).
+if [[ "$WITH_WINRE" == "1" || -f "$WINRE_DIR/winre/pipeline.py" || -f "$REPO_ROOT/internal/winre.zip" ]]; then
+  _configure_winre_link
+  warn "LLM:   WinRE keeps its own configuration in $WINRE_DIR/.env (chmod 600)."
+  warn "       The FlareVM itself must NOT hold any LLM configuration."
 else
-  _winre_ok=0
-  if [[ -f "$REPO_ROOT/internal/winre.zip" ]]; then
-    mkdir -p "$WINRE_DIR"
-    if unzip -o -q "$REPO_ROOT/internal/winre.zip" -d "$WINRE_DIR"; then _winre_ok=1; fi
-  elif command -v git >/dev/null 2>&1; then
-    if git clone --depth 1 --branch "${REVAI_WINRE_REF:-master}" \
-        "${REVAI_WINRE_REPO:-https://github.com/Ganron007/WinRE.git}" "$WINRE_DIR" >/dev/null 2>&1; then
-      _winre_ok=1
-    fi
-  fi
-  if [[ "$_winre_ok" == "1" ]]; then
-    # System-site-packages so WinRE reuses the RevAI-installed deps (pefile, ...).
-    python3 -m venv --system-site-packages "$WINRE_DIR/venv" >/dev/null 2>&1 || true
-    if [[ -x "$WINRE_DIR/venv/bin/pip" ]]; then
-      if [[ -f "$WINRE_DIR/requirements-host.txt" ]]; then
-        "$WINRE_DIR/venv/bin/pip" install -q -r "$WINRE_DIR/requirements-host.txt" >/dev/null 2>&1 \
-          || {
-            warn "WinRE requirements-host.txt install failed — retrying core agentic subset"
-            "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
-              langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
-          }
-      else
-        "$WINRE_DIR/venv/bin/pip" install -q langgraph langchain-openai \
-          langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
-      fi
-    fi
-    if [[ ! -f "$WINRE_DIR/.env" && -f "$WINRE_DIR/.env.template" ]]; then
-      cp "$WINRE_DIR/.env.template" "$WINRE_DIR/.env"
-      chmod 600 "$WINRE_DIR/.env" 2>/dev/null || true
-      ok "WinRE .env scaffolded ($WINRE_DIR/.env) — fill in your own values, never commit"
-    fi
-    chown -R remnux:remnux "$WINRE_DIR" 2>/dev/null || true
-    ok "WinRE installed at $WINRE_DIR (control plane)"
-    warn "Next: set up the FlareVM side (WinRE install/setup-flarevm.ps1), then"
-    warn "      Console -> Settings -> Dynamic analysis (WinRE): address, user, SSH key"
-    warn "      (or env: FLARE_HOST / FLARE_USER / FLARE_SSH_KEY)"
-    warn "LLM:   WinRE keeps its own configuration, separate from RevAI's llm.env."
-    warn "      Set WINRE_LLM_BASE_URL/MODEL/API_KEY/REASONING in $WINRE_DIR/.env (600)."
-    warn "      The FlareVM itself must NOT hold any LLM configuration."
-  else
-    warn "WinRE install failed (optional) — static-only; see docs/WINRE-REMOTE.md"
-  fi
-fi
-
-# =========================================================================
-# Optional WinRE passive VMnet2 packet capture
-# =========================================================================
-# When WinRE is installed, REMnux passively observes guest packets on VMnet2.
-# Flare keeps its own route, DNS, FakeNet, and peer access; REMnux does not act
-# as its gateway or modify the guest-facing firewall.
-if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
-  if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
-    if "$REPO_ROOT/install/setup-winre-capture.sh"; then
-      ok "WinRE passive tcpdump capture configured; Flare network settings are unchanged"
-    else
-      warn "WinRE passive tcpdump capture setup failed; remote dynamic capture is not ready"
-    fi
-  else
-    warn "setup-winre-capture.sh missing; WinRE passive capture not configured"
-  fi
+  warn "WinRE not installed (optional) — static-only reports"
+  warn "Enable later with: sudo ./install/setup-remnux.sh --link-winre --flare-host <FLARE_IP>"
 fi
 
 # =========================================================================
@@ -676,6 +949,43 @@ print("core imports OK")
 PY
 ok "core imports OK (including z3)"
 
+# Interactive optional LLM config scaffold (chmod 600, never echoed)
+if [[ ! -f /opt/revai/config/llm.env && "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  hdr "Optional LLM Configuration (/opt/revai/config/llm.env)"
+  read -r -p "  Scaffold /opt/revai/config/llm.env now? [y/N]: " _llm_go || true
+  case "${_llm_go:-N}" in
+    [Yy]*)
+      read -r -p "  REVAI_LLM_BASE_URL (e.g. https://api.openai.com/v1): " _llm_url || true
+      read -r -p "  REVAI_LLM_MODEL (e.g. gpt-4.1-mini): " _llm_model || true
+      read -r -s -p "  REVAI_LLM_API_KEY (hidden): " _llm_key || true
+      echo ""
+      if [[ -n "${_llm_url:-}" && -n "${_llm_model:-}" ]]; then
+        mkdir -p /opt/revai/config
+        _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_BASE_URL" "$_llm_url"
+        _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_MODEL" "$_llm_model"
+        [[ -n "${_llm_key:-}" ]] && _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_API_KEY" "$_llm_key"
+        chown remnux:remnux /opt/revai/config/llm.env 2>/dev/null || true
+        chmod 600 /opt/revai/config/llm.env 2>/dev/null || true
+        ok "Wrote /opt/revai/config/llm.env (mode 600)"
+        if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+          read -r -p "  Mirror these same LLM settings into $WINRE_DIR/.env? [y/N]: " _llm_mir || true
+          case "${_llm_mir:-N}" in
+            [Yy]*)
+              _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_BASE_URL" "$_llm_url"
+              _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_MODEL" "$_llm_model"
+              [[ -n "${_llm_key:-}" ]] && _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_API_KEY" "$_llm_key"
+              chown remnux:remnux "$WINRE_DIR/.env" 2>/dev/null || true
+              ok "Mirrored LLM settings into $WINRE_DIR/.env (mode 600)"
+              ;;
+          esac
+        fi
+      else
+        warn "Skipped llm.env (URL or model empty)"
+      fi
+      ;;
+  esac
+fi
+
 # =========================================================================
 hdr "Setup summary"
 # =========================================================================
@@ -725,8 +1035,8 @@ WINRE_NEXT
 else
   cat <<'WINRE_OPT'
 
-Optional dynamic analysis:
-  REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh
+Optional dynamic analysis (add later without reinstalling RevAI):
+  sudo ./install/setup-remnux.sh --link-winre --flare-host <FLARE_IP> --flare-user <FLARE_USER>
   (see docs/WINRE-REMOTE.md for the two-machine setup guide)
 WINRE_OPT
 fi
