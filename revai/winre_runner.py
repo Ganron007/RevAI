@@ -184,26 +184,72 @@ def _read_env_file(path: Path) -> dict:
     return out
 
 
+def _is_loopback_url(url: str) -> bool:
+    """True when URL points to a local loopback endpoint (Ollama/vLLM/LM Studio)."""
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(str(url or "").strip()).hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except ValueError:
+        return False
+
+
+def _winre_env_files(cfg: dict) -> list[tuple[str, Path]]:
+    """Ordered WinRE env files: explicit override > config/{llm,lab}.env > legacy .env."""
+    override = os.environ.get("WINRE_ENV", "").strip()
+    if override:
+        return [("explicit", Path(override))]
+    root = Path(str(cfg.get("root") or DEFAULT_ROOT))
+    llm_override = os.environ.get("WINRE_LLM_ENV", "").strip()
+    lab_override = os.environ.get("WINRE_LAB_ENV", "").strip()
+    files: list[tuple[str, Path]] = []
+    files.append(("llm", Path(llm_override) if llm_override else (root / "config" / "llm.env")))
+    files.append(("lab", Path(lab_override) if lab_override else (root / "config" / "lab.env")))
+    files.append(("legacy", root / ".env"))
+    return files
+
+
 def _winre_env_path(cfg: dict) -> Path:
-    """WinRE's own env file: $WINRE_ENV if set, else <root>/.env (its default)."""
+    """Primary WinRE env path (config/llm.env when present, else legacy .env)."""
+    for _kind, path in _winre_env_files(cfg):
+        if path.is_file():
+            return path
     override = os.environ.get("WINRE_ENV", "").strip()
     if override:
         return Path(override)
-    return Path(str(cfg.get("root") or DEFAULT_ROOT)) / ".env"
+    return Path(str(cfg.get("root") or DEFAULT_ROOT)) / "config" / "llm.env"
+
+
+_LEGACY_WINRE_ENV_WARNED = False
 
 
 def resolve_winre_llm(cfg: dict) -> tuple[dict, dict]:
     """Resolve only WinRE-owned LLM settings for a spawned process.
 
-    Precedence: process `WINRE_LLM_*` > WinRE's own env file. RevAI's
+    Precedence: process `WINRE_LLM_*` > `config/llm.env` (+ `config/lab.env`)
+    > legacy `<root>/.env` (with one-line deprecation notice). RevAI's
     `REVAI_LLM_*` variables and llm.env never supply WinRE defaults.
 
-    Returns `(values, meta)`. `meta` never carries the key - it is what the
-    Console and `winre-run.json` show.
+    Loopback endpoints (127.0.0.1 / localhost / ::1) allow a blank API key to
+    match WinRE standalone Ollama/vLLM behavior.
     """
+    global _LEGACY_WINRE_ENV_WARNED
     meta: dict = {"source": "none", "configured": False, "model": None,
                   "mode": cfg.get("mode"), "policy": "separate_winre_config"}
-    winre_env = _read_env_file(_winre_env_path(cfg))
+    winre_env: dict[str, str] = {}
+    for kind, path in _winre_env_files(cfg):
+        if not path.is_file():
+            continue
+        if kind == "legacy" and not _LEGACY_WINRE_ENV_WARNED:
+            _LEGACY_WINRE_ENV_WARNED = True
+            print(
+                f"[winre_runner] deprecation notice: loaded legacy {path}; "
+                "prefer config/llm.env and config/lab.env (v3.1.0+).",
+                file=sys.stderr,
+                flush=True,
+            )
+        for k, v in _read_env_file(path).items():
+            winre_env.setdefault(k, v)
     values: dict[str, str] = {}
     sources = {}
     keys = {key for key in (*winre_env, *os.environ)
@@ -218,8 +264,9 @@ def resolve_winre_llm(cfg: dict) -> tuple[dict, dict]:
                       else "mixed" if distinct_sources else "none")
     meta["sources"] = sources
     meta["model"] = values.get("WINRE_LLM_MODEL")
-    meta["configured"] = all(values.get(k) for k in
-                             ("WINRE_LLM_BASE_URL", "WINRE_LLM_MODEL", "WINRE_LLM_API_KEY"))
+    base_url = values.get("WINRE_LLM_BASE_URL") or ""
+    has_key_or_loopback = bool(values.get("WINRE_LLM_API_KEY")) or _is_loopback_url(base_url)
+    meta["configured"] = bool(base_url and values.get("WINRE_LLM_MODEL") and has_key_or_loopback)
     return values, meta
 
 

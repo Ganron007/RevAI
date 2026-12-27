@@ -38,9 +38,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Fallback: read FLARE_HOST from /opt/winre/.env (never hardcode a lab IP).
-if [[ -z "$GUEST_IP" && -f /opt/winre/.env ]]; then
-  GUEST_IP="$(awk -F= '/^[[:space:]]*FLARE_HOST[[:space:]]*=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/,""); print; exit}' /opt/winre/.env)"
+# Fallback: read FLARE_HOST from /opt/winre/config/lab.env or legacy /opt/winre/.env.
+if [[ -z "$GUEST_IP" ]]; then
+  for _env_cand in /opt/winre/config/lab.env /opt/winre/.env; do
+    if [[ -f "$_env_cand" ]]; then
+      GUEST_IP="$(awk -F= '/^[[:space:]]*FLARE_HOST[[:space:]]*=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/,""); print; exit}' "$_env_cand")"
+      [[ -n "$GUEST_IP" ]] && break
+    fi
+  done
 fi
 
 [[ -n "$GUEST_IP" ]] || {
@@ -123,8 +128,8 @@ if [[ -x /etc/init.d/inetsim ]]; then
   # combined `disable --now` can disable its generated unit while leaving the
   # daemon alive, so stop the init script explicitly and remove its boot-start
   # links through the native SysV manager.
-  service inetsim stop >/dev/null
-  update-rc.d inetsim disable
+  service inetsim stop >/dev/null 2>&1 || true
+  update-rc.d inetsim disable >/dev/null 2>&1 || true
 elif systemctl list-unit-files --type=service --no-legend 2>/dev/null \
     | awk '{print $1}' | grep -Fxq 'inetsim.service'; then
   systemctl disable --now inetsim.service

@@ -69,7 +69,7 @@ See [`PREREQUISITES.md`](PREREQUISITES.md) for the full contract.
 ```bash
 git clone https://github.com/Ganron007/RevAI.git
 cd RevAI
-sudo chmod +x install/*.sh scripts/*.sh
+# Scripts ship executable in git — no chmod needed (avoiding dirty worktree)
 sudo ./install/setup-remnux.sh
 ```
 

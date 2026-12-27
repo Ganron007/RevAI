@@ -365,6 +365,16 @@ def _llm_max_tokens_for_url(api_url: str) -> int:
     return min(tokens, 65536) if _is_agnes_api(api_url) else tokens
 
 
+def get_llm_context_tokens(api_url: str | None = None) -> int:
+    """Resolve effective context window from REVAI_LLM_CONTEXT_TOKENS (default 1000000)."""
+    raw = os.environ.get("REVAI_LLM_CONTEXT_TOKENS", "1000000")
+    try:
+        tokens = max(1, int(str(raw).strip() or "1000000"))
+    except (TypeError, ValueError):
+        tokens = 1000000
+    return min(tokens, 512000) if _is_agnes_api(api_url) else tokens
+
+
 def _llm_temperature() -> float:
     """Sampling temperature, overridable with REVAI_LLM_TEMPERATURE.
 
@@ -494,15 +504,14 @@ def _build_reasoning_body(reasoning: str | None,
         if r in ("minimal", "low", "medium", "high", "xhigh", "max"):
             return {"reasoning_effort": r}
         return {}
-    if r in ("enabled", "on", "true"):
+    if r in ("enabled", "on", "true", "disabled", "none", "off", "false"):
+        # Generic OpenAI-compatible endpoints (OpenAI, vLLM, LM Studio, Ollama)
+        # reject non-standard `thinking` objects with HTTP 400. Vendor-specific
+        # hosts are matched explicitly above.
         return {}
-    if r in ("disabled", "none", "off", "false"):
-        return {"thinking": {"type": "disabled"}}
-    # OpenAI-format reasoning_effort: values include 'max' and 'high'.
-    return {
-        "thinking": {"type": "enabled"},
-        "reasoning_effort": r,
-    }
+    if r in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        return {"reasoning_effort": r}
+    return {}
 
 
 def get_llm_chat_options(max_tokens: int, api_url: str | None = None,

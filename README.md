@@ -176,12 +176,14 @@ Distinctive capabilities — the things that set RevAI apart. For the full featu
 
 Read [`docs/PREREQUISITES.md`](docs/PREREQUISITES.md) (7-category checklist) and [`docs/INSTALL.md`](docs/INSTALL.md) (3 deployment modes: RevAI Only, WinRE Only, Combined Order A / Order B) first.
 
+- **Path A — Interactive (recommended):** `sudo ./install/setup-remnux.sh` (asks topology, optional IDA/Malcat, optional FlareVM SSH, and 3 optional LLM values; **zero samples needed during setup**).
+- **Path B — Pre-configured / Automated:** copy `config/llm.env.template` → `/opt/revai/config/llm.env` (and optional `config/lab.env.template` → `/opt/revai/config/lab.env`), fill values, then run `sudo ./install/setup-remnux.sh --non-interactive --mode revai-only|combined`.
+
 ### 1. Clone & install
 
 ```bash
 git clone https://github.com/Ganron007/RevAI.git
 cd RevAI
-sudo chmod +x install/*.sh scripts/*.sh
 sudo ./install/setup-remnux.sh
 ```
 

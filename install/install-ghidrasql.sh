@@ -16,32 +16,66 @@ hdr()  { echo ""; echo "=== $1 ==="; }
 GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR:-/opt/ghidra}"
 BUILD_ROOT="${GHIDRASQL_BUILD_ROOT:-/opt/src}"
 BIN_DST="${GHIDRASQL_BIN:-/usr/local/bin/ghidrasql}"
+# Pinned Ghidra-12.1.x-compatible tags (DO NOT default to v0.0.11+, which
+# requires Ghidra 12.2 / JDK 25 and breaks readLock()/writeLock() on 12.1.x).
+LIBGHIDRA_REF="${REVAI_LIBGHIDRA_REF:-v0.0.8}"
+GHIDRASQL_REF="${REVAI_GHIDRASQL_REF:-v0.0.7}"
 
 if [[ ! -d "$GHIDRA_INSTALL_DIR" ]] || [[ ! -x "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" && ! -x "$GHIDRA_INSTALL_DIR/support/ghidraRun" ]]; then
   fail "Ghidra not found at $GHIDRA_INSTALL_DIR (need support/analyzeHeadless or ghidraRun)"
 fi
 
+_retry_net() {
+  local tries=3 n=1 delay=3
+  while true; do
+    if "$@"; then return 0; fi
+    if (( n >= tries )); then return 1; fi
+    warn "Network command failed (attempt $n/$tries); waiting ${delay}s for DNS/network..."
+    sleep "$delay"
+    n=$((n + 1))
+    delay=$((delay * 2))
+  done
+}
+
+_sync_repo_ref() {
+  local dir="$1" url="$2" ref="$3"
+  if [[ ! -d "$dir/.git" ]]; then
+    rm -rf "$dir"
+    _retry_net git clone --depth 1 --branch "$ref" "$url" "$dir" \
+      || fail "Failed to clone $url @ $ref"
+  else
+    local cur
+    cur="$(git -C "$dir" describe --tags --exact-match 2>/dev/null || git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
+    if [[ "$cur" == "$ref" ]]; then
+      ok "$dir already at pinned ref $ref"
+    else
+      warn "$dir is at '${cur:-unknown}'; fetching pinned ref $ref"
+      _retry_net git -C "$dir" fetch --depth 1 origin "refs/tags/$ref:refs/tags/$ref" \
+        || _retry_net git -C "$dir" fetch --depth 1 origin "$ref" \
+        || fail "Failed to fetch $ref in $dir"
+      git -C "$dir" checkout --force "$ref" >/dev/null 2>&1 \
+        || git -C "$dir" checkout --force FETCH_HEAD >/dev/null 2>&1 \
+        || fail "Failed to checkout $ref in $dir"
+      ok "$dir checked out at $ref"
+    fi
+  fi
+}
+
 hdr "Install build tools"
 export DEBIAN_FRONTEND=noninteractive
+# Avoid needrestart bouncing systemd-resolved/networkd mid-install.
+export NEEDRESTART_MODE=l
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   build-essential cmake ninja-build git openjdk-21-jdk gradle pkg-config \
   libssl-dev zlib1g-dev >/dev/null
 ok "build tools present"
 
-hdr "Clone libghidra + ghidrasql"
+hdr "Clone / pin libghidra ($LIBGHIDRA_REF) + ghidrasql ($GHIDRASQL_REF)"
 mkdir -p "$BUILD_ROOT"
 cd "$BUILD_ROOT"
-if [[ ! -d libghidra/.git ]]; then
-  git clone --depth 1 https://github.com/0xeb/libghidra.git
-else
-  ok "libghidra already cloned"
-fi
-if [[ ! -d ghidrasql/.git ]]; then
-  git clone --depth 1 https://github.com/0xeb/ghidrasql.git
-else
-  ok "ghidrasql already cloned"
-fi
+_sync_repo_ref "$BUILD_ROOT/libghidra" "https://github.com/0xeb/libghidra.git" "$LIBGHIDRA_REF"
+_sync_repo_ref "$BUILD_ROOT/ghidrasql" "https://github.com/0xeb/ghidrasql.git" "$GHIDRASQL_REF"
 
 hdr "Install LibGhidraHost extension into Ghidra"
 cd "$BUILD_ROOT/libghidra/ghidra-extension"

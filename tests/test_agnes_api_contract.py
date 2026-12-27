@@ -73,18 +73,15 @@ def test_agnes_reasoning_maps_to_documented_thinking_extension():
 def test_non_agnes_reasoning_contract_is_unchanged():
     endpoint = "https://provider.example/v1/chat/completions"
 
+    # v3.1.0: generic OpenAI-compatible endpoints (OpenAI, vLLM, LM Studio,
+    # Ollama) reject non-standard `thinking` objects with HTTP 400. Send only
+    # documented `reasoning_effort` when explicitly set.
     assert v2_lib._build_reasoning_body("high", endpoint) == {
-        "thinking": {"type": "enabled"},
         "reasoning_effort": "high",
     }
-    # RC-75 (2026-11-18): generic providers now receive their documented
-    # reasoning field on the LangChain path too, merged through extra_body
-    # exactly as the urllib path already sent it -- previously
-    # REVAI_LLM_REASONING was silently inert on this path.
     assert v2_lib.get_llm_chat_options(4096, endpoint, "high") == {
         "max_tokens": 4096,
-        "extra_body": {"thinking": {"type": "enabled"},
-                       "reasoning_effort": "high"},
+        "extra_body": {"reasoning_effort": "high"},
     }
     assert v2_lib._build_reasoning_body("enabled", endpoint) == {}
     # No configured reasoning -> no reasoning field at all (provider default).
@@ -214,11 +211,10 @@ def test_non_stepfun_flash_provider_keeps_the_disabled_default(monkeypatch):
 
     v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=1)
 
-    # The disabled default keeps the pre-existing generic-provider shape
-    # (no effort field; the generic thinking:disabled object) -- unchanged
-    # by the StepFun branch, which only reorders WHICH rule fires.
+    # v3.1.0: generic OpenAI-compatible hosts must not receive non-standard
+    # `thinking` objects (HTTP 400 on OpenAI / vLLM / LM Studio / Ollama).
     assert "reasoning_effort" not in bodies[0]
-    assert bodies[0].get("thinking") == {"type": "disabled"}
+    assert "thinking" not in bodies[0]
 
 
 def test_agnes_llm_judge_sends_only_documented_reasoning_and_output_cap(

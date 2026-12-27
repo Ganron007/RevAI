@@ -139,7 +139,7 @@ _install_winre_clone() {
     return 0
   fi
   local _winre_ok=0
-  local _ref="${REVAI_WINRE_REF:-}"
+  local _ref="${REVAI_WINRE_REF:-v3.1.0}"
   if [[ -f "$REPO_ROOT/internal/winre.zip" ]]; then
     mkdir -p "$WINRE_DIR"
     if unzip -o -q "$REPO_ROOT/internal/winre.zip" -d "$WINRE_DIR"; then _winre_ok=1; fi
@@ -177,13 +177,21 @@ _install_winre_clone() {
         langchain-core pydantic >/dev/null 2>&1 || warn "WinRE venv dependency install failed"
     fi
   fi
-  if [[ ! -f "$WINRE_DIR/.env" && -f "$WINRE_DIR/.env.template" ]]; then
+  mkdir -p "$WINRE_DIR/config"
+  if [[ ! -f "$WINRE_DIR/config/llm.env" && -f "$WINRE_DIR/config/llm.env.template" ]]; then
+    cp "$WINRE_DIR/config/llm.env.template" "$WINRE_DIR/config/llm.env"
+    chmod 600 "$WINRE_DIR/config/llm.env" 2>/dev/null || true
+  fi
+  if [[ ! -f "$WINRE_DIR/config/lab.env" && -f "$WINRE_DIR/config/lab.env.template" ]]; then
+    cp "$WINRE_DIR/config/lab.env.template" "$WINRE_DIR/config/lab.env"
+    chmod 600 "$WINRE_DIR/config/lab.env" 2>/dev/null || true
+  fi
+  if [[ ! -f "$WINRE_DIR/.env" && ! -f "$WINRE_DIR/config/llm.env" && -f "$WINRE_DIR/.env.template" ]]; then
     cp "$WINRE_DIR/.env.template" "$WINRE_DIR/.env"
     chmod 600 "$WINRE_DIR/.env" 2>/dev/null || true
-    ok "WinRE .env scaffolded ($WINRE_DIR/.env) — fill in your own values, never commit"
   fi
-  chown -R remnux:remnux "$WINRE_DIR" 2>/dev/null || true
-  ok "WinRE installed at $WINRE_DIR (control plane)"
+  chown -R "${_INVOKING_USER}:${_INVOKING_USER}" "$WINRE_DIR" 2>/dev/null || true
+  ok "WinRE installed at $WINRE_DIR (config: $WINRE_DIR/config/{llm,lab}.env)"
   return 0
 }
 
@@ -191,17 +199,25 @@ _configure_winre_link() {
   hdr "WinRE Companion Linking (Order A / Order B Auto-Detection)"
   _install_winre_clone || return 0
 
-  local _existing_env="$WINRE_DIR/.env"
-  [[ -z "$FLARE_HOST" ]] && FLARE_HOST="$(_read_env_val "$_existing_env" "FLARE_HOST")"
-  local _eu; _eu="$(_read_env_val "$_existing_env" "FLARE_USER")"
+  local _lab_env="$WINRE_DIR/config/lab.env"
+  local _llm_env="$WINRE_DIR/config/llm.env"
+  local _legacy_env="$WINRE_DIR/.env"
+  local _read_target="$_lab_env"
+  if [[ ! -f "$_lab_env" && -f "$_legacy_env" ]]; then
+    _read_target="$_legacy_env"
+    warn "Deprecation notice: reading legacy $_legacy_env; canonical path is $_lab_env"
+  fi
+  [[ -z "$FLARE_HOST" ]] && FLARE_HOST="$(_read_env_val "$_read_target" "FLARE_HOST")"
+  local _eu; _eu="$(_read_env_val "$_read_target" "FLARE_USER")"
   [[ -n "$_eu" && "$FLARE_USER" == "FLARE-VM" ]] && FLARE_USER="$_eu"
-  local _ep; _ep="$(_read_env_val "$_existing_env" "FLARE_SSH_PORT")"
+  local _ep; _ep="$(_read_env_val "$_read_target" "FLARE_SSH_PORT")"
   [[ -n "$_ep" && "$FLARE_SSH_PORT" == "22" ]] && FLARE_SSH_PORT="$_ep"
-  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="$(_read_env_val "$_existing_env" "FLARE_SSH_KEY")"
-  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="/home/remnux/.ssh/winre_ed25519"
+  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="$(_read_env_val "$_read_target" "FLARE_SSH_KEY")"
+  [[ -z "$FLARE_SSH_KEY" ]] && FLARE_SSH_KEY="${_INVOKING_HOME}/.ssh/winre_ed25519"
 
   while true; do
     if [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+      echo "  [NOTE] If FlareVM has both NAT and Host-Only NICs during setup, enter the Host-Only VMnet IP (not NAT)."
       read -r -p "  FlareVM host-only IP [${FLARE_HOST:-none}]: " _in_host || true
       [[ -n "${_in_host:-}" ]] && FLARE_HOST="$_in_host"
       read -r -p "  FlareVM SSH user [${FLARE_USER}]: " _in_user || true
@@ -226,7 +242,7 @@ _configure_winre_link() {
           *)
             mkdir -p "$(dirname "$FLARE_SSH_KEY")"
             ssh-keygen -t ed25519 -N "" -f "$FLARE_SSH_KEY" >/dev/null
-            chown remnux:remnux "$FLARE_SSH_KEY" "${FLARE_SSH_KEY}.pub" 2>/dev/null || true
+            chown "${_INVOKING_USER}:${_INVOKING_USER}" "$FLARE_SSH_KEY" "${FLARE_SSH_KEY}.pub" 2>/dev/null || true
             chmod 600 "$FLARE_SSH_KEY"
             ok "Generated SSH key: $FLARE_SSH_KEY"
             _print_winre_ssh_help "$(cat "${FLARE_SSH_KEY}.pub")"
@@ -236,19 +252,20 @@ _configure_winre_link() {
         esac
       else
         warn "SSH key '$FLARE_SSH_KEY' missing — deferring WinRE live check"
-        _upsert_env_kv "$_existing_env" "FLARE_HOST" "$FLARE_HOST"
-        _upsert_env_kv "$_existing_env" "FLARE_USER" "$FLARE_USER"
-        _upsert_env_kv "$_existing_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
-        _upsert_env_kv "$_existing_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
+        _print_winre_ssh_help "<your public key>"
+        _upsert_env_kv "$_lab_env" "FLARE_HOST" "$FLARE_HOST"
+        _upsert_env_kv "$_lab_env" "FLARE_USER" "$FLARE_USER"
+        _upsert_env_kv "$_lab_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
+        _upsert_env_kv "$_lab_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
         return 0
       fi
     fi
 
-    _upsert_env_kv "$_existing_env" "FLARE_HOST" "$FLARE_HOST"
-    _upsert_env_kv "$_existing_env" "FLARE_USER" "$FLARE_USER"
-    _upsert_env_kv "$_existing_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
-    _upsert_env_kv "$_existing_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
-    chown remnux:remnux "$_existing_env" 2>/dev/null || true
+    _upsert_env_kv "$_lab_env" "FLARE_HOST" "$FLARE_HOST"
+    _upsert_env_kv "$_lab_env" "FLARE_USER" "$FLARE_USER"
+    _upsert_env_kv "$_lab_env" "FLARE_SSH_PORT" "$FLARE_SSH_PORT"
+    _upsert_env_kv "$_lab_env" "FLARE_SSH_KEY" "$FLARE_SSH_KEY"
+    chown "${_INVOKING_USER}:${_INVOKING_USER}" "$_lab_env" 2>/dev/null || true
 
     echo -e "  ${CYAN}[TEST]${NC} Probing SSH ${FLARE_USER}@${FLARE_HOST}:${FLARE_SSH_PORT} ..."
     _probe_out="$(ssh -p "$FLARE_SSH_PORT" -i "$FLARE_SSH_KEY" \
@@ -265,12 +282,15 @@ _configure_winre_link() {
         warn "C:\\WinRE\\.clean_snapshot missing — finish setup-flarevm.ps1 and take a clean GOLD snapshot"
       fi
       if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
-        "$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" \
-          && ok "Passive tcpdump capture configured for $FLARE_HOST" \
-          || warn "Passive capture setup failed — verify host-only routing to $FLARE_HOST"
+        local _cap_err=""
+        if _cap_err="$("$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" 2>&1)"; then
+          ok "Passive tcpdump capture configured for $FLARE_HOST"
+        else
+          warn "Passive capture setup failed: ${_cap_err}"
+        fi
       fi
       if [[ -x "$WINRE_DIR/venv/bin/python" && -f "$WINRE_DIR/ops/smoke_flare.py" ]]; then
-        (cd "$WINRE_DIR" && set -a && . "$WINRE_DIR/.env" && set +a && "$WINRE_DIR/venv/bin/python" ops/smoke_flare.py) \
+        (cd "$WINRE_DIR" && "$WINRE_DIR/venv/bin/python" ops/smoke_flare.py) \
           && ok "WinRE smoke_flare.py passed" \
           || warn "smoke_flare.py reported warnings/failures — review output above"
       fi
@@ -278,9 +298,12 @@ _configure_winre_link() {
     elif grep -q 'NO_WINRE' <<<"$_probe_out"; then
       ok "Order B detected: FlareVM is reachable, but C:\\WinRE is not provisioned yet"
       if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
-        "$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" \
-          && ok "Passive tcpdump capture pre-configured for $FLARE_HOST" \
-          || warn "Passive capture setup failed — verify host-only routing to $FLARE_HOST"
+        local _cap_err=""
+        if _cap_err="$("$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" 2>&1)"; then
+          ok "Passive tcpdump capture pre-configured for $FLARE_HOST"
+        else
+          warn "Passive capture setup failed: ${_cap_err}"
+        fi
       fi
       warn "Next step on your Windows Host: run  powershell -ExecutionPolicy Bypass -File install\\setup-winre.ps1"
       warn "Then re-link here with:  sudo ./install/setup-remnux.sh --link-winre"
@@ -294,14 +317,28 @@ _configure_winre_link() {
         warn "Deferring WinRE linking (RevAI static setup continues normally)."
         break
       fi
-      read -r -p "  Retry FlareVM connection? [y/N]: " _retry || true
+      read -r -p "  Retry FlareVM connection (re-enter IP/user/key)? [y/N]: " _retry || true
       case "${_retry:-N}" in
         [Yy]*) continue ;;
         *) warn "Deferred WinRE linking. Re-run later with: sudo ./install/setup-remnux.sh --link-winre" ; break ;;
       esac
     fi
   done
+
+  if [[ "$NON_INTERACTIVE" == "1" ]]; then
+    local _w_url=""
+    [[ -f "$_llm_env" ]] && _w_url="$(_read_env_val "$_llm_env" "WINRE_LLM_BASE_URL")"
+    [[ -z "$_w_url" && -f "$_legacy_env" ]] && _w_url="$(_read_env_val "$_legacy_env" "WINRE_LLM_BASE_URL")"
+    if [[ -z "$_w_url" ]]; then
+      warn "WINRE_LLM_* not yet configured in $_llm_env (leave blank for static-only, or fill in WINRE_LLM_BASE_URL / MODEL / API_KEY)."
+    fi
+  fi
 }
+
+# Derive invoking user & home dir (avoid hardcoded /home/remnux).
+_INVOKING_USER="${SUDO_USER:-$(id -un)}"
+_INVOKING_HOME="$(getent passwd "$_INVOKING_USER" 2>/dev/null | cut -d: -f6 || true)"
+[[ -z "$_INVOKING_HOME" ]] && _INVOKING_HOME="$HOME"
 
 # =========================================================================
 # Upfront Pre-Flight Check (Objective 1 Gate)
@@ -355,6 +392,11 @@ fi
 
 # Interactive Deployment Topology Prompt (Objective 2 Gate)
 if [[ -z "$SETUP_MODE" && "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  hdr "What This Wizard Will Ask You"
+  echo "  1. Deployment mode (RevAI Standalone vs Combined RevAI + WinRE)"
+  echo "  2. Optional commercial tool dirs (IDA Pro / Malcat — skip if absent)"
+  echo "  3. Optional FlareVM SSH info (if Combined; use Host-Only VMnet IP)"
+  echo "  4. Optional 3 LLM values (base URL, model, hidden API key — zero-sample setup)"
   hdr "Deployment Topology"
   echo "  [1] RevAI Standalone Only (REMnux static RE, Web UI :5000)"
   echo "  [2] Combined RevAI + WinRE (REMnux static RE + FlareVM dynamic companion)"
@@ -459,17 +501,44 @@ else
   _inv_line "WinRE companion (optional)" "SKIPPED (pass REVAI_WITH_WINRE=1 to enable)"
 fi
 
+if [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+  hdr "Confirmation Summary"
+  echo "  Mode:          ${SETUP_MODE:-revai-only}"
+  echo "  Ghidra:        $GHIDRA_INSTALL_DIR"
+  echo "  IDA Pro:       $([[ "$INSTALL_IDASQL" == "1" ]] && echo "enabled ($IDA_DIR)" || echo "skipped (Ghidra-primary)")"
+  echo "  Malcat:        $([[ "$INSTALL_MALCAT" == "1" ]] && echo "enabled ($MALCAT_DIR)" || echo "skipped (capa/FLOSS fallback)")"
+  echo "  WinRE:         $([[ "$WITH_WINRE" == "1" || -f "$WINRE_DIR/winre/pipeline.py" ]] && echo "enabled ($WINRE_DIR)" || echo "skipped (static-only)")"
+  if [[ -f /opt/revai/config/llm.env ]]; then
+    _sum_url="$(_read_env_val /opt/revai/config/llm.env "REVAI_LLM_API_URL")"
+    _sum_key="$(_read_env_val /opt/revai/config/llm.env "REVAI_LLM_API_KEY")"
+    echo "  LLM config:    ${_sum_url:-<unset>} (existing /opt/revai/config/llm.env preserved; key: $([[ -n "${_sum_key:-}" ]] && echo "set" || echo "blank"))"
+  else
+    echo "  LLM config:    will prompt (optional) after tool install"
+  fi
+  echo "  Zero-sample:   setup installs tools & services only (no malware executed)."
+  read -r -p "  Proceed with installation? [Y/n]: " _go || true
+  case "${_go:-Y}" in
+    [Nn]*) echo "Aborted by operator (no changes made)."; exit 0 ;;
+  esac
+fi
+
 # =========================================================================
 hdr "Step 1/13 — apt packages"
 # =========================================================================
+export DEBIAN_FRONTEND=noninteractive
+# Avoid needrestart bouncing systemd-resolved/networkd mid-install.
+export NEEDRESTART_MODE=l
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-  nmap foremost dcfldd stegsnow testdisk pdfid oledump poppler-utils \
+  nmap foremost dcfldd stegsnow testdisk poppler-utils \
   dex2jar curl wget git unzip build-essential cmake ninja-build pkg-config \
   libssl-dev libffi-dev zlib1g-dev python3-dev \
-  python3-venv python3-pip python3-olefile python3-oletools python3-requests python3-yaml \
+  python3-venv python3-pip python3-olefile python3-requests python3-yaml \
   radare2 yara upx-ucl openjdk-21-jdk gradle \
   ghidra inetsim dnsmasq-base nftables tcpdump tshark libcap2-bin || true
+# Note: oletools installs via pip (requirements.txt). pdfid/oledump are not in
+# standard Ubuntu 24.04 apt repos; attempt optional pip check silently only if absent.
+command -v pdfid >/dev/null 2>&1 || pip install --break-system-packages -q pdfid >/dev/null 2>&1 || true
 # ghidra apt package may place files outside /opt/ghidra — normalize below
 ok "apt packages installed"
 
@@ -514,15 +583,25 @@ else
   warn "Ghidra not found at /opt/ghidra — install Ghidra and re-run, or set GHIDRA_INSTALL_DIR"
 fi
 
-ENV_FILE="/home/remnux/.cadre-env"
-if [[ -d /home/remnux ]]; then
-  cat > "$ENV_FILE" <<EOF
+ENV_FILE="${_INVOKING_HOME}/.cadre-env"
+if [[ -d "$_INVOKING_HOME" ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then
+    cat > "$ENV_FILE" <<EOF
 # RevAI environment
 export GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR}"
 export PATH="\$HOME/.local/bin:/usr/local/bin:\$PATH"
 EOF
-  chown remnux:remnux "$ENV_FILE" 2>/dev/null || true
-  ok "Env saved to $ENV_FILE"
+    ok "Created $ENV_FILE"
+  else
+    # Preserve existing custom lines; only ensure GHIDRA_INSTALL_DIR is present.
+    if grep -q '^export GHIDRA_INSTALL_DIR=' "$ENV_FILE"; then
+      sed -i "s|^export GHIDRA_INSTALL_DIR=.*|export GHIDRA_INSTALL_DIR=\"${GHIDRA_INSTALL_DIR}\"|" "$ENV_FILE"
+    else
+      echo "export GHIDRA_INSTALL_DIR=\"${GHIDRA_INSTALL_DIR}\"" >> "$ENV_FILE"
+    fi
+    ok "Updated GHIDRA_INSTALL_DIR in existing $ENV_FILE (custom lines preserved)"
+  fi
+  chown "${_INVOKING_USER}:${_INVOKING_USER}" "$ENV_FILE" 2>/dev/null || true
 fi
 
 # =========================================================================
@@ -949,41 +1028,69 @@ print("core imports OK")
 PY
 ok "core imports OK (including z3)"
 
-# Interactive optional LLM config scaffold (chmod 600, never echoed)
-if [[ ! -f /opt/revai/config/llm.env && "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
+_probe_llm_1tok() {
+  local url="$1" model="$2" key="$3"
+  [[ -n "$url" && -n "$model" ]] || return 0
+  python3 - "$url" "$model" "$key" <<'PY'
+import json, sys, urllib.request
+base = sys.argv[1].rstrip("/")
+endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
+payload = {"model": sys.argv[2], "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+headers = {"Content-Type": "application/json"}
+if sys.argv[3]:
+    headers["Authorization"] = f"Bearer {sys.argv[3]}"
+req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        print(f"PROBE_OK status={r.status}")
+except Exception as exc:
+    print(f"PROBE_WARN {type(exc).__name__}: {exc}")
+PY
+}
+
+# Non-destructive LLM configuration (preserve existing llm.env; chmod 600; never print secrets)
+if [[ -f /opt/revai/config/llm.env ]]; then
+  _ex_url="$(_read_env_val /opt/revai/config/llm.env "REVAI_LLM_API_URL")"
+  _ex_mod="$(_read_env_val /opt/revai/config/llm.env "REVAI_LLM_MODEL")"
+  _ex_key="$(_read_env_val /opt/revai/config/llm.env "REVAI_LLM_API_KEY")"
+  ok "Preserving existing /opt/revai/config/llm.env (not overwritten)"
+  if [[ -n "$_ex_url" && -n "$_ex_mod" ]]; then
+    _pout="$(_probe_llm_1tok "$_ex_url" "$_ex_mod" "$_ex_key")"
+    [[ "$_pout" == PROBE_OK* ]] && ok "LLM 1-token probe: $_pout" || warn "LLM 1-token probe: $_pout"
+  fi
+elif [[ "$NON_INTERACTIVE" != "1" && -t 0 ]]; then
   hdr "Optional LLM Configuration (/opt/revai/config/llm.env)"
-  read -r -p "  Scaffold /opt/revai/config/llm.env now? [y/N]: " _llm_go || true
-  case "${_llm_go:-N}" in
-    [Yy]*)
-      read -r -p "  REVAI_LLM_BASE_URL (e.g. https://api.openai.com/v1): " _llm_url || true
-      read -r -p "  REVAI_LLM_MODEL (e.g. gpt-4.1-mini): " _llm_model || true
-      read -r -s -p "  REVAI_LLM_API_KEY (hidden): " _llm_key || true
-      echo ""
-      if [[ -n "${_llm_url:-}" && -n "${_llm_model:-}" ]]; then
-        mkdir -p /opt/revai/config
-        _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_BASE_URL" "$_llm_url"
-        _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_MODEL" "$_llm_model"
-        [[ -n "${_llm_key:-}" ]] && _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_API_KEY" "$_llm_key"
-        chown remnux:remnux /opt/revai/config/llm.env 2>/dev/null || true
-        chmod 600 /opt/revai/config/llm.env 2>/dev/null || true
-        ok "Wrote /opt/revai/config/llm.env (mode 600)"
-        if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
-          read -r -p "  Mirror these same LLM settings into $WINRE_DIR/.env? [y/N]: " _llm_mir || true
-          case "${_llm_mir:-N}" in
-            [Yy]*)
-              _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_BASE_URL" "$_llm_url"
-              _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_MODEL" "$_llm_model"
-              [[ -n "${_llm_key:-}" ]] && _upsert_env_kv "$WINRE_DIR/.env" "WINRE_LLM_API_KEY" "$_llm_key"
-              chown remnux:remnux "$WINRE_DIR/.env" 2>/dev/null || true
-              ok "Mirrored LLM settings into $WINRE_DIR/.env (mode 600)"
-              ;;
-          esac
-        fi
-      else
-        warn "Skipped llm.env (URL or model empty)"
-      fi
-      ;;
-  esac
+  echo "  Press Enter on any field to leave blank and edit /opt/revai/config/llm.env later."
+  read -r -p "  REVAI_LLM_API_URL (base URL or full /chat/completions): " _llm_url || true
+  read -r -p "  REVAI_LLM_MODEL: " _llm_model || true
+  read -r -s -p "  REVAI_LLM_API_KEY (hidden; blank OK for local Ollama/vLLM): " _llm_key || true
+  echo ""
+  mkdir -p /opt/revai/config
+  [[ -f "$REPO_ROOT/config/llm.env.template" ]] && cp "$REPO_ROOT/config/llm.env.template" /opt/revai/config/llm.env
+  chmod 600 /opt/revai/config/llm.env 2>/dev/null || true
+  if [[ -n "${_llm_url:-}" && -n "${_llm_model:-}" ]]; then
+    _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_API_URL" "$_llm_url"
+    _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_MODEL" "$_llm_model"
+    [[ -n "${_llm_key:-}" ]] && _upsert_env_kv /opt/revai/config/llm.env "REVAI_LLM_API_KEY" "$_llm_key"
+    chown "${_INVOKING_USER}:${_INVOKING_USER}" /opt/revai/config/llm.env 2>/dev/null || true
+    ok "Wrote /opt/revai/config/llm.env (mode 600)"
+    _pout="$(_probe_llm_1tok "$_llm_url" "$_llm_model" "${_llm_key:-}")"
+    [[ "$_pout" == PROBE_OK* ]] && ok "LLM 1-token probe: $_pout" || warn "LLM 1-token probe: $_pout"
+    if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
+      read -r -p "  Mirror these 3 LLM values into $WINRE_DIR/config/llm.env? [y/N]: " _llm_mir || true
+      case "${_llm_mir:-N}" in
+        [Yy]*)
+          _upsert_env_kv "$WINRE_DIR/config/llm.env" "WINRE_LLM_BASE_URL" "$_llm_url"
+          _upsert_env_kv "$WINRE_DIR/config/llm.env" "WINRE_LLM_MODEL" "$_llm_model"
+          [[ -n "${_llm_key:-}" ]] && _upsert_env_kv "$WINRE_DIR/config/llm.env" "WINRE_LLM_API_KEY" "$_llm_key"
+          chown "${_INVOKING_USER}:${_INVOKING_USER}" "$WINRE_DIR/config/llm.env" 2>/dev/null || true
+          ok "Mirrored LLM settings into $WINRE_DIR/config/llm.env (mode 600)"
+          ;;
+      esac
+    fi
+  else
+    ok "Scaffolded template /opt/revai/config/llm.env (mode 600) — fill in values later"
+  fi
 fi
 
 # =========================================================================
@@ -1025,8 +1132,9 @@ if [[ -f "$WINRE_DIR/winre/pipeline.py" ]]; then
 
 WinRE companion reminder (manual operator steps):
   - Set up the FlareVM guest (WinRE install/setup-flarevm.ps1) and configure
-    FLARE_HOST / FLARE_USER / FLARE_SSH_KEY in /opt/winre/.env (chmod 600) or
-    via Console -> Settings -> Dynamic analysis (WinRE).
+    FLARE_HOST / FLARE_USER / FLARE_SSH_KEY in /opt/winre/config/lab.env and
+    WINRE_LLM_* in /opt/winre/config/llm.env (chmod 600; legacy /opt/winre/.env
+    is still read as a fallback) or via Console -> Settings -> Dynamic analysis (WinRE).
   - Never put LLM keys on the FlareVM guest.
   - ALWAYS revert FlareVM to its clean GOLD snapshot immediately after every
     detonation/debugger run, then resync local patches and attest before the
