@@ -24,7 +24,10 @@
 - **Agentic deep dive** — A LangGraph ReAct agent investigates capabilities using structured SQL, capa, Malcat, FLOSS, YARA, and emulation oracles.
 - **Evidence-traceable reporting** — Factual observations require strict source citations linked to tool outputs. Unverified claims fail quality gates closed.
 - **Honest quality gate (`truly_green`)** — `report_quality.py` mandates full stage success, zero tool failures, and claim-level evidence entailment before marking an analysis green.
-- **Dynamic companion ([WinRE](https://github.com/Ganron007/WinRE))** — Orchestrates automated FlareVM guest detonation, ingesting verified PIDs, process trees, Frida API traces, and PCAPs directly into the deep dive and final reports.
+
+### WinRE — Dynamic Companion
+
+[WinRE](https://github.com/Ganron007/WinRE) orchestrates automated FlareVM guest detonation, ingesting verified PIDs, process trees, Frida API traces, and PCAPs directly into the deep dive and final reports.
 
 > **Reality Check:** RevAI is an analyst assistant, not an autonomous oracle. LLMs can misinterpret edge cases; a green gate verifies tool execution and evidence entailment, not absolute analyst ground truth. Always inspect the raw evidence before operationalizing findings.
 
