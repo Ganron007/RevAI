@@ -952,7 +952,7 @@ hdr "Step 11/13 — Dynamic companion (WinRE — OPTIONAL, soft-fail)"
 # reports are unchanged (dynamic corroboration is presence-gated).
 if [[ "$WITH_WINRE" == "1" || -f "$WINRE_DIR/winre/pipeline.py" || -f "$REPO_ROOT/internal/winre.zip" ]]; then
   _configure_winre_link
-  warn "LLM:   WinRE keeps its own configuration in $WINRE_DIR/.env (chmod 600)."
+  warn "LLM:   WinRE keeps its own configuration in $WINRE_DIR/config/llm.env (chmod 600; legacy .env still read)."
   warn "       The FlareVM itself must NOT hold any LLM configuration."
 else
   warn "WinRE not installed (optional) — static-only reports"

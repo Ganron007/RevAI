@@ -224,7 +224,7 @@ def test_ioc_stats_report_unique_alongside_occurrences():
     data = {"strings": {
         "decoded_strings": [
             {"string": "http://a.example.com"},
-            {"string": "HKCU\Software\X"},
+            {"string": r"HKCU\Software\X"},
             {"string": "http://a.example.com"},   # duplicate occurrence
         ],
         "static_strings": [

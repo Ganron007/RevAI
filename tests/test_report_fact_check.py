@@ -376,7 +376,7 @@ def test_collect_import_surface_falls_back_to_structured(tmp_path):
 
 
 def test_dirty_provenance_banner_commit_is_excluded():
-    """`commit \`<hash>-dirty\`` is build metadata too.
+    r"""`commit \`<hash>-dirty\`` is build metadata too.
 
     Found live 2026-10-03: the banner regex required the closing backtick
     right after the hex run, so a `-dirty` banner (the normal state during

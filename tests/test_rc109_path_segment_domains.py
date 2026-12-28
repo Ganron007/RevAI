@@ -1,4 +1,4 @@
-"""RC-109 (re-run 29, 2026-11-23): a domain-shaped token inside a file path
+r"""RC-109 (re-run 29, 2026-11-23): a domain-shaped token inside a file path
 is a path segment, not a domain claim -- and the scrub and the checker must
 agree on case.
 

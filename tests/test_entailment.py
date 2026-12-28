@@ -1138,7 +1138,7 @@ def test_the_review_prompt_carries_the_restatement_and_calibration_rules(
 def test_malcat_double_colon_metadata_keys_parse_and_resolve():
     data = {"malcat": {"file_summary": {"metadata": {
         "Exports::Module name": "FlashUpdate.exe",
-        "Debug::Path": "C:\src\FlashUpdate.pdb"}}}}
+        "Debug::Path": r"C:\src\FlashUpdate.pdb"}}}}
     path = "$.malcat.file_summary.metadata.Exports::Module name"
     status, value = E._resolve_json_path(data, path)
     assert status == "resolved-row" or status == "traceable-row" or value == "FlashUpdate.exe", (status, value)

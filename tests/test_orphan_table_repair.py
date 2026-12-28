@@ -165,7 +165,7 @@ def test_sections_containing_values_handles_doubled_backslashes():
           "startup.\n")
     found = pub.sections_containing_values(
         md, ["6. Network Indicators & C2"],
-        ["HKEY_CURRENT_USER\Software\Borland\Locales"])
+        [r"HKEY_CURRENT_USER\Software\Borland\Locales"])
     assert found == ["6. Network Indicators & C2"], found
 
 

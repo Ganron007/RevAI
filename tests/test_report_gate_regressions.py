@@ -1102,14 +1102,14 @@ def test_executable_none_and_true_preserve_every_rule():
 # --------------------------------------------------------------------------
 def test_json_escaped_and_defanged_corpus_values_verify():
     import json as _json
-    iocs = {"registry_keys": ["HKCU\Environment\WINDIR"],
+    iocs = {"registry_keys": [r"HKCU\Environment\WINDIR"],
             "ips": ["08[.]8[.]8[.]8"]}
     corpus = ("raw tool output follows\n" + _json.dumps(iocs) + "\nend\n")
-    md = ("# Report\n\nThe sample reads HKCU\Environment\WINDIR and "
+    md = ("# Report\n\nThe sample reads " + r"HKCU\Environment\WINDIR" + " and "
           "resolves 8.8.8.8.\n")
     res = RQ.verify_claimed_iocs(md, corpus)
     values = [i.get("value") for i in (res.get("unverified_items") or [])]
-    assert "HKCU\Environment\WINDIR" not in values, values
+    assert r"HKCU\Environment\WINDIR" not in values, values
     assert "8.8.8.8" not in values, values
     assert res.get("verified") == 2, res.get("verified")
 
@@ -1420,7 +1420,7 @@ def test_post_analysis_alias_requires_the_target_to_exist(tmp_path):
 
 
 def test_a_windows_path_used_as_a_dict_key_resolves(tmp_path):
-    """`$.frida_summary.file_effects.C:\Windows\...\wlogon.dll` — the dots
+    r"""`$.frida_summary.file_effects.C:\Windows\...\wlogon.dll` — the dots
     inside the key are not path separators.
 
     Measured live: 12 of the S2 run's 27 unresolved-rows were this shape
@@ -1431,13 +1431,13 @@ def test_a_windows_path_used_as_a_dict_key_resolves(tmp_path):
     (case / "deep_dive" / "02-dynamic-pack.json").write_text(json.dumps({
         "present": True,
         "frida_summary": {"file_effects": {
-            "C:\Windows\system32\wlogon.dll": {
-                "path": "C:\Windows\system32\wlogon.dll",
+            r"C:\Windows\system32\wlogon.dll": {
+                "path": r"C:\Windows\system32\wlogon.dll",
                 "event_count": 6, "successful_writes": 1},
-            "C:\Windows\system32\lcss.exe": {
-                "path": "C:\Windows\system32\lcss.exe", "event_count": 4},
-            "SYSTEM\CurrentControlSet\Services\Lcss": {
-                "path": "SYSTEM\CurrentControlSet\Services\Lcss",
+            r"C:\Windows\system32\lcss.exe": {
+                "path": r"C:\Windows\system32\lcss.exe", "event_count": 4},
+            r"SYSTEM\CurrentControlSet\Services\Lcss": {
+                "path": r"SYSTEM\CurrentControlSet\Services\Lcss",
                 "event_count": 6},
         }},
     }), encoding="utf-8")
@@ -1446,14 +1446,14 @@ def test_a_windows_path_used_as_a_dict_key_resolves(tmp_path):
     # normalization requires a bracket segment, so a second normalization
     # (RC-76) covers the bare Windows-path shape. Both spellings resolve.
     for row, want in (
-        ("frida_summary.file_effects.C:\Windows\system32\wlogon.dll",
+        (r"frida_summary.file_effects.C:\Windows\system32\wlogon.dll",
          "event_count"),
-        ("frida_summary.file_effects.C:\Windows\system32\lcss.exe",
+        (r"frida_summary.file_effects.C:\Windows\system32\lcss.exe",
          "lcss.exe"),
-        ("$.frida_summary.file_effects.C:\Windows\system32\wlogon.dll",
+        (r"$.frida_summary.file_effects.C:\Windows\system32\wlogon.dll",
          "event_count"),
         # A registry path used as a key (no drive letter, backslashes only).
-        ("frida_summary.file_effects.SYSTEM\CurrentControlSet\Services\Lcss",
+        (r"frida_summary.file_effects.SYSTEM\CurrentControlSet\Services\Lcss",
          "CurrentControlSet"),
     ):
         located, check = E._ground_citation(
@@ -1466,7 +1466,7 @@ def test_a_windows_path_used_as_a_dict_key_resolves(tmp_path):
     # A path that is not a key stays unresolved -- no fuzzy matching.
     located, check = E._ground_citation(
         {"source": "winre", "query": "deep_dive/02-dynamic-pack.json",
-         "row": "$.frida_summary.file_effects.C:\Windows\nope.dll"}, case)
+         "row": r"$.frida_summary.file_effects.C:\Windows\nope.dll"}, case)
     assert located is None, located
     assert check["status"] == "unresolved-row", check
 

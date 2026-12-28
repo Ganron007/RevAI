@@ -184,7 +184,7 @@ def test_a_value_under_an_observed_key_is_verified():
     assert out["unverified"] == 0, out["unverified_items"]
     assert out["verified"] == 1, out
     resolved = out["resolved_abbreviations"] or []
-    assert resolved and "Services\Lcss" in resolved[0].get("abbreviated_from", "")
+    assert resolved and r"Services\Lcss" in resolved[0].get("abbreviated_from", "")
 
 
 def test_an_invented_deep_path_is_still_unverified():
