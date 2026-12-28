@@ -15,7 +15,7 @@ Tools/v4-deploy/v4-agentic-recovery-addendum.md:
 
 from __future__ import annotations
 
-__version__ = "3.1.1"
+__version__ = "3.1.2"
 
 from .call_graph import CallGraph, build_bottom_up_order
 from .context_builder import ContextBuilder

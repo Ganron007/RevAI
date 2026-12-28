@@ -90,7 +90,10 @@ def api_hitl_pending(sha):
     dd_path = None
     _candidates = [mode] if mode else ["ui", "agentic", "scripted", None]
     for _m in _candidates:
-        _base = case_dir(sha, _m)
+        try:
+            _base = case_dir(sha, _m)
+        except ValueError:
+            continue
         for _rel in (_base / "deep-dive.json", _base / "deep_dive" / "05-deep-dive.json"):
             if _rel.exists():
                 dd_path = _rel
@@ -98,6 +101,22 @@ def api_hitl_pending(sha):
         if dd_path is not None:
             break
     if dd_path is None:
+        base = LOGS_DIR / sha
+        archived = sorted(
+            p.name for p in base.iterdir()
+            if p.is_dir() and any(p.name.startswith(f"{m}.") for m in ("agentic", "ui", "scripted"))
+        ) if base.is_dir() else []
+        if archived:
+            return jsonify({
+                "sha": sha,
+                "archived": True,
+                "archived_modes": archived,
+                "overall_confidence": 0,
+                "hitl_threshold": HITL_2_CONFIDENCE_THRESHOLD,
+                "annotation_count": 0,
+                "pending_count": 0,
+                "pending": [],
+            })
         return jsonify({"error": "deep-dive.json not found", "pending": []}), 404
     try:
         dd = json.loads(dd_path.read_text())

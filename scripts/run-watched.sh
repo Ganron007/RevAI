@@ -209,8 +209,8 @@ fi
 
 # ------------------------------------------------------------------- launch
 set -a
-# shellcheck disable=SC1091
-[[ -f /opt/revai/config/llm.env ]] && . /opt/revai/config/llm.env
+# shellcheck disable=SC1090,SC1091
+[[ -f /opt/revai/config/llm.env ]] && . <(tr -d '\r' < /opt/revai/config/llm.env)
 set +a
 # The resolved mode wins over anything llm.env set via `set -a`.
 export REVAI_RUN_MODE="$MODE"

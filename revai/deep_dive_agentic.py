@@ -124,12 +124,20 @@ def _load_deobfuscation_module():
         mod_path = cand / "invoke_z3_or_angr.py"
         if mod_path.is_file():
             try:
-                spec = importlib.util.spec_from_file_location(
-                    "revai_invoke_z3_or_angr", mod_path)
+                mod_name = "revai_invoke_z3_or_angr"
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
                 if spec is None or spec.loader is None:
                     continue
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                # Python 3.12+ @dataclass looks up sys.modules[cls.__module__]
+                # during exec_module; registering before exec avoids
+                # AttributeError: 'NoneType' object has no attribute '__dict__'.
+                sys.modules[mod_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
                 return mod, None
             except Exception as exc:
                 return None, (f"invoke_z3_or_angr import failed from {mod_path}: "

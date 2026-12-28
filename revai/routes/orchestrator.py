@@ -322,7 +322,44 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
     if not sha_ok:
         return {"error": "invalid sha", "running": False}
     sha = sha_ok
-    root = case_dir(sha, mode)
+    try:
+        root = case_dir(sha, mode)
+    except ValueError:
+        base = LOGS_DIR / sha
+        archived = sorted(
+            p.name for p in base.iterdir()
+            if p.is_dir() and any(p.name.startswith(f"{m}.") for m in ("agentic", "ui", "scripted"))
+        ) if base.is_dir() else []
+        return {
+            "sha": sha,
+            "status": "archived" if archived else "none",
+            "running": False,
+            "archived": bool(archived),
+            "archived_modes": archived,
+            "current": None,
+            "current_tool": None,
+            "current_stage": None,
+            "current_detail": None,
+            "tools": [],
+            "deep_dive_progress": [],
+            "log_tail": [],
+            "task_id": None,
+            "task_status": None,
+            "task_log_tail": [],
+            "winre": {"enabled": False, "available": False, "pack_present": False},
+            "truly_green": None,
+            "quality_green": None,
+            "all_green": None,
+            "quality_issues": [],
+            "quality_checks": {},
+            "deep": {},
+            "stages_run": [],
+            "artifacts": {
+                "orchestrator_log": False,
+                "orchestrator_trace": False,
+                "quality_gate": False,
+            },
+        }
     log_path = root / "orchestrator.log"
     log_lines = _tail_file(log_path, 400)
     progress = _parse_orch_progress(_orch_marker_lines(log_path) or log_lines)

@@ -237,14 +237,34 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
                             pass
                         break
 
-        se = speakeasy.Speakeasy()
+        import inspect as _insp
+        se = None
+        for cfg in (
+            {"limits": {"per_run_time": int(emu_seconds), "total_time": int(emu_seconds)}},
+            {"timeout": int(emu_seconds)},
+            None,
+        ):
+            try:
+                se = speakeasy.Speakeasy() if cfg is None else speakeasy.Speakeasy(config=cfg)
+                break
+            except Exception:
+                continue
+        if se is None:
+            se = speakeasy.Speakeasy()
         timer = threading.Timer(wall_budget, lambda: se.stop())
         poller = threading.Thread(target=_poll, args=(se,), daemon=True)
         try:
             mod = se.load_module(sample_path)
             timer.start()
             poller.start()
-            se.run_module(mod, emu_seconds)
+            _pos_params = [
+                p for p in _insp.signature(se.run_module).parameters.values()
+                if p.kind in (_insp.Parameter.POSITIONAL_ONLY, _insp.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(_pos_params) >= 2:
+                se.run_module(mod, emu_seconds)
+            else:
+                se.run_module(mod)
         except Exception as e:
             out["run_note"] = f"{type(e).__name__}: {str(e)[:200]}"
         finally:

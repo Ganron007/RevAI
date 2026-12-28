@@ -139,7 +139,7 @@ _install_winre_clone() {
     return 0
   fi
   local _winre_ok=0
-  local _ref="${REVAI_WINRE_REF:-v3.1.1}"
+  local _ref="${REVAI_WINRE_REF:-v3.1.2}"
   if [[ -f "$REPO_ROOT/internal/winre.zip" ]]; then
     mkdir -p "$WINRE_DIR"
     if unzip -o -q "$REPO_ROOT/internal/winre.zip" -d "$WINRE_DIR"; then _winre_ok=1; fi

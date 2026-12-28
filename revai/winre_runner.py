@@ -121,20 +121,58 @@ def _load_config() -> dict:
         return {}
 
 
+def _load_winre_lab_env(root: Path) -> dict[str, str]:
+    """Read non-secret lab settings from WinRE config/lab.env (fallback: legacy .env).
+
+    Honors WINRE_LAB_ENV / WINRE_ENV overrides when set, matching
+    `_winre_env_files`. Never leaks or requires LLM credentials.
+    """
+    candidates: list[Path] = []
+    override = os.environ.get("WINRE_ENV", "").strip()
+    lab_override = os.environ.get("WINRE_LAB_ENV", "").strip()
+    if override:
+        candidates.append(Path(override))
+    else:
+        candidates.append(Path(lab_override) if lab_override else (root / "config" / "lab.env"))
+        candidates.append(root / ".env")
+    out: dict[str, str] = {}
+    for path in candidates:
+        if not path.is_file():
+            continue
+        for k, v in _read_env_file(path).items():
+            if v != "":
+                out.setdefault(k, v)
+    return out
+
+
 def settings() -> dict:
-    """Resolved WinRE settings: Console config < environment."""
+    """Resolved WinRE settings: process env > Console JSON > lab.env > legacy .env > default."""
     cfg = _load_config()
+    root = Path(str(os.environ.get("REVAI_WINRE_ROOT") or DEFAULT_ROOT))
+    lab_env = _load_winre_lab_env(root)
+
+    _LAB_ENV_KEYS: dict[str, tuple[str, ...]] = {
+        "flare_host": ("FLARE_HOST",),
+        "flare_user": ("FLARE_USER",),
+        "flare_ssh_port": ("FLARE_SSH_PORT",),
+        "flare_ssh_key": ("FLARE_SSH_KEY",),
+        "logs_root": ("WINRE_PIPELINE_LOGS", "REVAI_WINRE_LOGS"),
+        "snapshot_gate": ("WINRE_SNAPSHOT_GATE",),
+    }
 
     def pick(name: str, default: Any) -> Any:
         env = os.environ.get(_ENV_KEYS[name])
         if env is not None and str(env).strip() != "":
             return env
         val = cfg.get(_CONFIG_KEYS[name])
-        if val is None or (isinstance(val, str) and not val.strip()):
-            return default
-        return val
+        if val is not None and not (isinstance(val, str) and not val.strip()):
+            return val
+        for lk in _LAB_ENV_KEYS.get(name, ()):
+            lv = lab_env.get(lk)
+            if lv is not None and str(lv).strip() != "":
+                return lv
+        return default
 
-    root = Path(str(os.environ.get("REVAI_WINRE_ROOT") or DEFAULT_ROOT))
     py = Path(str(os.environ.get("REVAI_WINRE_PY") or (root / "venv" / "bin" / "python")))
     key = str(pick("flare_ssh_key", "~/.ssh/winre-flare"))
     llm_source = str(pick("llm_source", "winre_env")).strip().lower() or "winre_env"

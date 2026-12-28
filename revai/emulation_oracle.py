@@ -68,6 +68,7 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
     MAX_DYN_IMPORTS = 500
     out: dict[str, Any] = {"engine": "emulation_oracle", "ok": False}
     try:
+        import inspect as _insp
         import speakeasy  # noqa: F401  (installed on REMnux; import guarded)
 
         t0 = time.time()
@@ -78,20 +79,69 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
             except Exception:
                 pass
 
+        def _make_emu():
+            for cfg in (
+                {"limits": {"per_run_time": int(emu_seconds), "total_time": int(emu_seconds)}},
+                {"timeout": int(emu_seconds)},
+                None,
+            ):
+                try:
+                    return speakeasy.Speakeasy() if cfg is None else speakeasy.Speakeasy(config=cfg)
+                except Exception:
+                    continue
+            return speakeasy.Speakeasy()
+
+        def _run_mod(se, module) -> None:
+            pos_params = [
+                p for p in _insp.signature(se.run_module).parameters.values()
+                if p.kind in (_insp.Parameter.POSITIONAL_ONLY, _insp.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(pos_params) >= 2:
+                se.run_module(module, emu_seconds)
+            else:
+                se.run_module(module)
+
+        def _report_to_dict(se) -> dict:
+            try:
+                raw_report = se.get_report()
+            except Exception:
+                raw_report = None
+            if isinstance(raw_report, dict):
+                return raw_report
+            if raw_report is not None:
+                for meth in ("model_dump", "to_dict", "dict"):
+                    fn = getattr(raw_report, meth, None)
+                    if callable(fn):
+                        try:
+                            d = fn()
+                            if isinstance(d, dict):
+                                return d
+                        except Exception:
+                            pass
+            fn_json = getattr(se, "get_json_report", None)
+            if callable(fn_json):
+                try:
+                    d = json.loads(fn_json())
+                    if isinstance(d, dict):
+                        return d
+                except Exception:
+                    pass
+            return {}
+
         # ---- Phase 1: evidence run (no hook, dyn imports preserved) ----
-        se1 = speakeasy.Speakeasy()
+        se1 = _make_emu()
         timer1 = threading.Timer(wall_budget, lambda: se1.stop())
         try:
             mod = se1.load_module(sample_path)
             timer1.start()
-            se1.run_module(mod, emu_seconds)
+            _run_mod(se1, mod)
         except Exception as e:  # sample-specific quirks are evidence, not fatal
             out["run_note"] = f"{type(e).__name__}: {str(e)[:200]}"
         finally:
             timer1.cancel()
         _finish(se1)
 
-        report = se1.get_report()
+        report = _report_to_dict(se1)
         dyn = []
         try:
             dyn = list(se1.get_dyn_imports() or [])[:MAX_DYN_IMPORTS]
@@ -127,13 +177,13 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
                 if len(executed) >= MAX_EXECUTED_ADDRS:
                     emu.stop()
 
-        se2 = speakeasy.Speakeasy()
+        se2 = _make_emu()
         timer2 = threading.Timer(max(10, wall_budget // 2), lambda: se2.stop())
         try:
             se2.add_code_hook(code_hook)
             mod2 = se2.load_module(sample_path)
             timer2.start()
-            se2.run_module(mod2, emu_seconds)
+            _run_mod(se2, mod2)
         except Exception as e:
             out.setdefault("coverage_note", f"{type(e).__name__}: {str(e)[:200]}")
         finally:
