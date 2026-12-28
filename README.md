@@ -25,9 +25,10 @@
 - **Evidence-traceable reporting** — Factual observations require strict source citations linked to tool outputs. Unverified claims fail quality gates closed.
 - **Honest quality gate (`truly_green`)** — `report_quality.py` mandates full stage success, zero tool failures, and claim-level evidence entailment before marking an analysis green.
 
-### WinRE — Dynamic Companion
-
-[WinRE](https://github.com/Ganron007/WinRE) orchestrates automated FlareVM guest detonation, ingesting verified PIDs, process trees, Frida API traces, and PCAPs directly into the deep dive and final reports.
+> [!IMPORTANT]
+> **WinRE — Dynamic Analysis (Optional) ([github.com/Ganron007/WinRE](https://github.com/Ganron007/WinRE))**
+>
+> RevAI runs fully standalone on REMnux for static reverse engineering. **[WinRE](https://github.com/Ganron007/WinRE)** is an optional companion pipeline on an isolated Windows **FlareVM** guest that extends RevAI with live dynamic detonation (`REVAI_WINRE_RUN=1` or via the Console). When enabled, RevAI invokes WinRE, waits for the run-bound evidence pack, and ingests verified PIDs, process trees, Frida API traces, `pe-sieve` unpacked memory dumps, and PCAPs directly into the deep dive, function/payload analysis, and final reports.
 
 > **Reality Check:** RevAI is an analyst assistant, not an autonomous oracle. LLMs can misinterpret edge cases; a green gate verifies tool execution and evidence entailment, not absolute analyst ground truth. Always inspect the raw evidence before operationalizing findings.
 
