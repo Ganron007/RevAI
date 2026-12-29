@@ -118,6 +118,7 @@ AGENT_TOOL_NAMES = [
     "ghidra_query",
     "ida_query",
     "ghidra_decompile",
+    "ida_decompile",
     "pe_import_signals",
     "capa_analyze",
     "floss_extract",
@@ -143,6 +144,7 @@ AGENT_TOOL_NAMES = [
 TOOL_RESULT_CHARS = {
     "load_skill": 6000,
     "ghidra_decompile": 12000,
+    "ida_decompile": 12000,
     "r2_decompile": 12000,
     "ida_query": 12000,
     "ghidra_query": 12000,
@@ -162,6 +164,12 @@ class IdaQueryArgs(BaseModel):
 
 class GhidraDecompileArgs(BaseModel):
     function_addr: str = Field(..., description="Function address, e.g. 0x401000")
+    line_offset: int = Field(0, description="Starting line index for paginated pseudocode")
+    max_lines: int = Field(250, description="Maximum pseudocode lines to return per call")
+
+
+class IdaDecompileArgs(BaseModel):
+    function_addr: str = Field(..., description="Function address (e.g. 0x4bc5a0 or 4965792) or IDA function name (e.g. main.isSandbox)")
     line_offset: int = Field(0, description="Starting line index for paginated pseudocode")
     max_lines: int = Field(250, description="Maximum pseudocode lines to return per call")
 
@@ -210,6 +218,7 @@ _ARG_MODELS: dict[str, type[BaseModel]] = {
     "ghidra_query": GhidraQueryArgs,
     "ida_query": IdaQueryArgs,
     "ghidra_decompile": GhidraDecompileArgs,
+    "ida_decompile": IdaDecompileArgs,
     "malcat_analyze": MalcatArgs,
     "z3_solve": Z3SolveArgs,
     "angr_analyze": AngrAnalyzeArgs,
@@ -220,6 +229,12 @@ _ARG_MODELS: dict[str, type[BaseModel]] = {
 
 #: Model-facing descriptions where the generic "Run tool X" text is not enough.
 _TOOL_DOC = {
+    "ida_decompile": (
+        "Fetch Hex-Rays C pseudocode from IDA's `pseudocode` table (~0.02s). "
+        "Args: function_addr (hex/decimal addr or IDA name like main.isSandbox), "
+        "line_offset, max_lines. Prefer this over reading raw `instructions` "
+        "assembly whenever IDA is loaded."
+    ),
     "api_lookup": (
         "Offline Windows-API grounding: what an API does and how malware abuses it "
         "(reference text, curated malicious-use notes, malapi.io attack categories). "
@@ -455,7 +470,11 @@ def _build_lc_tools(registry: Any, session: dict, history: list, findings: dict,
                     )
                 state["seen"].add(sig)
 
-            state["calls"] += 1
+            # Meta/methodology lookup (`load_skill`) must NOT consume the
+            # domain analysis tool budget — otherwise loading methodology
+            # exhausts a domain node before it inspects code.
+            if name != "load_skill":
+                state["calls"] += 1
             # A skill is a procedure document, not a query result: it needs its
             # own (larger) cap or the stop-conditions section -- the part that says
             # when to stop digging -- is the part that gets cut. See TOOL_RESULT_CHARS.
@@ -895,6 +914,82 @@ def _domain_recursion_limit(budget: int) -> int:
     return max(60, int(budget) * 12 + 8)
 
 
+def _engine_func_counts(sha: str, findings: dict | None = None,
+                        intake_validation: dict | None = None) -> tuple[int | None, int | None]:
+    """Return `(ghidra_func_count, ida_func_count)` from validation or live SQL seeds."""
+    gh_cnt: int | None = None
+    ida_cnt: int | None = None
+
+    def _as_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    iv = intake_validation
+    if iv is None and sha:
+        try:
+            _cd = _case_dir_for(sha)
+            _ivp = (_cd / "intake-validation.json") if _cd is not None else None
+            if _ivp is not None and _ivp.is_file():
+                iv = json.loads(_ivp.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            iv = None
+    if isinstance(iv, dict):
+        ts = iv.get("tool_summaries") or {}
+        gh_cnt = _as_int((ts.get("ghidra") or {}).get("funcs") or (iv.get("ghidra") or {}).get("funcs"))
+        ida_cnt = _as_int((ts.get("ida") or {}).get("funcs") or (iv.get("ida") or {}).get("funcs"))
+        # Explicitly keep 0 when present (above `or` skips 0!).
+        if gh_cnt is None:
+            for src in (ts.get("ghidra") or {}, iv.get("ghidra") or {}):
+                if "funcs" in src:
+                    gh_cnt = _as_int(src.get("funcs"))
+                    break
+        if ida_cnt is None:
+            for src in (ts.get("ida") or {}, iv.get("ida") or {}):
+                if "funcs" in src:
+                    ida_cnt = _as_int(src.get("funcs"))
+                    break
+
+    if isinstance(findings, dict):
+        gh_seed = findings.get("auto_ghidra_query_0")
+        if gh_cnt is None and isinstance(gh_seed, dict) and not gh_seed.get("error"):
+            rows = gh_seed.get("rows")
+            if isinstance(rows, list):
+                gh_cnt = len(rows)
+        ida_seed = findings.get("auto_ida_query_0")
+        if ida_cnt is None and isinstance(ida_seed, dict) and not ida_seed.get("error"):
+            rows = ida_seed.get("rows")
+            if isinstance(rows, list):
+                ida_cnt = len(rows)
+    return gh_cnt, ida_cnt
+
+
+def _engine_routing_hint(sha: str, findings: dict | None = None,
+                         session: dict | None = None,
+                         intake_validation: dict | None = None) -> str:
+    """Guide planner/domain nodes toward the populated RE database first."""
+    gh_cnt, ida_cnt = _engine_func_counts(sha, findings, intake_validation)
+    ida_loaded = bool((session or {}).get("ida_session_id"))
+    if gh_cnt == 0 and (ida_cnt or 0) > 0:
+        return (
+            f"\nENGINE ROUTING (CRITICAL): Ghidra has 0 analyzed functions while IDA Pro has "
+            f"{ida_cnt} functions. Query `ida_query` and `ida_decompile` FIRST (do NOT burn "
+            f"turns querying empty Ghidra tables or calling `ghidra_decompile`). Note: "
+            f"`string_refs` and `data_items` do NOT exist in IDA — use `strings`, `xrefs`, "
+            f"`funcs`, `imports`, and `ida_decompile` (`pseudocode`).\n\n"
+        )
+    if ida_loaded and (ida_cnt or 0) > 0:
+        return (
+            f"\nENGINE ROUTING: Both Ghidra (funcs={gh_cnt if gh_cnt is not None else '?'}) "
+            f"and IDA Pro (funcs={ida_cnt}) are available. Prefer `ida_decompile` for fast "
+            f"Hex-Rays C pseudocode instead of manually reading raw `instructions` assembly.\n\n"
+        )
+    return ""
+
+
 def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
                          registry: Any, session: dict, file_type: str,
                          history: list, findings: dict, lc_tools: list,
@@ -990,6 +1085,15 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
         "- Do NOT load `verdict-calibration` inside a domain node; it runs during final synthesis.",
     )
 
+    _engine_routing_note = _engine_routing_hint(
+        sha,
+        findings,
+        session,
+        intake_validation=helpers.get("load_intake_validation")(sha)
+        if callable(helpers.get("load_intake_validation"))
+        else None,
+    )
+
     def _node(state: dict, domain: dict) -> dict:
         key = domain["key"]
         hist_start = len(history)
@@ -1026,6 +1130,7 @@ def run_domain_deep_dive(sha: str, max_steps: int, helpers: dict,
             f"{_unpack_ctx}"
             f"{_steer_ctx}"
             f"{_leads_ctx}"
+            f"{_engine_routing_note}"
             f"{prior_ctx}"
             f"## Domain under investigation: {domain['title']}\n\n"
             f"{domain['question']}\n\n"
@@ -1348,6 +1453,7 @@ def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None 
             findings["auto_ida_query_0"] = ida_res
 
     sql_ok = _history_has_sql_deep(history)
+    _routing_note = _engine_routing_hint(sha, findings, session, intake_validation)
     # Tool-call budget for discipline warnings (Feature 1/2). Scaled from max_steps.
     tool_budget = max(10, int(max_steps) * 2)
     discipline = {
@@ -1399,7 +1505,7 @@ File type: {file_type}
 Checklist complete: {checklist_ok}
 SQL deep RE already seeded: {sql_ok}
 Source decisions: {json.dumps(source_decisions, default=str)[:1500]}
-
+{_routing_note}
 Ghidra SQL schema:
 {GHIDRA_SCHEMA}
 
@@ -1410,7 +1516,7 @@ Checklist findings (already collected — do not re-run the whole checklist unle
 {findings_preview}
 
 Your job:
-1. Use ghidra_query / ida_query / ghidra_decompile to deepen the RE (imports, suspicious funcs, strings).
+1. Use ghidra_query / ida_query / ida_decompile / ghidra_decompile to deepen the RE (imports, suspicious funcs, strings). Prefer `ida_decompile` (Hex-Rays C pseudocode) whenever IDA is loaded instead of reading raw `instructions` assembly.
 2. Use z3_solve to verify MBA/opaque-predicate claims when the analysis mentions obfuscation.
 3. Use angr_analyze to deflatten CFF/control-flow-flattened functions when cff_detect found candidates.
 4. When done, reply with a FINAL flat JSON object ONLY (no markdown) with keys:
@@ -1517,6 +1623,7 @@ not found instead of recalling an answer.
         history.append({"step": len(history) + 1, "error": f"langgraph invoke failed: {e}"})
 
     sql_ok = _history_has_sql_deep(history)
+    _routing_note = _engine_routing_hint(sha, findings, session, intake_validation)
 
     if not final_answer:
         # Forced flash verdict from accumulated findings (same honesty path as custom)

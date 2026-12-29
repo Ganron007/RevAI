@@ -74,7 +74,7 @@ RevAI contains exactly **two LangGraph ReAct loops** (same `create_react_agent` 
 
 | Loop | Tools it orchestrates | Decides |
 |---|---|---|
-| **Deep-dive agent** (`deep_dive_agentic.py`) | 26 RE tools in the registry; **15 bound to the LangGraph graph** (the default engine) — `ghidra_query`, `ida_query`, `ghidra_decompile`, `capa_analyze`, `malcat_analyze`, `yara_scan`, `floss_extract`, `pe_import_signals`, `speakeasy_emulate`, `r2_decompile`, `z3_solve`, `angr_analyze`, `api_lookup`, `compare_files`, `load_skill`. The other 11 (`xor_string_search`, `frida_static_probe`, `signature_match`, `upx_unpack`, `shellcode_extract`, `olevba_analyze`, `peepdf_analyze`, `dotnet_analyze`, `revai_tools_sec`, `revai_tools_sinks`, `revai_tools_audit`) run in the deterministic checklist instead, which already covers the static scanners. `REVAI_AGENTIC_ENGINE=custom` binds the whole registry | which tool to call next, with what arguments, based on previous results |
+| **Deep-dive agent** (`deep_dive_agentic.py`) | 27 RE tools in the registry; **16 bound to the LangGraph graph** (the default engine) — `ghidra_query`, `ida_query`, `ghidra_decompile`, `ida_decompile`, `capa_analyze`, `malcat_analyze`, `yara_scan`, `floss_extract`, `pe_import_signals`, `speakeasy_emulate`, `r2_decompile`, `z3_solve`, `angr_analyze`, `api_lookup`, `compare_files`, `load_skill`. The other 11 (`xor_string_search`, `frida_static_probe`, `signature_match`, `upx_unpack`, `shellcode_extract`, `olevba_analyze`, `peepdf_analyze`, `dotnet_analyze`, `revai_tools_sec`, `revai_tools_sinks`, `revai_tools_audit`) run in the deterministic checklist instead, which already covers the static scanners. `REVAI_AGENTIC_ENGINE=custom` binds the whole registry | which tool to call next, with what arguments, based on previous results |
 | **Stage orchestrator** (`stage_orchestrator.py`) | 15 stage tools: `run_intake`, `run_quick_scan`, `run_deep_dive_agentic`, `run_function_recovery`, `run_artifact_gen`, `run_behavioural_model`, `run_yara_gen`, `run_winre_dynamic`, `run_publish`, `run_section_publish`, `run_audit`, `check_quality`, `run_depth`, `read_verdicts`, `read_evidence` | fixed stage order by default (`REVAI_AGENTIC_PLANNER=off`), or dynamic ReAct sequencing when `REVAI_AGENTIC_PLANNER=1` (never skips mandatory stages) |
 
 `run_function_recovery`, `run_artifact_gen`, `run_behavioural_model` and
@@ -227,7 +227,7 @@ truly_green = all_green (per-stage audit, incl. the hollow-success gate)
 
 * [`OPERATE.md`](OPERATE.md) — Daily pipeline operation, staging samples, running CLI / Console.
 * [`PREREQUISITES.md`](PREREQUISITES.md) — System requirements, Ghidra, ghidrasql, Malcat, IDA Pro (optional), LLM setup.
-* [`tool-stack.md`](tool-stack.md) — 28 format-aware manifest tools + 26 agent-callable tools (incl. revai-tools, the offline API lookup index and structural binary comparison).
+* [`tool-stack.md`](tool-stack.md) — 28 format-aware manifest tools + 27 agent-callable tools (incl. revai-tools, the offline API lookup index and structural binary comparison).
 * [`agent-loop-discipline.md`](agent-loop-discipline.md) — Loop discipline, budget warnings, hallucination checks, failure taxonomy.
 * [`cadre-pe-loader.md`](cadre-pe-loader.md) — Custom Ghidra PE loader for packed/binder samples.
 * [`malcat-capa-engine.md`](malcat-capa-engine.md) — Malcat-native capa engine integration.

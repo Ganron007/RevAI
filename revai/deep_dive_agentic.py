@@ -174,6 +174,7 @@ MAX_TOOL_RESULT_CHARS = 4000
 MAX_CODE_TOOL_RESULT_CHARS = 12000
 CODE_INSPECTION_TOOLS = frozenset({
     "ghidra_decompile",
+    "ida_decompile",
     "r2_decompile",
     "ida_query",
     "ghidra_query",
@@ -207,7 +208,7 @@ CHECKLIST_PE = [
     ("revai_tools_sinks", "revai_tools_sinks", {}),
     ("revai_tools_audit", "revai_tools_audit", {}),
 ]
-SQL_DEEP_TOOLS = {"ghidra_query", "ida_query", "ghidra_decompile"}
+SQL_DEEP_TOOLS = {"ghidra_query", "ida_query", "ghidra_decompile", "ida_decompile"}
 
 
 def _tool_call_ok(h: dict) -> bool:
@@ -439,14 +440,13 @@ def _normalize_actions(data: dict) -> list:
     return out
 
 # SQL schema hints for the LLM
-GHIDRA_SCHEMA = """Ghidra SQL tables (ghidrasql v0.0.4):
+GHIDRA_SCHEMA = """Ghidra SQL tables (ghidrasql v0.0.7):
 - funcs: addr, name, size, end_addr, flags, namespace, prototype, return_type, arg_count, calling_conv
 - strings: addr, content, length, type, type_name, encoding
 - imports: addr, name, module
 - data_items: addr, name, data_type, size, value_repr, segment_name, is_string, is_initialized
 - function_metrics: func_addr, func_name, size, instruction_count, block_count, edge_count, cyclomatic_complexity, call_in_count, call_out_count, string_ref_count, token_count
 - call_edges: src_func_addr, src_func_name, call_site, dst_addr, dst_func_addr, dst_func_name, kind
-- callgraph_edges: src_func_addr, src_func_name, dst_func_addr, dst_func_name, call_site, dst_addr
 - blocks / loops / switch_tables / cfg_edges: basic blocks, detected loops, jump tables, CFG edges
 - xrefs: from_addr, to_addr, kind, is_code, is_data
 - memory_blocks: start_addr, end_addr, name, class, perm, bitness, size, is_read, is_write, is_exec
@@ -455,23 +455,27 @@ GHIDRA_SCHEMA = """Ghidra SQL tables (ghidrasql v0.0.4):
 - instructions: addr, mnemonic, operands, disasm, size, bytes, func_addr"""
 
 IDA_SCHEMA = """IDA SQL tables (idasql v0.0.18.1):
-- funcs: addr, name, prototype, size, end_addr, flags
-- strings: addr, content, length, type, type_name, width
+- funcs: addr, name, prototype, size, end_addr, flags, arg_count, calling_conv
+- strings: addr, content, length, type, type_name, width, encoding
 - imports: addr, name, ordinal, module, module_idx
 - segments: start_addr, end_addr, name, class, perm
 - entries: ordinal, addr, name
 - xrefs: from_addr, to_addr, from_func, type, is_code
 - instructions: addr, itype, mnemonic, size, operand0, operand1, operand2
+- pseudocode: func_addr, line_num, line, addr, comment, comment_placement (Hex-Rays C — prefer `ida_decompile`!)
+- ctree / ctree_call_args / ctree_lvars: Hex-Rays AST, call arguments, local variables
+- call_graph / cfg_edges / disasm_calls / disasm_loops / shortest_path: call & control-flow graphs
+- byte_search / grep / types / struct_member_xrefs: pattern search & recovered types
 - comments: addr, comment, rpt_comment
 - bookmarks: slot, addr, description
-- db_info: key, value
-- string_refs: string_addr, string_value, string_length, ref_addr, func_addr, func_name"""
+- db_info: key, value"""
 
 TOOL_DESCRIPTIONS = {
     "malcat_analyze": "Run Malcat static profile. Args: sample_path, profile='triage'|'deep', views=['anomalies','strings','imports','yara_hits','capa_summary','functions','constants','carved','virtual_files','structures','decompile','unpack_donut']",
     "ghidra_query": "Run a SQL query on the Ghidra database. Args: session_id, sql, max_rows",
     "ida_query": "Run a SQL query on the IDA database. Args: ida_session_id, sql",
-    "ghidra_decompile": "Decompile a Ghidra function. Args: session_id, function_addr",
+    "ghidra_decompile": "Decompile a Ghidra function. Args: session_id, function_addr, line_offset, max_lines",
+    "ida_decompile": "Fetch Hex-Rays C pseudocode from IDA's `pseudocode` table (~0.02s). Args: function_addr (hex/decimal addr or name), line_offset, max_lines. Prefer this over reading raw `instructions` assembly whenever IDA is loaded.",
     "capa_analyze": "Run Mandiant/capa-rs capability detection. Large samples may incomplete (honest); not replaced by pe_imports. Args may include target=<path> to run on an UNPACKED PAYLOAD instead of the wrapper",
     "pe_import_signals": "PE import high-signal API map via pefile. Separate from capa. Args may include target=<path> to run on an UNPACKED PAYLOAD instead of the wrapper",
     "yara_scan": "Run YARA signature scan. Args: sample_path Args may include target=<path> to run on an UNPACKED PAYLOAD instead of the wrapper",
@@ -577,8 +581,10 @@ def build_messages(
     system = (
         "You are an agentic malware reverse-engineering assistant. "
         "The required static tool checklist already ran deterministically. "
-        "Your job is SQL-first deep RE: ghidra_query / ida_query / ghidra_decompile, "
+        "Your job is SQL-first deep RE: ghidra_query / ida_query / ida_decompile / ghidra_decompile, "
         "then the available evidence and analysis tools, plus Z3/angr as needed. "
+        "Whenever IDA is loaded, prefer `ida_decompile` (fast Hex-Rays C pseudocode) "
+        "instead of manually reading raw `instructions` assembly. "
         "Use z3_solve for MBA/opaque-predicate verification "
         "and angr_analyze for CFF/control-flow-flattening deflatten. Return JSON with "
         "'reasoning' and 'actions' (a list). Each action is either a tool_call or a final_answer.\n"
@@ -684,8 +690,8 @@ Current findings:
 
 IMPORTANT:
 - Static TOOL_MANIFEST checklist already ran (yara/malcat/capa/floss/dotnet/r2/upx/xor/speakeasy/frida).
-- Before final_answer you MUST run >=1 SQL/decompile tool: ghidra_query, ida_query, or ghidra_decompile.
-- Prefer ranking suspicious funcs/imports/strings via SQL, then decompile top hits.
+- Before final_answer you MUST run >=1 SQL/decompile tool: ghidra_query, ida_query, ida_decompile, or ghidra_decompile.
+- Prefer ranking suspicious funcs/imports/strings via SQL, then decompile top hits (`ida_decompile` when IDA is loaded, `ghidra_decompile` otherwise).
 - Use z3_solve to verify MBA/opaque-predicate claims (e.g., x^y + 2*(x&y) == x+y).
 - Use angr_analyze to deflatten CFF/control-flow-flattened functions when cff_detect found candidates.
 - If deterministic signal findings exist (anti_analysis_signals / dynamic_resolve_sites), decompile the flagged functions: TLS callbacks run BEFORE the entry point, resolve sites are packed-sample core logic, anti-analysis functions are evasion evidence — cite them in the evasion/anti-analysis and imports domains.
@@ -731,6 +737,7 @@ class ToolRegistry:
             "ghidra_query": self._ghidra_query,
             "ida_query": self._ida_query,
             "ghidra_decompile": self._ghidra_decompile,
+            "ida_decompile": self._ida_decompile,
             "capa_analyze": self._capa_analyze,
             "pe_import_signals": self._pe_import_signals,
             "yara_scan": self._yara_scan,
@@ -889,6 +896,96 @@ class ToolRegistry:
         if isinstance(res, dict):
             cache[ckey] = res
         return res
+
+    def _ida_decompile(self, args, session):
+        """Fetch Hex-Rays C pseudocode directly from IDA's `pseudocode` table."""
+        ida_id = session.get("ida_session_id")
+        if not ida_id:
+            return {"error": "IDA session not loaded"}
+        raw_fn = str(args.get("function_addr") or args.get("function") or "").strip()
+        if not raw_fn:
+            return {"error": "function_addr required"}
+        line_offset = max(0, int(args.get("line_offset") or 0))
+        max_lines = max(1, int(args.get("max_lines") or 250))
+
+        # Resolve hex/decimal address, sub_XXXXXX, or function name
+        func_addr: int | None = None
+        m_sub = re.match(r"^(?:sub_|FUN_|func_)([0-9a-fA-F]+)$", raw_fn)
+        try:
+            if raw_fn.lower().startswith("0x") or raw_fn.isdigit():
+                func_addr = int(raw_fn, 0)
+            elif m_sub:
+                func_addr = int(m_sub.group(1), 16)
+        except ValueError:
+            func_addr = None
+
+        func_name = raw_fn
+        if func_addr is None:
+            esc = raw_fn.replace("'", "''")
+            q_fn = ida_query_remote(
+                ida_id,
+                f"SELECT addr, name FROM funcs WHERE LOWER(name) = LOWER('{esc}') LIMIT 1",
+            )
+            f_rows = (q_fn.get("rows") or []) if isinstance(q_fn, dict) else []
+            if not f_rows:
+                return {"error": f"function {raw_fn!r} not found in IDA funcs"}
+            try:
+                func_addr = int(str(f_rows[0]["addr"]), 0)
+            except (KeyError, TypeError, ValueError):
+                return {"error": f"invalid IDA func addr for {raw_fn!r}"}
+            func_name = str(f_rows[0].get("name") or raw_fn)
+
+        cache = session.setdefault("_ida_decompile_cache", {})
+        ckey = (ida_id, func_addr, line_offset, max_lines)
+        if ckey in cache:
+            cached = dict(cache[ckey])
+            cached["cached"] = True
+            return cached
+
+        sql = (
+            "SELECT line_num, line FROM pseudocode "
+            f"WHERE func_addr = {func_addr} ORDER BY line_num"
+        )
+        res = ida_query_remote(ida_id, sql)
+        if not isinstance(res, dict) or res.get("error"):
+            return {
+                "session_id": ida_id,
+                "function": raw_fn,
+                "error": (res.get("error") if isinstance(res, dict) else "ida_decompile failed"),
+            }
+        rows = res.get("rows") or []
+        if not rows:
+            return {
+                "session_id": ida_id,
+                "function": raw_fn,
+                "func_addr": hex(func_addr),
+                "error": f"no pseudocode rows for {raw_fn!r} ({hex(func_addr)}) in IDA",
+            }
+        full_text = "\n".join(str(r.get("line") or "") for r in rows)
+        lines = full_text.splitlines()
+        total_lines = len(lines)
+        end = min(total_lines, line_offset + max_lines)
+        sliced = "\n".join(lines[line_offset:end])
+        has_more = end < total_lines
+        out = {
+            "session_id": ida_id,
+            "sha256": session.get("sha256"),
+            "function": func_name,
+            "decompilation": {
+                "function": func_name,
+                "func_addr": hex(func_addr),
+                "pseudocode": sliced,
+                "source": "idasql.pseudocode",
+                "line_offset": line_offset,
+                "max_lines": max_lines,
+                "total_lines": total_lines,
+                "returned_lines": max(0, end - line_offset),
+                "has_more": has_more,
+                "next_line_offset": end if has_more else None,
+            },
+        }
+        cache[ckey] = out
+        return out
 
     def _capa_analyze(self, args, session):
         # Size-aware timeout inside capa_analyze; optional override
@@ -2945,10 +3042,10 @@ def agentic_deep_dive(sha: str, max_steps: int = MAX_STEPS) -> dict:
             print("[deep_dive_agentic] RC-53: REVAI_DOMAIN_GRAPH forced on "
                   "(REVAI_DEEP_DIVE_GRAPH=1) — the dive runs the domain-node "
                   "graph", flush=True)
-        try:
-            from agentic_langgraph import run_langgraph_deep_dive  # type: ignore
+        from agentic_langgraph import run_langgraph_deep_dive  # type: ignore
 
-            print("[deep_dive_agentic] engine=langgraph", flush=True)
+        print("[deep_dive_agentic] engine=langgraph", flush=True)
+        try:
             return run_langgraph_deep_dive(
                 sha,
                 max_steps=max_steps,
@@ -2956,10 +3053,12 @@ def agentic_deep_dive(sha: str, max_steps: int = MAX_STEPS) -> dict:
                 helpers=langgraph_helpers(),
             )
         except Exception as e:
-            print(f"[deep_dive_agentic] langgraph failed ({e}); falling back to custom", flush=True)
-
-    print("[deep_dive_agentic] engine=custom", flush=True)
-    return _agentic_deep_dive_custom(sha, max_steps=max_steps)
+            print(
+                f"[deep_dive_agentic] langgraph failed ({type(e).__name__}: {e}); "
+                "failing fast (retired custom engine fallback removed)",
+                flush=True,
+            )
+            raise
 
 
 def _agentic_deep_dive_custom(sha: str, max_steps: int = MAX_STEPS) -> dict:

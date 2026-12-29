@@ -74,35 +74,31 @@ def detect_file_type(path: str) -> dict:
                 }
         except zipfile.BadZipFile:
             pass
-    # PE: 0x4D 0x5A 0x90 0x00 ('MZ\x90\x00')
+    # PE: 0x4D 0x5A ('MZ')
     if head[:2] == b"MZ":
         info = _detect_pe(head, p)
-        # Compound / binder check: scan whole file for additional MZ headers
-        # (binders concatenate multiple PEs to drop at runtime). Use chunked
-        # read so we don't miss MZ headers that fall between step boundaries.
+        # Compound / binder check: scan whole file for REAL embedded PE headers
+        # (binders concatenate multiple valid PEs). Never count bare 2-byte 'MZ'
+        # sequences — random code/data hits 0x4D 0x5A ~1/65,536 bytes and falsely
+        # forces single PEs into compound=binder / -noanalysis.
         try:
             size = p.stat().st_size
             if size > 4096:
                 with open(p, "rb") as f:
-                    mz_count = 1
                     emb_offsets = [0]
                     CHUNK = 65536  # 64KB scan blocks
-                    overlap = 2     # re-read 2 bytes at chunk boundary
+                    overlap = 2    # re-read 2 bytes at chunk boundary
                     f.seek(0)
                     buf = f.read(CHUNK + overlap)
                     last_off = 0
                     while buf:
-                        # Find MZ in buffer (note: MZ is 2 bytes; we accept
-                        # any MZ\? because we just want rough count)
                         i = 0
                         while i < len(buf) - 1:
                             if buf[i] == 0x4D and buf[i + 1] == 0x5A:
-                                # Skip the MZ at offset 0 (counted already)
-                                if last_off + i > 0:
-                                    # Avoid double-counting same offset
-                                    if not emb_offsets or last_off + i - emb_offsets[-1] > 1:
-                                        mz_count += 1
-                                        emb_offsets.append(last_off + i)
+                                abs_off = last_off + i
+                                if abs_off > 0 and abs_off - emb_offsets[-1] > 1:
+                                    if _is_valid_pe_at(f, abs_off, size):
+                                        emb_offsets.append(abs_off)
                                         if len(emb_offsets) >= 8:
                                             break
                                 i += 2
@@ -115,9 +111,9 @@ def detect_file_type(path: str) -> dict:
                             break
                         f.seek(last_off)
                         buf = f.read(CHUNK + overlap)
-                if mz_count > 1:
+                if len(emb_offsets) > 1:
                     info["compound"] = "binder"
-                    info["embedded_pe_count"] = mz_count
+                    info["embedded_pe_count"] = len(emb_offsets)
                     info["embedded_pe_offsets"] = emb_offsets[:8]
         except OSError:
             pass
@@ -155,6 +151,56 @@ def detect_file_type(path: str) -> dict:
     except Exception:
         pass
     return {"format": "unknown", "magic": head[:8].hex()}
+
+
+_VALID_PE_MACHINES = frozenset({
+    0x014C,  # IMAGE_FILE_MACHINE_I386
+    0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    0x01C0,  # IMAGE_FILE_MACHINE_ARM
+    0x01C4,  # IMAGE_FILE_MACHINE_ARMNT
+    0xAA64,  # IMAGE_FILE_MACHINE_ARM64
+})
+
+
+def _is_valid_pe_at(f, offset: int, file_size: int) -> bool:
+    """Return True only if `offset` starts a structurally valid PE header."""
+    import struct
+    if offset < 0 or offset + 0x40 > file_size:
+        return False
+    cur = f.tell()
+    try:
+        f.seek(offset)
+        dos = f.read(0x40)
+        if len(dos) < 0x40 or dos[:2] != b"MZ":
+            return False
+        e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+        if not (0x40 <= e_lfanew <= 0x1000):
+            return False
+        if offset + e_lfanew + 26 > file_size:
+            return False
+        f.seek(offset + e_lfanew)
+        pe_hdr = f.read(26)
+        if len(pe_hdr) < 26 or pe_hdr[:4] != b"PE\x00\x00":
+            return False
+        machine, num_sections = struct.unpack_from("<HH", pe_hdr, 4)
+        opt_size, _chars = struct.unpack_from("<HH", pe_hdr, 20)
+        opt_magic = struct.unpack_from("<H", pe_hdr, 24)[0]
+        if machine not in _VALID_PE_MACHINES:
+            return False
+        if not (1 <= num_sections <= 96):
+            return False
+        if opt_magic not in (0x10B, 0x20B):
+            return False
+        if opt_size < 96 or offset + e_lfanew + 24 + opt_size > file_size:
+            return False
+        return True
+    except (OSError, struct.error):
+        return False
+    finally:
+        try:
+            f.seek(cur)
+        except OSError:
+            pass
 
 
 def _detect_pe(head: bytes, p: Path) -> dict:

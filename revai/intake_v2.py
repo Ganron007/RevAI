@@ -620,6 +620,7 @@ def validate_engine_outputs(sha: str, session: dict, malcat_summary: dict | None
     ghidra_session_id = session["session_id"]
     ida_session_id = session.get("ida_session_id")
 
+    gh = None
     try:
         gh = get_ghidra_sql_client()
         for label, sql in [
@@ -631,11 +632,17 @@ def validate_engine_outputs(sha: str, session: dict, malcat_summary: dict | None
             r = gh.ghidra_query(ghidra_session_id, sql)
             rows = r.get("rows", [{}])
             report["tool_summaries"]["ghidra"][label] = int(rows[0].get("cnt", 0)) if rows else 0
-        gh.close(ghidra_session_id)
     except Exception as e:
         report["warnings"].append(f"Ghidra validation failed: {e}")
+    finally:
+        if gh is not None:
+            try:
+                gh.close_all()
+            except Exception:
+                pass
 
     if ida_session_id:
+        ida = None
         try:
             ida = get_ida_sql_client()
             for label, sql in [
@@ -646,9 +653,14 @@ def validate_engine_outputs(sha: str, session: dict, malcat_summary: dict | None
                 r = ida.ida_query(ida_session_id, sql)
                 rows = r.get("rows", [{}])
                 report["tool_summaries"]["ida"][label] = int(rows[0].get("cnt", 0)) if rows else 0
-            ida.close(ida_session_id)
         except Exception as e:
             report["warnings"].append(f"IDA validation failed: {e}")
+        finally:
+            if ida is not None:
+                try:
+                    ida.close_all()
+                except Exception:
+                    pass
 
     # Keep flat ghidra/ida keys for backward compatibility
     report["ghidra"] = report["tool_summaries"]["ghidra"]
@@ -669,7 +681,14 @@ def validate_engine_outputs(sha: str, session: dict, malcat_summary: dict | None
                 f"Import count divergence: Ghidra imports={gh_imp}, IDA imports={ida_imp}."
             )
 
-    if gh_imp is not None and gh_ptrs is not None and gh_ptrs > 0 and gh_imp == 0:
+    fmt = str((session.get("file_type") or {}).get("format") or "").lower()
+    if (
+        gh_imp is not None
+        and gh_ptrs is not None
+        and gh_ptrs > 0
+        and gh_imp == 0
+        and not (fmt == "elf" and (ida_imp in (None, 0)))
+    ):
         report["warnings"].append(
             f"Ghidra has {gh_ptrs} PTR_* entries but 0 imports table entries; "
             "the custom loader did not populate the imports table."
@@ -685,9 +704,17 @@ def validate_engine_outputs(sha: str, session: dict, malcat_summary: dict | None
                 f"Function count divergence: Ghidra={gh_f}, IDA={ida_f} (ratio {ratio:.2f})."
             )
 
-    # Cross-check Malcat vs Ghidra/IDA
+    # Cross-check Malcat vs Ghidra/IDA (skip when Malcat triage was intentionally deferred)
     mc = report["tool_summaries"]["malcat"]
-    if "error" not in mc and isinstance(mc.get("imports_count"), int) and ida_imp is not None:
+    malcat_deferred = bool(
+        isinstance(malcat_summary, dict) and malcat_summary.get("skipped")
+    )
+    if (
+        not malcat_deferred
+        and "error" not in mc
+        and isinstance(mc.get("imports_count"), int)
+        and ida_imp is not None
+    ):
         if ida_imp > 0 and abs(mc["imports_count"] - ida_imp) > max(ida_imp * 0.3, 10):
             report["warnings"].append(
                 f"Malcat imports ({mc['imports_count']}) diverge from IDA imports ({ida_imp})."
@@ -1111,6 +1138,13 @@ def main():
             "ida": {},
             "warnings": [str(e)],
         }
+    finally:
+        # Ensure one-shot intake never leaves ghidrasql/Java/idasql servers behind.
+        for _getter in (get_ghidra_sql_client, get_ida_sql_client):
+            try:
+                _getter().close_all()
+            except Exception:
+                pass
 
     try:
         decisions = decide_sources(sha, session_data, validation)

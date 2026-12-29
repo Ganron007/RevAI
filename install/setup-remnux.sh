@@ -740,7 +740,10 @@ if [[ -d "$REPO_EXT/cff-deflatten" ]]; then
       warn "cff-deflatten venv creation failed; leg will report unavailable"
     fi
   else
-    warn "Ghidra PyGhidra sources not found at $GHIDRA_SRC; leg will report unavailable"
+    warn "Ghidra PyGhidra sources not found at $GHIDRA_SRC; cff-deflatten will fall back to angr CFGFast via ANGR_PYTHON when available"
+  fi
+  if ! python3 -c "import jpype" >/dev/null 2>&1; then
+    warn "system python3 lacks jpype1; cff_deflatten will report unavailable (angr CFGFast fallback remains active)"
   fi
 else
   warn "extensions/cff-deflatten not found in repo"

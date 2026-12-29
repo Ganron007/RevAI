@@ -42,6 +42,7 @@ to change:
     }
 """
 from __future__ import annotations
+import atexit
 import json
 import os
 import re
@@ -147,6 +148,22 @@ def reset_ghidra_sql_client() -> None:
     if _client_instance is not None:
         _client_instance.close_all()
         _client_instance = None
+
+
+def _cleanup_gpr_locks(gpr: str | None) -> None:
+    if not gpr:
+        return
+    proj_dir = Path(gpr).parent
+    stem = Path(gpr).stem
+    for lp in (proj_dir / f"{stem}.lock", proj_dir / f"{stem}.lock~"):
+        try:
+            if lp.exists():
+                lp.unlink()
+        except OSError:
+            pass
+
+
+atexit.register(reset_ghidra_sql_client)
 
 
 def _port_in_use(port: int) -> bool:
@@ -395,29 +412,46 @@ class GhidraSqlClient:
             "sha256": sha,
         }
 
-    def close(self, session_id: str | None = None) -> None:
+    def close(self, session_id: str | None = None, *, kill: bool = False) -> None:
         """Drop one session's claim on its server (no-op when session_id is omitted).
 
-        Deliberately does NOT kill the server: since 2026-09-28 the server is
-        owned process-wide (`_SHARED_SERVERS`) and shared by every session and
-        thread, so killing it here took away a server other in-flight queries
-        were using. `close_all()` tears it down once at process exit.
+        Defaults to `kill=False` so a single caller releasing its claim never
+        tears down a server shared across threads/sessions (see
+        `test_close_does_not_kill_a_server_other_sessions_use`). Pass
+        `kill=True` for single-owner teardown, or call `close_all()` at stage
+        exit (as `intake_v2.py` now does, backed by `atexit`).
         """
         if session_id is None:
             return
         with self._servers_lock:
             entry = self._servers.pop(session_id, None)
-        if entry is None:
+            if entry is None:
+                return
+            gpr = entry.get("gpr")
+            base_url = entry.get("base_url")
+            still_claimed = bool(
+                gpr and any(
+                    v.get("gpr") == gpr and v.get("base_url") == base_url
+                    for v in self._servers.values()
+                )
+            )
+        if not gpr:
+            if kill and entry.get("proc") is not None:
+                self._kill_pid(entry["proc"].pid)
             return
-        gpr = entry.get("gpr")
-        if gpr:
-            with _SERVER_LOCK:
-                current = _SHARED_SERVERS.get(gpr)
-                if current is not None and current.get("base_url") == \
-                        entry.get("base_url"):
-                    # last claim on this server -> release ownership so a later
-                    # session can start a fresh one
+        proc_to_kill = None
+        with _SERVER_LOCK:
+            current = _SHARED_SERVERS.get(gpr)
+            if current is not None and current.get("base_url") == base_url:
+                if not still_claimed:
                     _SHARED_SERVERS.pop(gpr, None)
+                    if kill:
+                        proc_to_kill = current.get("proc") or entry.get("proc")
+            elif not still_claimed and kill:
+                proc_to_kill = entry.get("proc")
+        if proc_to_kill is not None:
+            self._kill_pid(proc_to_kill.pid)
+            _cleanup_gpr_locks(gpr)
 
     def close_all(self) -> None:
         """Kill every server this process owns (called at exit or by reset)."""
@@ -430,15 +464,7 @@ class GhidraSqlClient:
             proc = entry.get("proc")
             if proc is not None:
                 self._kill_pid(proc.pid)
-            if gpr:
-                proj_dir = Path(gpr).parent
-                for lp in (proj_dir / f"{Path(gpr).stem}.lock",
-                           proj_dir / f"{Path(gpr).stem}.lock~"):
-                    try:
-                        if lp.exists():
-                            lp.unlink()
-                    except OSError:
-                        pass
+            _cleanup_gpr_locks(gpr)
 
     # ---- internal --------------------------------------------------------
 

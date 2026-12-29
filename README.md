@@ -157,7 +157,7 @@ Distinctive capabilities — the things that set RevAI apart. For the full featu
 | **Publication-quality gates** | Deterministic checks ensuring cross-report consistency, verdict calibration locks, and measured whole-file entropy sanity |
 | **Agentic function recovery** | Opt-in: recovers readable function names and writes them back, with a confidence floor |
 | **Verifiable analysis scripts** | Opt-in: the LLM writes an extraction script, the pipeline runs it sandboxed and re-derives every claimed value from the sample itself |
-| **Tool Stack (28 tools)** | 28 format-aware manifest tools + 26 agent-callable tools — [`docs/tool-stack.md`](docs/tool-stack.md) |
+| **Tool Stack (28 tools)** | 28 format-aware manifest tools + 27 agent-callable tools — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Offline API grounding** | A local Windows-API index the agent queries instead of recalling what an API does — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Dynamic runtime corroboration** | FlareVM detonation ingesting sample PID, process tree, attributed API calls, Frida hooks, and network captures into deep dive and reports — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |
 | **Snapshot gate assurance** | `enforce`-mode snapshot gate with FlareVM clean marker verification and attestation preserves VM containment across runs — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |

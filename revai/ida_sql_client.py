@@ -28,6 +28,7 @@ Verified on Remnux 2026-07-04:
   - idasql -s <i64> --http <port> starts HTTP server
 """
 from __future__ import annotations
+import atexit
 import json
 import os
 import re
@@ -113,6 +114,9 @@ def reset_ida_sql_client() -> None:
     if _client_instance is not None:
         _client_instance.close_all()
         _client_instance = None
+
+
+atexit.register(reset_ida_sql_client)
 
 
 def _port_in_use(port: int) -> bool:
@@ -370,19 +374,47 @@ class IdaSqlClient:
             "audit_path": str(audit_path),
         }
 
-    def close(self, session_id: str) -> None:
-        """Kill the idasql server for one session."""
-        entry = self._servers.pop(session_id, None)
+    def _resolve_server_key(self, session_id: str) -> str | None:
+        """Resolve an IDA server dict key across canonical and alias IDs.
+
+        Callers pass `ida-<sha>` (from `session["ida_session_id"]`), bare `<sha>`,
+        or `ghidra-<fmt>-<sha>` (from `session["session_id"]`). Match any alias
+        belonging to the same sample so `close()` never misses its live server.
+        """
+        if session_id in self._servers:
+            return session_id
+        sha = session_id[len("ida-"):] if session_id.startswith("ida-") else session_id.split("-")[-1]
+        for cand in (f"ida-{sha}", sha):
+            if cand in self._servers:
+                return cand
+        for key, entry in self._servers.items():
+            entry_sha = str(entry.get("sha") or "")
+            if entry_sha == sha or key.split("-")[-1] == sha:
+                return key
+        return None
+
+    def close(self, session_id: str | None = None) -> None:
+        """Kill the idasql server for one session (resolving ID aliases)."""
+        if session_id is None:
+            return
+        with self._ensure_lock:
+            key = self._resolve_server_key(session_id)
+            entry = self._servers.pop(key, None) if key is not None else None
         if entry is None:
             return
+        proc = entry.get("proc")
+        if proc is None:
+            return
         try:
-            os.killpg(os.getpgid(entry["proc"].pid), signal.SIGKILL)
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
     def close_all(self) -> None:
         """Kill all servers (called at process exit or by reset)."""
-        for sid in list(self._servers.keys()):
+        with self._ensure_lock:
+            sids = list(self._servers.keys())
+        for sid in sids:
             self.close(sid)
 
     # ---- internal --------------------------------------------------------
@@ -403,7 +435,7 @@ class IdaSqlClient:
 
     def _ensure_server_locked(self, session: dict, sha: str) -> str:
         """Inner _ensure_server — caller must hold self._ensure_lock."""
-        sid = session.get("session_id", f"ida-{sha}")
+        sid = session.get("ida_session_id") or f"ida-{sha}"
         i64 = session.get("ida_db_path")
         if i64 and Path(i64).exists():
             pass  # use it
@@ -427,13 +459,18 @@ class IdaSqlClient:
             )
 
         # 1. Existing live server for THIS session (tracked by us)?
-        entry = self._servers.get(sid)
+        existing_key = self._resolve_server_key(sid)
+        entry = self._servers.get(existing_key) if existing_key else None
         if entry and entry["proc"] and entry["proc"].poll() is None:
             base_url = entry["base_url"]
             if _probe(f"{base_url}/status", 1.5):
                 return base_url
             # dead, kill and restart
-            self.close(sid)
+            self._servers.pop(existing_key, None)
+            try:
+                os.killpg(os.getpgid(entry["proc"].pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
         # 2. Kill only tracked idasql processes bound to this DB path
         self._kill_tracked(db_path=str(i64))
@@ -497,6 +534,7 @@ class IdaSqlClient:
             "port": port,
             "base_url": base_url,
             "i64": i64,
+            "sha": sha,
         }
         return base_url
 

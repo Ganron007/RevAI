@@ -1,7 +1,7 @@
 # Tool Stack (28 tools)
 
 The standard-mode deep dive runs **28 tools automatically** via `TOOL_MANIFEST`,
-plus **26 agent-callable tools** in the deep-dive `ToolRegistry`. The agentic deep
+plus **27 agent-callable tools** in the deep-dive `ToolRegistry`. The agentic deep
 dive binds the 15-tool LangGraph graph over that registry and runs the rest
 through the deterministic checklist. All tools are format-aware — each runs only
 when it applies to the sample's file type.
@@ -57,7 +57,7 @@ when it applies to the sample's file type.
 
 ### Bound to the LangGraph graph (the default engine)
 
-ghidra_query · ida_query · ghidra_decompile · capa_analyze · malcat_analyze ·
+ghidra_query · ida_query · ghidra_decompile · ida_decompile · capa_analyze · malcat_analyze ·
 yara_scan · floss_extract · pe_import_signals · speakeasy_emulate · r2_decompile ·
 z3_solve · angr_analyze · api_lookup · compare_files · load_skill
 

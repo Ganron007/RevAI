@@ -2549,6 +2549,7 @@ def _ghidra_decompile_via_sql(
     *,
     line_offset: int = 0,
     max_lines: int = 250,
+    ida_loaded: bool = False,
 ) -> dict:
     """Decompile/fetch pseudocode for one function directly from ghidrasql."""
     fn = str(function or "").strip()
@@ -2578,11 +2579,12 @@ def _ghidra_decompile_via_sql(
     res = client.ghidra_query(session_id, sql, max_rows=1)
     rows = res.get("rows") or []
     if not rows:
+        hint = " (IDA is loaded — try ida_decompile instead)" if ida_loaded else ""
         return {
             "session_id": session_id,
             "sha256": sha,
             "function": function,
-            "error": f"function {fn!r} not found in ghidrasql pseudocode",
+            "error": f"function {fn!r} not found in ghidrasql pseudocode{hint}",
         }
     row = rows[0]
     raw_text = row.get("text") or ""
@@ -2611,18 +2613,20 @@ def ghidra_decompile(
     line_offset: int = 0,
     max_lines: int = 250,
 ) -> dict:
-    """Decompile one function via ghidra-rpc MCP with ghidrasql.pseudocode fallback."""
+    """Decompile one function directly via ghidrasql.pseudocode (or optional ghidra-rpc MCP)."""
     if __package__ and __package__.startswith("revai"):
         from revai.core.llm_transport import DEFAULT_MCP_SCOPES, McpJsonClient, load_session_for_id
     else:
         from core.llm_transport import DEFAULT_MCP_SCOPES, McpJsonClient, load_session_for_id
     session = load_session_for_id(session_id)
     sha = session["sha256"]
+    ida_loaded = bool(session.get("ida_session_id") or session.get("ida_db_path"))
     binary = Path(session["sample_path"]).name
 
-    if not Path(GHIDRA_RPC_MCP).is_file():
+    if not GHIDRA_RPC_MCP or not Path(GHIDRA_RPC_MCP).is_file():
         return _ghidra_decompile_via_sql(
-            session_id, sha, function, line_offset=line_offset, max_lines=max_lines
+            session_id, sha, function,
+            line_offset=line_offset, max_lines=max_lines, ida_loaded=ida_loaded,
         )
 
     cli = McpJsonClient(
