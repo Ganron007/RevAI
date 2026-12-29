@@ -1862,7 +1862,11 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
 
 _YARA_RULES_CACHE: dict[tuple[str, int, int], tuple[Any, int, list[str]]] = {}
 _YARA_GENERIC_NOISE_RULES = frozenset({
-    "domain", "contains_base64", "url", "ip", "ipv4", "ipv6",
+    "domain", "contains_base64", "url", "ip", "ipv4", "ipv6", "email",
+})
+
+_YARA_GENERIC_INFORMATIONAL_RULES = frozenset({
+    "contains_base64", "url", "domain", "ip", "ipv4", "ipv6", "email",
 })
 
 
@@ -1955,6 +1959,7 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
 
     sample_fmt = _detect_format_for_tools(sample_path)
     all_matches: list[dict] = []
+    informational_matches: list[dict] = []
     filtered_noise = 0
     for mr in res.matching_rules:
         str_hits = []
@@ -1969,15 +1974,20 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
         if not _filter_yara_match(mr.identifier, str_hits, sample_fmt):
             filtered_noise += 1
             continue
-        all_matches.append({
+        entry = {
             "rule": mr.identifier,
             "path": sample_path,
             "strings": str_hits,
-        })
+        }
+        if (mr.identifier or "").lower() in _YARA_GENERIC_INFORMATIONAL_RULES:
+            informational_matches.append(entry)
+            continue
+        all_matches.append(entry)
 
     result: dict[str, Any] = {
         "rule_count": len(all_matches),
         "matches": all_matches[:30],
+        "informational_matches": informational_matches[:20],
         "engine": "yara-x",
         "rules_compiled": ok_files,
         "noise_filtered": filtered_noise,
@@ -2990,9 +3000,50 @@ try:
     else:
         report = {{"raw": str(raw_report)[:4000]}}
     # Support both Speakeasy 3.x (image_base/runs/processes/errors) and legacy v2 keys.
-    runs = report.get("runs") or []
-    api_calls = list(report.get("api_calls") or [])
-    key_events = list(report.get("key_events") or [])
+    def _as_list(val):
+        if val is None:
+            return []
+        if isinstance(val, list):
+            return val
+        if isinstance(val, tuple):
+            return list(val)
+        if isinstance(val, dict):
+            flat = []
+            for k in sorted(val.keys(), key=str):
+                v = val[k]
+                if isinstance(v, (list, tuple)):
+                    flat.extend(v)
+                elif v not in (None, "", [], {{}}):
+                    flat.append(v)
+            return flat
+        return [val]
+
+    def _normalize_speakeasy_strings(raw, limit=30):
+        out_s = []
+        seen_s = set()
+        for item in _as_list(raw):
+            if isinstance(item, str):
+                s = item.strip()
+            elif isinstance(item, dict):
+                s = str(item.get("value") or item.get("string") or item.get("data") or "").strip()
+            elif item is None:
+                s = ""
+            else:
+                s = str(item).strip()
+            if not s:
+                continue
+            s = s[:200]
+            if s in seen_s:
+                continue
+            seen_s.add(s)
+            out_s.append(s)
+            if len(out_s) >= limit:
+                break
+        return out_s
+
+    runs = _as_list(report.get("runs"))
+    api_calls = _as_list(report.get("api_calls"))
+    key_events = _as_list(report.get("key_events"))
     entry_point = report.get("entry_point")
     net_events = []
     file_events = []
@@ -3002,7 +3053,7 @@ try:
             continue
         if entry_point is None and run.get("start_addr") is not None:
             entry_point = run.get("start_addr")
-        for api in (run.get("apis") or []):
+        for api in _as_list(run.get("apis")):
             if len(api_calls) < 40:
                 api_calls.append(api)
         ne = run.get("network_events") or {{}}
@@ -3012,19 +3063,17 @@ try:
                     net_events.append({{"kind": k, "count": len(v) if isinstance(v, list) else 1}})
         elif isinstance(ne, list):
             net_events.extend(ne[:10])
-        fe = run.get("file_access") or []
-        if isinstance(fe, list):
-            file_events.extend(fe[:15])
-        re_ = run.get("registry_access") or []
-        if isinstance(re_, list):
-            reg_events.extend(re_[:15])
+        fe = _as_list(run.get("file_access"))
+        file_events.extend(fe[:15])
+        re_ = _as_list(run.get("registry_access"))
+        reg_events.extend(re_[:15])
     if not key_events and (net_events or file_events or reg_events):
         key_events = [
             *(("net:" + str(x))[:120] for x in net_events[:5]),
             *(("file:" + str(x))[:120] for x in file_events[:5]),
             *(("reg:" + str(x))[:120] for x in reg_events[:5]),
         ]
-    errors = report.get("errors") or []
+    errors = _as_list(report.get("errors"))
     summary = {{
         "speakeasy_ok": True,
         "report_version": report.get("report_version"),
@@ -3037,8 +3086,8 @@ try:
         "network_events": net_events[:15],
         "file_access": file_events[:15],
         "registry_access": reg_events[:15],
-        "errors": errors[:10] if isinstance(errors, list) else [str(errors)[:200]],
-        "strings": (report.get("strings") or [])[:30],
+        "errors": [str(e)[:200] for e in errors[:10]],
+        "strings": _normalize_speakeasy_strings(report.get("strings"), limit=30),
     }}
     print(json.dumps(summary, default=str)[:12000])
 except ModuleNotFoundError as e:
@@ -4322,7 +4371,17 @@ def ilspy_decompile(sample_path: str, timeout: int = 120) -> dict:
         if stdout:
             out["namespaces"] = sorted(set(re.findall(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", stdout)))[:30]
             out["classes"] = sorted(set(re.findall(r"\b(?:class|struct|interface)\s+([A-Za-z_][A-Za-z0-9_]*)", stdout)))[:50]
-            out["pinvoke_methods"] = sorted(set(re.findall(r'\[DllImport\([^]]+\)\][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(', stdout)))[:40]
+            pinvoke_hits: list[str] = []
+            for m_pi in re.finditer(
+                r'\[DllImport\(\s*"([^"]+)"[^]]*\)\]\s*(?:\[[^\]]+\]\s*)*(?:[\w<>\[\],.?\s]+?\bextern\b\s+[\w<>\[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()',
+                stdout,
+                re.S,
+            ):
+                dll_name, fn_name = m_pi.group(1), m_pi.group(2)
+                entry_pi = f"{dll_name}!{fn_name}"
+                if entry_pi not in pinvoke_hits:
+                    pinvoke_hits.append(entry_pi)
+            out["pinvoke_methods"] = sorted(pinvoke_hits)[:40]
             out["method_names"] = sorted(set(re.findall(r"\b(?:public|private|internal|protected)\s+(?:static\s+)?(?:async\s+)?[\w<>[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stdout)))[:80]
             out["interesting_strings"] = sorted(set(re.findall(r'"(https?://[^"]{4,140}|[A-Za-z]:\\[^"]{4,140}|SOFTWARE\\[^"]{4,140})"', stdout)))[:30]
         out["ilspy_ok"] = (r.returncode == 0 and len(stdout) > 100)
@@ -5420,14 +5479,23 @@ def _malcat_to_card(result: dict) -> str:
             lines.append(f"  Strings/{cat} ({len(items)} total): {', '.join(deduped)}")
         if misc_count:
             if not groups:
-                # Avoid dropping 100% of strings (e.g., Rust PE64): surface top interesting samples.
-                other_samples = [
-                    str(s.get("summary") or s.get("text") or s.get("value") or "").strip()[:100]
-                    for s in strings
-                    if isinstance(s, dict) and len(str(s.get("summary") or s.get("text") or "").strip()) >= 8
-                ][:12]
+                # Avoid dropping 100% of strings (e.g., Rust PE64): surface top interesting printable samples,
+                # skipping pure hex lookup-table blobs.
+                _hex_blob_re = re.compile(r"^[0-9a-fA-F\s.]{16,}$")
+                other_samples = []
+                for s in strings:
+                    if not isinstance(s, dict):
+                        continue
+                    sv = str(s.get("summary") or s.get("text") or s.get("value") or "").strip()
+                    if len(sv) < 8 or _hex_blob_re.match(sv):
+                        continue
+                    other_samples.append(sv[:100])
+                    if len(other_samples) >= 12:
+                        break
                 if other_samples:
                     lines.append(f"  Strings/sample ({misc_count} total): {', '.join(other_samples)}")
+                else:
+                    lines.append(f"  Strings (other, {misc_count} items, hex/short only)")
             else:
                 lines.append(f"  Strings (other, {misc_count} items, omitted)")
 

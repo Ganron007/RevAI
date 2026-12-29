@@ -111,11 +111,12 @@ _GENERIC_DOMAINS = frozenset({
     "gnu.org", "www.gnu.org", "wiki.xiph.org", "xiph.org",
     "translationproject.org", "ns.adobe.com", "purl.org", "www.purl.org",
     "openssl.org", "www.openssl.org", "crates.io", "github.com",
+    "iec.ch", "www.iec.ch",
 })
 _NOISE_DOMAIN_SUFFIXES = (
     ".digicert.com", ".sectigo.com", ".globalsign.com", ".verisign.com",
     ".letsencrypt.org", ".lencr.org", ".in-addr.arpa", ".ip6.arpa", ".local",
-    ".w3.org", ".gnu.org", ".xiph.org", ".adobe.com",
+    ".w3.org", ".gnu.org", ".xiph.org", ".adobe.com", ".crates.io", ".iec.ch",
     ".inl", ".cpp", ".hpp", ".pdb", ".obj", ".lib", ".rc",
 )
 _COMMON_EMAIL_TLDS = frozenset({

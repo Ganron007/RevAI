@@ -405,3 +405,195 @@ def test_evidence_assembler_cards_and_r2_dotnet_polish() -> None:
     assert "first 2000 chars of 500 lines" in dn_card
     assert ".assembly extern mscorlib" not in dn_card
     assert ".class public Foo" in dn_card
+
+
+def test_speakeasy_dict_typed_strings_and_nonempty_card(tmp_path: Path) -> None:
+    import core.report_defs as rd
+    import core.tool_manifest as tm
+
+    pe_p = tmp_path / "sample.exe"
+    pe_p.write_bytes(b"MZ" + b"\x00" * 64)
+    fake_json = json.dumps({
+        "report_version": "3.0",
+        "image_base": "0x400000",
+        "runs": [{"start_addr": "0x401000", "apis": [{"api_name": "kernel32.VirtualAlloc"}]}],
+        "strings": {
+            "ansi": ["cmd.exe /c whoami", {"value": "http://example.invalid/gate"}],
+            "unicode": ["C:\\\\temp\\\\drop.bin", "cmd.exe /c whoami"],
+        },
+        "errors": {"fault": "invalid_read at 0x402a3b"},
+    })
+
+    def _fake_exec(cmd, **_kw):
+        import types
+        script = cmd[2]
+        fake_mod = types.ModuleType("speakeasy")
+
+        class _SE:
+            def load_module(self, _p):
+                return object()
+
+            def run_module(self, _m):
+                return None
+
+            def get_json_report(self):
+                return fake_json
+
+        fake_mod.Speakeasy = _SE
+        import io, contextlib
+        buf = io.StringIO()
+        with patch.dict(sys.modules, {"speakeasy": fake_mod}), contextlib.redirect_stdout(buf):
+            exec(compile(script, "<speakeasy>", "exec"), {})
+        return SimpleNamespace(returncode=0, stdout=buf.getvalue(), stderr="")
+
+    with patch.object(tm, "_detect_format_for_tools", return_value="pe"), patch.object(
+        tm, "run_process_group", side_effect=_fake_exec
+    ):
+        res = tm.speakeasy_emulate(str(pe_p))
+    assert res["speakeasy_ok"] is True
+    assert "cmd.exe /c whoami" in res["strings"]
+    assert "http://example.invalid/gate" in res["strings"]
+    assert res["strings"].count("cmd.exe /c whoami") == 1
+    assert isinstance(res["errors"], list) and len(res["errors"]) == 1
+    card = rd._speakeasy_to_card(res)
+    assert "Speakeasy emulation" in card
+    assert "VirtualAlloc" in card
+
+
+def test_deploy_manifest_maps_deobfuscation() -> None:
+    manifest = json.loads(resolve("deploy-manifest.json").read_text(encoding="utf-8"))
+    matches = [
+        m for m in manifest.get("mappings", [])
+        if m.get("src") == "extensions/deobfuscation" and m.get("dst") == "/opt/revai/deobfuscation"
+    ]
+    assert len(matches) == 1
+    assert matches[0].get("prune") is False
+    excl = set(matches[0].get("exclude") or [])
+    assert "__pycache__" in excl and "*.pyc" in excl
+
+
+def test_ilspy_extracts_dllimport_pinvoke_methods(tmp_path: Path) -> None:
+    import core.report_defs as rd
+    import core.tool_manifest as tm
+
+    cs_sample = """
+namespace NexusDispatch.Setup {
+    internal static class AudioDevices {
+        [DllImport("winmm.dll")]
+        public static extern int waveInGetNumDevs();
+
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        public static extern uint waveInGetDevCapsW(
+            IntPtr uDeviceID,
+            out WAVEINCAPSW pwvc,
+            uint cbwvc);
+    }
+}
+"""
+    asm = tmp_path / "app.exe"
+    asm.write_bytes(b"MZ" + b"\x00" * 64)
+    fake_proc = SimpleNamespace(returncode=0, stdout=cs_sample, stderr="")
+    with patch.object(tm, "run_process_group", return_value=fake_proc):
+        res = tm.ilspy_decompile(str(asm))
+    assert res["ilspy_ok"] is True
+    assert "winmm.dll!waveInGetNumDevs" in res["pinvoke_methods"]
+    assert "winmm.dll!waveInGetDevCapsW" in res["pinvoke_methods"]
+    card = rd._ilspy_to_card(res)
+    assert "P/Invoke:" in card and "waveInGetNumDevs" in card
+
+
+def test_yara_demotes_mid_binary_generic_informational_rules(tmp_path: Path) -> None:
+    import types
+    import core.tool_manifest as tm
+
+    rule_file = tmp_path / "dummy.yar"
+    rule_file.write_text("rule r { condition: false }\n", encoding="utf-8")
+    bin_file = tmp_path / "ls.elf"
+    bin_file.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+    class _Match:
+        def __init__(self, off, ln):
+            self.offset = off
+            self.length = ln
+            self.xor_key = None
+
+    class _Pat:
+        def __init__(self, pid, off, ln):
+            self.identifier = pid
+            self.matches = [_Match(off, ln)]
+
+    class _MR:
+        def __init__(self, ident, pid, off, ln):
+            self.identifier = ident
+            self.patterns = [_Pat(pid, off, ln)]
+
+    class _FakeRules:
+        pass
+
+    class _FakeCompiler:
+        def enable_includes(self, _v):
+            pass
+
+        def add_source(self, _s, origin=""):
+            pass
+
+        def build(self):
+            return _FakeRules()
+
+    class _FakeScanner:
+        def __init__(self, _r):
+            pass
+
+        def set_timeout(self, _t):
+            pass
+
+        def scan_file(self, _p):
+            return SimpleNamespace(matching_rules=[
+                _MR("contains_base64", "$a", 4906, 12),
+                _MR("url", "$url_regex", 109157, 52),
+                _MR("UPX_real", "$upx", 512, 16),
+            ])
+
+    fake_yx = types.ModuleType("yara_x")
+    fake_yx.Compiler = _FakeCompiler
+    fake_yx.Scanner = _FakeScanner
+    tm._YARA_RULES_CACHE.clear()
+    with patch.dict(sys.modules, {"yara_x": fake_yx}), patch.object(
+        tm, "_detect_format_for_tools", return_value="elf"
+    ):
+        res = tm.yara_scan(str(bin_file), rules_glob=str(rule_file))
+    tm._YARA_RULES_CACHE.clear()
+    assert [m["rule"] for m in res["matches"]] == ["UPX_real"]
+    assert res["rule_count"] == 1
+    info_rules = {m["rule"] for m in res["informational_matches"]}
+    assert info_rules == {"contains_base64", "url"}
+
+
+def test_iocs_crates_iec_and_malcat_skips_hex_tables() -> None:
+    import core.tool_manifest as tm
+    import iocs as iocs_mod
+
+    raw = (
+        b"https://index.crates.io/api/v1 "
+        b"http://www.iec.ch/schema "
+        b"evil-c2.example.invalid "
+        b"http://bad-host.test/beacon"
+    )
+    extracted = iocs_mod.extract_iocs(raw)
+    blob = json.dumps(extracted).lower()
+    assert "crates" not in blob
+    assert "iec" not in blob
+    assert "bad-host" in blob
+
+    card = tm._malcat_to_card({
+        "file_summary": {"type": "PE"},
+        "views": {
+            "strings": [
+                {"summary": "723B8CF5C6930C00..818F29F9D24F0400"},
+                {"summary": "4544444444444404..0000000000000000"},
+                {"summary": "real printable operator note"},
+            ]
+        },
+    })
+    assert "real printable operator note" in card
+    assert "723B8CF5C6930C00" not in card

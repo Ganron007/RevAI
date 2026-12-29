@@ -25,6 +25,13 @@
       "prune": true
     },
     {
+      "name": "deobfuscation_helpers",
+      "src": "extensions/deobfuscation",
+      "dst": "/opt/revai/deobfuscation",
+      "exclude": ["__pycache__", "*.pyc", "bench_*", "*_tests.py"],
+      "prune": false
+    },
+    {
       "name": "ui_bundle",
       "src": "revai/ui/dist",
       "dst": "/opt/scripts/ui",
