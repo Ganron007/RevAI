@@ -121,12 +121,14 @@ def parse_elf(path: str | Path) -> ELF:
         raise ELFParseError("big-endian ELF unsupported")
 
     if is_64:
-        e_type, machine, entry = struct.unpack_from("<HHI", data, 16)
+        e_type, machine = struct.unpack_from("<HH", data, 16)
+        entry = struct.unpack_from("<Q", data, 24)[0]
         phoff, shoff = struct.unpack_from("<QQ", data, 32)
         _, _, phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(
             "<IHHHHHH", data, 48)
     else:
-        e_type, machine, entry = struct.unpack_from("<HHI", data, 16)
+        e_type, machine = struct.unpack_from("<HH", data, 16)
+        entry = struct.unpack_from("<I", data, 24)[0]
         phoff, shoff = struct.unpack_from("<II", data, 28)
         _, _, phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(
             "<IHHHHHH", data, 36)

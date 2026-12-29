@@ -108,12 +108,48 @@ _GENERIC_DOMAINS = frozenset({
     "ecs.office.com", "g.live.com", "clients.config.office.net",
     "slscr.update.microsoft.com", "ctldl.windowsupdate.com", "dns.msftncsi.com",
     "schemas.microsoft.com", "www.w3.org", "w3.org",
+    "gnu.org", "www.gnu.org", "wiki.xiph.org", "xiph.org",
+    "translationproject.org", "ns.adobe.com", "purl.org", "www.purl.org",
+    "openssl.org", "www.openssl.org", "crates.io", "github.com",
 })
 _NOISE_DOMAIN_SUFFIXES = (
     ".digicert.com", ".sectigo.com", ".globalsign.com", ".verisign.com",
     ".letsencrypt.org", ".lencr.org", ".in-addr.arpa", ".ip6.arpa", ".local",
-    ".w3.org", ".inl", ".cpp", ".hpp", ".pdb", ".obj", ".lib", ".rc",
+    ".w3.org", ".gnu.org", ".xiph.org", ".adobe.com",
+    ".inl", ".cpp", ".hpp", ".pdb", ".obj", ".lib", ".rc",
 )
+_COMMON_EMAIL_TLDS = frozenset({
+    "com", "net", "org", "edu", "gov", "io", "co", "kr", "jp", "de", "ru", "cn",
+    "uk", "fr", "info", "biz", "top", "cc", "us", "ca", "au", "ch", "nl", "se",
+    "pl", "br", "in", "it", "es", "me", "tv", "dev", "app", "xyz", "tech",
+    "online", "site", "store", "pro", "ai", "su",
+})
+
+
+def _valid_email_ioc(email: str) -> bool:
+    """Reject mangled binary identifiers masquerading as email addresses."""
+    e = (email or "").strip().lower()
+    if not e or e in _GENERIC_EMAILS or "@" not in e:
+        return False
+    local, _, domain = e.partition("@")
+    if not local or not domain or "@" in domain:
+        return False
+    if len(local) < 2 or len(local) > 64 or len(domain) > 253:
+        return False
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return False
+    if "_" in domain or ".." in domain:
+        return False
+    labels = domain.split(".")
+    if len(labels) < 2 or any(not lbl for lbl in labels):
+        return False
+    # Reject domains whose leftmost label starts with a digit followed by alpha junk like "1net"
+    # only if the TLD isn't a real common TLD (also catches ".strrict" typos).
+    if labels[-1] not in _COMMON_EMAIL_TLDS:
+        return False
+    if _is_noise_domain(domain):
+        return False
+    return True
 
 
 def _is_noise_domain(host: str) -> bool:
@@ -232,7 +268,7 @@ def extract_iocs(data: bytes) -> dict[str, list[str]]:
                 iocs["ips"].append(d)
     for e in _EMAIL_RE.findall(text):
         e_clean = _strip_control_chars(e)
-        if e_clean.lower() in _GENERIC_EMAILS:
+        if not _valid_email_ioc(e_clean):
             continue
         d = _defang_email(e_clean)
         if d not in seen["emails"]:

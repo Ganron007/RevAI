@@ -60,9 +60,13 @@ SINK_CATALOGUE: dict[str, str] = {
     "cryptgenrandom": "strong_randomness",
 }
 
-_MOV_RE = re.compile(r"^(mov|lea|movzx|movsx|and|or|xor|sub|add|imul|shl|shr|sar|inc|dec)\s+([re]?[abcds]x|[re]?[sd]i|[r]?[0-9]+)\s*,\s*(.+)$")
-_PUSH_RE = re.compile(r"^push\s+(.+)$")
-_CALL_RE = re.compile(r"^call\s+(.+)$")
+_MOV_RE = re.compile(
+    r"^(mov|lea|movzx|movsx|and|or|xor|sub|add|imul|shl|shr|sar|inc|dec)\s+"
+    r"([re]?[abcds]x|[re]?[sb]p|[re]?[sd]i|r(?:[89]|1[0-5])[dwb]?)\s*,\s*(.+)$",
+    re.I,
+)
+_PUSH_RE = re.compile(r"^push\s+(.+)$", re.I)
+_CALL_RE = re.compile(r"^call\s+(.+)$", re.I)
 
 PROVENANCE_WINDOW = 20
 
@@ -252,6 +256,13 @@ def _match_patterns(sink_class: str, args: dict[str, str]) -> list[str]:
     elif sink_class in ("integer_overflow_size", "input_sized_stack"):
         if "imul" in vals or "mul " in vals or "shl" in vals:
             pats.append("multiply")
+        elif any(
+            not re.match(r"^(?:mov|lea)\s+\S+\s*,\s*0x[0-9a-f]+$", v.strip(), re.I)
+            and any(k in v.lower() for k in ("[", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "eax", "ebx", "ecx", "edx"))
+            for v in (args.get("rdx", ""), args.get("arg2", ""))
+            if v
+        ):
+            pats.append("dynamic_alloc_size")
     elif sink_class == "command_execution":
         if "lea " in vals or "add " in vals:
             pats.append("concat_built")

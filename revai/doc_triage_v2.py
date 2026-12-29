@@ -121,6 +121,17 @@ def run_cmd(argv: list[str], timeout: int = 60) -> dict[str, Any]:
         return {"ok": False, "skipped": False, "reason": "timeout", "argv": argv}
 
 
+def _parse_pdfid_counts(blob: str) -> dict[str, int]:
+    """Parse PDFiD 0.2.x whitespace-aligned integer keyword counts."""
+    import re
+    counts: dict[str, int] = {}
+    for line in (blob or "").splitlines():
+        m = re.match(r"^\s*(/[A-Za-z0-9#]+|obj|endobj|stream|endstream|xref|trailer|startxref)\s+(\d+)\b", line)
+        if m:
+            counts[m.group(1)] = int(m.group(2))
+    return counts
+
+
 def triage_pdf(path: Path) -> dict[str, Any]:
     tools: dict[str, Any] = {}
     for argv in (["pdfid", str(path)], ["pdfid.py", str(path)]):
@@ -129,17 +140,16 @@ def triage_pdf(path: Path) -> dict[str, Any]:
             tools["pdfid"] = r
             break
     tools["pdf-parser"] = run_cmd(["pdf-parser.py", "-a", str(path)])
-    blob = "\n".join(
-        str(t.get("stdout", "")) for t in tools.values() if isinstance(t, dict)
-    )
+    pdfid_out = str((tools.get("pdfid") or {}).get("stdout", ""))
+    counts = _parse_pdfid_counts(pdfid_out)
     flags = {
-        "has_javascript": "/JS" in blob or "/JavaScript" in blob,
-        "has_openaction": "/OpenAction" in blob or "/AA" in blob,
-        "has_launch": "/Launch" in blob,
-        "has_embedded_file": "/EmbeddedFile" in blob or "/EF" in blob,
-        "has_xfa": "/XFA" in blob,
+        "has_javascript": (counts.get("/JS", 0) > 0) or (counts.get("/JavaScript", 0) > 0),
+        "has_openaction": (counts.get("/OpenAction", 0) > 0) or (counts.get("/AA", 0) > 0),
+        "has_launch": counts.get("/Launch", 0) > 0,
+        "has_embedded_file": (counts.get("/EmbeddedFile", 0) > 0) or (counts.get("/EF", 0) > 0),
+        "has_xfa": counts.get("/XFA", 0) > 0,
     }
-    return {"tools": tools, "flags": flags}
+    return {"tools": tools, "counts": counts, "flags": flags}
 
 
 def triage_ole_office(path: Path) -> dict[str, Any]:

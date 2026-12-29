@@ -180,7 +180,16 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
         se2 = _make_emu()
         timer2 = threading.Timer(max(10, wall_budget // 2), lambda: se2.stop())
         try:
-            se2.add_code_hook(code_hook)
+            def _code_hook_3x(emu, address, size, ctx=None) -> None:  # noqa: ARG001
+                insn_count["n"] += 1
+                if len(executed) < MAX_EXECUTED_ADDRS:
+                    executed.add(address)
+                    if len(executed) >= MAX_EXECUTED_ADDRS:
+                        emu.stop()
+            try:
+                se2.add_code_hook(_code_hook_3x)
+            except TypeError:
+                se2.add_code_hook(code_hook)
             mod2 = se2.load_module(sample_path)
             timer2.start()
             _run_mod(se2, mod2)
@@ -190,8 +199,11 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
             timer2.cancel()
         _finish(se2)
 
+        run_note = str(out.get("run_note") or "")
+        not_supported = "NotSupportedError" in run_note
         out.update({
-            "ok": True,
+            "ok": not not_supported,
+            **({"skipped": True, "reason": "not_supported"} if not_supported else {}),
             "sample": os.path.basename(sample_path),
             "wall_s": round(time.time() - t0, 2),
             "instructions_executed": insn_count["n"],

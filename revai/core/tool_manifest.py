@@ -221,7 +221,7 @@ TOOL_MANIFEST = {
     "revai_tools_sec": {
         "fn": "revai_tools_sec",
         "kwargs": {},
-        "applies_to": ["pe", "elf", "macho"],
+        "applies_to": ["pe", "elf", "macho", "dotnet"],
         "timeout": 120,
     },
     "revai_tools_sinks": {
@@ -319,11 +319,11 @@ TOOL_MANIFEST = {
         "applies_to": ["elf"],
         "timeout": 30,
     },
-    # shellcode — extract shellcode sections from PE + emulate with scdbg
+    # shellcode — extract shellcode sections from PE or emulate raw shellcode blobs
     "shellcode": {
         "fn": "shellcode_extract",
         "kwargs": {},
-        "applies_to": ["pe"],
+        "applies_to": ["pe", "unknown"],
         "timeout": 30,
     },
 }
@@ -962,6 +962,12 @@ def _capa_rules_payload(payload: dict) -> dict:
 
 def _capa_success(rules: dict, *, timeout: int, size: int, dt: float,
                   engine: str, capa_bin: str, **extra) -> dict:
+    def _sort_key(item: dict) -> tuple:
+        name_l = str(item.get("name") or "").lower()
+        is_noise = 1 if (name_l.startswith("(internal)") or "contain loop" in name_l) else 0
+        has_attack = len(item.get("attack") or []) + len(item.get("mbc") or [])
+        return (is_noise, -has_attack, name_l)
+
     return {
         "rule_count": len(rules),
         "top_rules": sorted(
@@ -973,8 +979,8 @@ def _capa_success(rules: dict, *, timeout: int, size: int, dt: float,
                 }
                 for k, v in rules.items()
             ],
-            key=lambda x: -len(x.get("attack", [])) - len(x.get("mbc", [])),
-        )[:15],
+            key=_sort_key,
+        )[:30],
         "timeout_s": timeout,
         "sample_size": size,
         "duration_s": dt,
@@ -1038,6 +1044,8 @@ def pe_import_signals(sample_path: str) -> dict:
     except OSError:
         size = 0
     imports_seen: list[str] = []
+    ordinal_count = 0
+    dlls_seen: list[str] = []
     try:
         import pefile  # type: ignore
         pe = pefile.PE(sample_path, fast_load=True)
@@ -1045,14 +1053,20 @@ def pe_import_signals(sample_path: str) -> dict:
             directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]]
         )
         for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
+            dll_name = (entry.dll.decode("utf-8", "ignore") if getattr(entry, "dll", None) else "") or ""
+            if dll_name and dll_name not in dlls_seen:
+                dlls_seen.append(dll_name)
             for imp in getattr(entry, "imports", []) or []:
                 name = (imp.name.decode("utf-8", "ignore") if imp.name else "") or ""
                 if name:
                     imports_seen.append(name)
+                else:
+                    ordinal_count += 1
         pe.close()
     except Exception as e:
         return {
             "error": f"pe_import_signals failed: {e}",
+            "pe_imports_ok": False,
             "engine": "pe_imports",
             "sample_size": size,
             "duration_s": round(time.time() - t0, 2),
@@ -1073,10 +1087,14 @@ def pe_import_signals(sample_path: str) -> dict:
                 "attack": tactics,
             })
     return {
+        "pe_imports_ok": True,
         "engine": "pe_imports",
         "sample_size": size,
         "duration_s": round(time.time() - t0, 2),
-        "import_count": len(imports_seen),
+        "dlls": dlls_seen,
+        "import_count": len(imports_seen) + ordinal_count,
+        "named_import_count": len(imports_seen),
+        "ordinal_import_count": ordinal_count,
         "signal_count": len(signals),
         "signals": signals,
         "hint": "PE import high-signal map (pefile). Not capa.",
@@ -1551,6 +1569,32 @@ def _is_ioc_shaped(s: str) -> bool:
     )
 
 
+_FLOSS_NOISE_URL_SUBSTRS = (
+    "ns.adobe.com", "purl.org", "w3.org", "schemas.microsoft.com",
+    "x:xmpmeta", "adobe.com/xap", "openxmlformats.org",
+)
+_GO_MARKERS = (b".gopclntab", b"Go build ID", b"\xff Go buildinf:")
+
+
+def _is_go_binary_fast(sample_path: str) -> bool:
+    """Cheap byte probe for Go binaries so FLOSS/GoReSym short-circuit cleanly."""
+    try:
+        with open(sample_path, "rb") as fh:
+            data = fh.read(4 * 1024 * 1024)
+        return any(m in data for m in _GO_MARKERS)
+    except OSError:
+        return False
+
+
+def _is_floss_noise_string(s: str) -> bool:
+    low = (s or "").lower()
+    if any(tok in low for tok in _FLOSS_NOISE_URL_SUBSTRS):
+        return True
+    if low.startswith(("type..eq.", "type:.eq.", "go:itab.", "*struct {", "func(")) and len(low) > 40:
+        return True
+    return False
+
+
 def _collect_floss_strings(
     data: dict, max_strings: int = 300
 ) -> tuple[list[str], dict[str, int], int, dict]:
@@ -1602,6 +1646,8 @@ def _collect_floss_strings(
         for s in _iter_strings(items):
             n += 1
             total += 1
+            if _is_floss_noise_string(s):
+                continue
             if _is_ioc_shaped(s):
                 ioc_total += 1
                 if s not in seen_sample:
@@ -1682,7 +1728,7 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
     floss_limit = 0x1000000  # 16 MiB — hard limit in floss 3.x for decode
     profile = (_os.environ.get("CADRE_FLOSS_PROFILE") or "auto").strip().lower()
     if profile == "auto":
-        if size >= LARGE_SIZE_BYTES or size > floss_limit:
+        if size >= LARGE_SIZE_BYTES or size > floss_limit or _is_go_binary_fast(sample_path):
             profile = "static"
         elif size >= 2 * 1024 * 1024:
             profile = "static_stack"
@@ -1814,18 +1860,31 @@ def floss_extract(sample_path: str, max_strings: int | None = None,
     )
 
 
+_YARA_RULES_CACHE: dict[tuple[str, int, int], tuple[Any, int, list[str]]] = {}
+_YARA_GENERIC_NOISE_RULES = frozenset({
+    "domain", "contains_base64", "url", "ip", "ipv4", "ipv6",
+})
+
+
+def _filter_yara_match(rule_name: str, str_hits: list[dict], sample_fmt: str) -> bool:
+    """Return True if a YARA match is genuine signal, False if known header/format noise."""
+    rl = (rule_name or "").lower()
+    if rl.startswith("maldoc_") and sample_fmt in ("pe", "elf", "macho", "dotnet"):
+        return False
+    if rl in _YARA_GENERIC_NOISE_RULES and str_hits:
+        if all(
+            int(h.get("length") or 0) < 8 or int(h.get("offset") or 0) < 16
+            for h in str_hits
+        ):
+            return False
+    return True
+
+
 def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
     """Scan a sample with YARA rules via the in-process yara-x engine.
 
-    The `rules_glob` argument can be:
-      - a single file path: "/opt/.../rules.yar"
-      - a shell glob:       "/opt/.../flat/*.yar"
-      - a comma-separated list: "/path/a.yar,/path/b.yar"
-
-    Uses the `yara_x` Python module (installed with requirements.txt) — no
-    external `yr` binary required. A scan that never runs (module missing, no
-    rules matched the glob, zero rules compiled) returns `error` + `fail_open`
-    so the tool gate hard-fails instead of pretending a zero-match scan.
+    Caches compiled rules in-process keyed by `(rules_glob, file_count, max_mtime)`
+    and filters ultra-noisy header-offset generic hits + `maldoc_*` on PE/ELF.
     """
     import glob as _glob
     candidates = []
@@ -1849,29 +1908,40 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
             "fail_open": True, "rule_count": 0, "matches": [], "engine": "yara-x",
         }
 
-    compiler = Compiler()
-    compiler.enable_includes(True)
-    compile_errors: list[str] = []
-    ok_files = 0
-    for r in candidates:
-        try:
-            with open(r, encoding="utf-8", errors="replace") as fh:
-                compiler.add_source(fh.read(), origin=r)
-            ok_files += 1
-        except Exception as e:
-            compile_errors.append(f"{r}: {e}")
-    if ok_files == 0:
-        return {
-            "error": f"yara: 0/{len(candidates)} rule files compiled: {compile_errors[0] if compile_errors else 'unknown'}",
-            "fail_open": True, "rule_count": 0, "matches": [], "engine": "yara-x",
-        }
+    candidates_sorted = sorted(candidates)
     try:
-        rules = compiler.build()
-    except Exception as e:
-        return {
-            "error": f"yara compile failed: {e}", "fail_open": True,
-            "rule_count": 0, "matches": [], "engine": "yara-x",
-        }
+        max_mtime = max(int(os.path.getmtime(p)) for p in candidates_sorted)
+    except OSError:
+        max_mtime = 0
+    cache_key = (rules_glob, len(candidates_sorted), max_mtime)
+    cached = _YARA_RULES_CACHE.get(cache_key)
+    if cached is not None:
+        rules, ok_files, compile_errors = cached
+    else:
+        compiler = Compiler()
+        compiler.enable_includes(True)
+        compile_errors = []
+        ok_files = 0
+        for r in candidates_sorted:
+            try:
+                with open(r, encoding="utf-8", errors="replace") as fh:
+                    compiler.add_source(fh.read(), origin=r)
+                ok_files += 1
+            except Exception as e:
+                compile_errors.append(f"{r}: {e}")
+        if ok_files == 0:
+            return {
+                "error": f"yara: 0/{len(candidates_sorted)} rule files compiled: {compile_errors[0] if compile_errors else 'unknown'}",
+                "fail_open": True, "rule_count": 0, "matches": [], "engine": "yara-x",
+            }
+        try:
+            rules = compiler.build()
+        except Exception as e:
+            return {
+                "error": f"yara compile failed: {e}", "fail_open": True,
+                "rule_count": 0, "matches": [], "engine": "yara-x",
+            }
+        _YARA_RULES_CACHE[cache_key] = (rules, ok_files, compile_errors)
 
     scanner = Scanner(rules)
     scanner.set_timeout(120)
@@ -1883,7 +1953,9 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
             "rule_count": 0, "matches": [], "engine": "yara-x",
         }
 
+    sample_fmt = _detect_format_for_tools(sample_path)
     all_matches: list[dict] = []
+    filtered_noise = 0
     for mr in res.matching_rules:
         str_hits = []
         for p in list(mr.patterns)[:8]:
@@ -1894,6 +1966,9 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
                     "length": int(m.length),
                     "xor_key": int(m.xor_key) if m.xor_key is not None else None,
                 })
+        if not _filter_yara_match(mr.identifier, str_hits, sample_fmt):
+            filtered_noise += 1
+            continue
         all_matches.append({
             "rule": mr.identifier,
             "path": sample_path,
@@ -1905,8 +1980,9 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
         "matches": all_matches[:30],
         "engine": "yara-x",
         "rules_compiled": ok_files,
+        "noise_filtered": filtered_noise,
     }
-    if compile_errors:
+    if compile_errors and cached is None:
         result["compile_errors"] = compile_errors[:10]
         result["incomplete"] = True
     return result
@@ -1998,6 +2074,19 @@ def _annotate_malcat_entropy(res: dict | None, sample_path: str) -> dict | None:
         fs["entropy_malcat_raw"] = raw
         fs["entropy"] = round(bits, 2)
         fs["entropy_source"] = "whole_file_shannon_revai"
+        # Annotate PE overlay size/offset directly via pefile when absent.
+        if not fs.get("overlay_size") and str(fs.get("type") or "").upper() == "PE":
+            try:
+                import pefile as _pf
+                _pe = _pf.PE(sample_path, fast_load=True)
+                ov_off = _pe.get_overlay_data_start_offset()
+                _pe.close()
+                fsize = os.path.getsize(sample_path)
+                if ov_off and 0 < ov_off < fsize:
+                    fs["overlay_offset"] = int(ov_off)
+                    fs["overlay_size"] = int(fsize - ov_off)
+            except Exception:
+                pass
     res["entropy_bits"] = round(bits, 2)
     res["entropy_malcat_raw"] = fs.get("entropy_malcat_raw") if isinstance(fs, dict) else None
     return res
@@ -2890,18 +2979,68 @@ try:
     se = Speakeasy()
     module = se.load_module(str(p))
     se.run_module(module)
-    report = se.get_json_report()
-    if not isinstance(report, dict):
-        report = {{"raw": str(report)[:4000]}}
+    raw_report = se.get_json_report()
+    if isinstance(raw_report, str):
+        try:
+            report = json.loads(raw_report)
+        except Exception:
+            report = {{"raw": raw_report[:4000]}}
+    elif isinstance(raw_report, dict):
+        report = raw_report
+    else:
+        report = {{"raw": str(raw_report)[:4000]}}
+    # Support both Speakeasy 3.x (image_base/runs/processes/errors) and legacy v2 keys.
+    runs = report.get("runs") or []
+    api_calls = list(report.get("api_calls") or [])
+    key_events = list(report.get("key_events") or [])
+    entry_point = report.get("entry_point")
+    net_events = []
+    file_events = []
+    reg_events = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if entry_point is None and run.get("start_addr") is not None:
+            entry_point = run.get("start_addr")
+        for api in (run.get("apis") or []):
+            if len(api_calls) < 40:
+                api_calls.append(api)
+        ne = run.get("network_events") or {{}}
+        if isinstance(ne, dict):
+            for k, v in ne.items():
+                if v:
+                    net_events.append({{"kind": k, "count": len(v) if isinstance(v, list) else 1}})
+        elif isinstance(ne, list):
+            net_events.extend(ne[:10])
+        fe = run.get("file_access") or []
+        if isinstance(fe, list):
+            file_events.extend(fe[:15])
+        re_ = run.get("registry_access") or []
+        if isinstance(re_, list):
+            reg_events.extend(re_[:15])
+    if not key_events and (net_events or file_events or reg_events):
+        key_events = [
+            *(("net:" + str(x))[:120] for x in net_events[:5]),
+            *(("file:" + str(x))[:120] for x in file_events[:5]),
+            *(("reg:" + str(x))[:120] for x in reg_events[:5]),
+        ]
+    errors = report.get("errors") or []
     summary = {{
         "speakeasy_ok": True,
-        "module_base": report.get("module_base"),
-        "entry_point": report.get("entry_point"),
-        "key_events": (report.get("key_events") or [])[:20],
-        "api_calls": (report.get("api_calls") or [])[:20],
-        "strings": (report.get("strings") or [])[:20],
+        "report_version": report.get("report_version"),
+        "arch": report.get("arch"),
+        "file_type": report.get("file_type"),
+        "module_base": report.get("image_base") or report.get("module_base"),
+        "entry_point": entry_point,
+        "key_events": key_events[:20],
+        "api_calls": api_calls[:40],
+        "network_events": net_events[:15],
+        "file_access": file_events[:15],
+        "registry_access": reg_events[:15],
+        "errors": errors[:10] if isinstance(errors, list) else [str(errors)[:200]],
+        "strings": (report.get("strings") or [])[:30],
     }}
-    print(json.dumps(summary, default=str)[:8000])
+    print(json.dumps(summary, default=str)[:12000])
 except ModuleNotFoundError as e:
     # Python 3.12+ removed distutils; unicorn/speakeasy need it.
     print(json.dumps({{
@@ -2910,7 +3049,12 @@ except ModuleNotFoundError as e:
         "hint": "install setuptools<81 or python3-distutils; speakeasy is unsupported on Python 3.12+"
     }}))
 except Exception as e:
-    print(json.dumps({{"speakeasy_ok": False, "error": str(e)[:500]}}))
+    not_sup = "NotSupportedError" in type(e).__name__ or "not currently supported" in str(e).lower()
+    print(json.dumps({{
+        "speakeasy_ok": False,
+        **({{"skipped": True, "reason": "not_supported"}} if not_sup else {{}}),
+        "error": str(e)[:500],
+    }}))
 """
     try:
         proc = run_process_group(
@@ -3422,12 +3566,11 @@ def upx_unpack(sample_path: str, timeout: int = 30,
                 os.unlink(unpacked)
             except OSError:
                 pass
-        r = run_process_group(
-            ["upx", "-d", sample_path, "-o", unpacked], capture_output=True, text=True, timeout=timeout
-        )
+        r = run_process_group(["upx", "-d", "-q", sample_path, "-o", unpacked], capture_output=True, text=True, timeout=timeout)
         out["upx_returncode"] = r.returncode
-        out["upx_stdout"] = r.stdout[:500]
-        out["upx_stderr"] = r.stderr[:500]
+        out["upx_stdout"] = (r.stdout or "")[-400:]
+        out["upx_stderr"] = (r.stderr or "")[-400:]
+        out["upx_ran_ok"] = (r.returncode == 0)
         if r.returncode == 0 and os.path.isfile(unpacked) and os.path.getsize(unpacked) > 0:
             out["unpacked_path"] = unpacked
             out["upx_ok"] = True
@@ -3453,18 +3596,23 @@ def xor_string_search(sample_path: str, max_results: int = 30) -> dict:
             ["xorsearch", "-S", "-p", str(sample_path)],
             capture_output=True, text=True, timeout=60,
         )
-        out["xorsearch_stdout"] = r.stdout[:3000]
-        out["xorsearch_stderr"] = r.stderr[:200]
+        out["xorsearch_stdout"] = (r.stdout or "")[:3000]
+        out["xorsearch_stderr"] = (r.stderr or "")[:200]
         out["xorsearch_returncode"] = r.returncode
-        # Parse candidate lines (xorsearch output format: "Found \\xNN encoded string at offset ... : <text>")
-        for line in (r.stdout or "").splitlines()[:max_results * 2]:
+        # Parse candidate lines, dropping XOR 00 (plaintext DOS stub, not encoded).
+        for line in (r.stdout or "").splitlines()[:max_results * 3]:
             if line.startswith("Found") or "encoded" in line.lower():
                 stripped = line.strip()[:300]
-                if stripped and stripped not in out["candidates"]:
+                if not stripped:
+                    continue
+                if re.search(r"\bXOR\s+0?0\b", stripped, re.I):
+                    continue
+                if stripped not in out["candidates"]:
                     out["candidates"].append(stripped)
                     if len(out["candidates"]) >= max_results:
                         break
-        out["xorsearch_ok"] = (r.returncode == 0 and bool(out["candidates"]))
+        # Tool success = clean exit, decoupled from whether hits were found.
+        out["xorsearch_ok"] = (r.returncode in (0, 1))
         return out
     except Exception as e:
         out["error"] = f"xorsearch failed: {e}"
@@ -3495,13 +3643,32 @@ def olevba_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["olevba_returncode"] = r.returncode
         out["olevba_stdout"] = r.stdout[:8000]
         out["olevba_stderr"] = r.stderr[:500]
-        for line in r.stdout.splitlines()[:200]:
-            if any(k in line.lower() for k in [
+        has_filepass = False
+        has_xlm_macro = False
+        hidden_sheets: list[str] = []
+        summary_flags: dict[str, int] = {}
+        for line in r.stdout.splitlines()[:400]:
+            low = line.lower()
+            if "filepass" in low or "password protected" in low:
+                has_filepass = True
+            if "xlm_macro" in low or "excel 4.0" in low:
+                has_xlm_macro = True
+            if "boundsheet" in low and "hidden" in low:
+                hidden_sheets.append(line.strip()[:160])
+            if line.startswith("|") and "|" in line[1:]:
+                cols = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cols) >= 2 and cols[0] in ("AutoExec", "Suspicious", "IOC", "Hex String", "Base64 String", "Dridex String"):
+                    summary_flags[cols[0]] = summary_flags.get(cols[0], 0) + 1
+            if any(k in low for k in [
                 "autoexec", "document_open", "auto_open", "shell",
                 "createobject", "wscript", "powershell", "auto_", "document_"
             ]):
                 if line.strip() and not line.startswith("+"):
                     out["macros"].append(line.strip()[:200])
+        out["has_filepass"] = has_filepass
+        out["has_xlm_macro"] = has_xlm_macro
+        out["hidden_sheets"] = hidden_sheets[:10]
+        out["summary_flags"] = summary_flags
         out["olevba_ok"] = (r.returncode == 0)
         return out
     except Exception as e:
@@ -3529,13 +3696,35 @@ def peepdf_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["peepdf_stdout"] = r.stdout[:6000]
         out["peepdf_stderr"] = r.stderr[:500]
         for line in r.stdout.splitlines()[:200]:
-            ll = line.lower()
+            ls = line.strip()
+            ll = ls.lower()
+            if ls.startswith("Title:"):
+                out["pdf_title"] = ls.split(":", 1)[1].strip()[:160]
+            elif ls.startswith("Objects:"):
+                try:
+                    out["pdf_obj_count"] = int(ls.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif ls.startswith("Streams:"):
+                try:
+                    out["pdf_stream_count"] = int(ls.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif ls.startswith("Updates:"):
+                try:
+                    out["pdf_updates"] = int(ls.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif ll.startswith("encoded ("):
+                m_enc = re.search(r"encoded\s*\((\d+)\)", ll)
+                if m_enc:
+                    out["pdf_encoded_count"] = int(m_enc.group(1))
             if any(k in ll for k in [
                 "/js", "javascript", "embeddedfile", "openaction", "uri",
                 "launch", "action", "submitform", "xfa", "richmedia", "geticon"
             ]):
-                if line.strip() and not line.startswith("PPDF"):
-                    out["suspicious"].append(line.strip()[:200])
+                if ls and not ls.startswith("PPDF"):
+                    out["suspicious"].append(ls[:200])
         out["peepdf_ok"] = (r.returncode == 0)
         return out
     except Exception as e:
@@ -3623,16 +3812,32 @@ def _lief_analyze_impl(sample_path: str) -> dict:
             sections.append(sec)
         out["sections"] = sections
 
-        # Imports
+        # Imports (count both DLLs and total imported functions)
         imports = []
+        imported_fn_count = 0
         if hasattr(binary, "imports"):
             for entry in binary.imports:
                 imp = {"name": entry.name or ""}
                 if hasattr(entry, "library") and entry.library:
                     imp["library"] = entry.library.name
+                entries = getattr(entry, "entries", None)
+                if entries is not None:
+                    try:
+                        imported_fn_count += len(entries)
+                    except TypeError:
+                        imported_fn_count += 1
+                else:
+                    imported_fn_count += 1
                 imports.append(imp)
         out["imports"] = imports[:200]
         out["import_count"] = len(imports)
+        out["imported_function_count"] = imported_fn_count
+        for attr in ("has_nx", "is_pie"):
+            if hasattr(binary, attr):
+                try:
+                    out[attr] = bool(getattr(binary, attr))
+                except Exception:
+                    pass
 
         # Exports
         exports = []
@@ -3670,13 +3875,19 @@ def _lief_analyze_impl(sample_path: str) -> dict:
             except Exception:
                 pass
 
-        # Authenticode (PE)
-        if hasattr(binary, "verify_signature"):
+        # Authenticode (PE) — check actual `signatures` list, never bool(bound method).
+        sigs = list(getattr(binary, "signatures", None) or [])
+        signed = bool(sigs)
+        auth: dict[str, Any] = {"signed": signed, "signature_count": len(sigs)}
+        if signed and callable(getattr(binary, "verify_signature", None)):
             try:
-                sig = binary.verify_signature
-                out["authenticode"] = {"signed": bool(sig)}
-            except Exception:
-                pass
+                vr = binary.verify_signature()
+                auth["signature_verified"] = bool(str(vr).endswith("OK") or vr == 0)
+                auth["verify_result"] = str(vr)[:80]
+            except Exception as exc:
+                auth["signature_verified"] = False
+                auth["verify_error"] = str(exc)[:120]
+        out["authenticode"] = auth
 
         # Resources (PE)
         if hasattr(binary, "resources"):
@@ -3709,16 +3920,77 @@ def _lief_analyze_impl(sample_path: str) -> dict:
         return out
 
 
-def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
-    """Extract shellcode sections from PE files and emulate with scdbg.
+def _run_scdbg_wine(shellcode_path: str, timeout: int) -> dict:
+    import shutil
+    import tempfile
 
-    Finds sections with high entropy + executable flags, extracts them,
-    and feeds to scdbg for emulation.
-    """
-    import os, subprocess, tempfile, math, collections
+    scdbg_exe = "/opt/scdbg/scdbg.exe"
+    if not os.path.isfile(scdbg_exe):
+        return {"error": "scdbg.exe not found"}
+    env = os.environ.copy()
+    env["WINEDEBUG"] = "-all"
+    env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+    wineprefix = tempfile.mkdtemp(prefix="revai_scdbg_wine_")
+    env["WINEPREFIX"] = wineprefix
+    try:
+        r = run_process_group(
+            ["wine", scdbg_exe, "-f", shellcode_path],
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        out: dict[str, Any] = {
+            "scdbg_stdout": (r.stdout or "")[:3000],
+            "scdbg_stderr": (r.stderr or "")[:500],
+            "scdbg_returncode": r.returncode,
+        }
+        for line in (r.stdout or "").splitlines():
+            if "Stepcount" in line.strip():
+                try:
+                    out["step_count"] = int(line.strip().split()[-1])
+                except Exception:
+                    pass
+        out["shellcode_ok"] = (out.get("step_count", 0) > 0)
+        return out
+    finally:
+        try:
+            run_process_group(["wineserver", "-k"], env=env, capture_output=True, timeout=5)
+        except Exception:
+            pass
+        shutil.rmtree(wineprefix, ignore_errors=True)
+
+
+def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
+    """Extract high-entropy executable shellcode sections from PE (or raw shellcode blobs) and emulate with scdbg."""
+    import os, tempfile, math, collections
     out: dict = {"shellcode_ok": False, "sample": sample_path, "sections_analyzed": []}
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
+        return out
+    # Support raw non-PE/non-doc shellcode blobs cleanly
+    try:
+        with open(sample_path, "rb") as _fh:
+            head = _fh.read(8)
+        fsize = os.path.getsize(sample_path)
+    except OSError as e:
+        out["error"] = f"shellcode_extract read failed: {e}"
+        return out
+    is_known_container = (
+        head[:2] == b"MZ"
+        or head[:4] == b"\x7fELF"
+        or head[:4] == b"%PDF"
+        or head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        or head[:2] == b"PK"
+    )
+    if not is_known_container:
+        if 16 <= fsize <= 65536:
+            out["shellcode_section"] = "(raw_blob)"
+            out["shellcode_size"] = fsize
+            try:
+                out.update(_run_scdbg_wine(sample_path, timeout))
+            except Exception as e:
+                out["error"] = f"shellcode_extract failed: {e}"
+            return out
+        out["skipped"] = True
+        out["reason"] = "not_pe_or_small_raw_blob"
         return out
     try:
         import lief as _lief
@@ -3731,7 +4003,7 @@ def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
             out["error"] = "lief could not parse file"
             return out
 
-        # Find executable sections with high entropy
+        # Find executable (or very high-entropy writable) small shellcode sections
         candidates = []
         for s in binary.sections:
             if s.size < 16:
@@ -3739,28 +4011,24 @@ def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
             data = bytes(s.content)
             if not data:
                 continue
-            # Calculate entropy
             counts = collections.Counter(data)
             total = len(data)
             entropy = -sum((c / total) * math.log2(c / total) for c in counts.values())
-            # Check if section is executable
             is_exec = False
             is_writable = False
             if hasattr(s, "characteristics"):
                 try:
                     chars = int(s.characteristics)
-                    is_exec = bool(chars & 0x20000000)  # IMAGE_SCN_MEM_EXECUTE
-                    is_writable = bool(chars & 0x80000000)  # IMAGE_SCN_MEM_WRITE
+                    is_exec = bool(chars & 0x20000000)
+                    is_writable = bool(chars & 0x80000000)
                 except Exception:
                     pass
             sec_info = {"name": s.name, "size": s.size, "entropy": round(entropy, 4),
                         "executable": is_exec, "writable": is_writable}
             out["sections_analyzed"].append(sec_info)
-            # shellcode is a SMALL buffer (exec OR writable — payloads
-            # are copied to RWX at runtime), not the whole .text section. Size cap +
-            # .text exclusion avoid feeding 100KB+ code sections to scdbg (30s wine
-            # timeout per run — observed on darkgate .text 131KB, verified 2026-08-09).
-            if ((is_exec or is_writable) and entropy > 5.0 and s.size <= 65536
+            # Never feed low-entropy non-executable .data sections into Wine scdbg.
+            qualifies = (is_exec and entropy > 5.0) or (is_writable and entropy >= 6.5)
+            if (qualifies and s.size <= 65536
                     and s.name.lower() not in (".text", "text", ".textbss", "textbss")):
                 candidates.append((s, entropy))
 
@@ -3768,12 +4036,10 @@ def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
             out["error"] = "no high-entropy executable/writable shellcode-size section found"
             return out
 
-        # Try the highest-entropy executable section
         candidates.sort(key=lambda x: -x[1])
         best_section, best_entropy = candidates[0]
         shellcode_data = bytes(best_section.content)
 
-        # Write to temp file
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(shellcode_data)
             shellcode_path = f.name
@@ -3781,31 +4047,13 @@ def shellcode_extract(sample_path: str, timeout: int = 30) -> dict:
         out["shellcode_section"] = best_section.name
         out["shellcode_size"] = len(shellcode_data)
         out["shellcode_entropy"] = best_entropy
-
-        # Run scdbg on extracted shellcode
-        scdbg_exe = "/opt/scdbg/scdbg.exe"
-        if not os.path.isfile(scdbg_exe):
-            out["error"] = "scdbg.exe not found"
-            return out
-        env = os.environ.copy()
-        env["WINEDEBUG"] = "-all"
-        r = run_process_group(
-            ["wine", scdbg_exe, "-f", shellcode_path],
-            capture_output=True, text=True, timeout=timeout, env=env,
-        )
-        out["scdbg_stdout"] = (r.stdout or "")[:3000]
-        out["scdbg_stderr"] = (r.stderr or "")[:500]
-        out["scdbg_returncode"] = r.returncode
-
-        # Parse scdbg output
-        for line in (r.stdout or "").splitlines():
-            if "Stepcount" in line.strip():
-                try:
-                    out["step_count"] = int(line.strip().split()[-1])
-                except Exception:
-                    pass
-
-        out["shellcode_ok"] = (out.get("step_count", 0) > 0)
+        try:
+            out.update(_run_scdbg_wine(shellcode_path, timeout))
+        finally:
+            try:
+                os.unlink(shellcode_path)
+            except OSError:
+                pass
         return out
     except Exception as e:
         out["error"] = f"shellcode_extract failed: {e}"
@@ -3820,17 +4068,17 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["error"] = "file not found"
         return out
     try:
-        # readelf -S (sections)
-        r = run_process_group(["readelf", "-S", sample_path], capture_output=True, text=True, timeout=timeout)
+        # readelf -SW (wide single-line sections for both ELF32 and ELF64)
+        r = run_process_group(["readelf", "-SW", sample_path], capture_output=True, text=True, timeout=timeout)
         sections = []
         for line in (r.stdout or "").splitlines():
-            m = re.match(r'\s+\[\s*\d+\]\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)', line)
+            m = re.match(r'\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)', line)
             if m:
                 sections.append({"name": m.group(1), "type": m.group(2), "addr": m.group(3), "offset": m.group(4), "size": m.group(5)})
         out["sections"] = sections[:50]
 
-        # readelf -s (symbols)
-        r2 = run_process_group(["readelf", "-s", sample_path], capture_output=True, text=True, timeout=timeout)
+        # readelf -sW (wide symbols — avoids [...] truncation on ELF64)
+        r2 = run_process_group(["readelf", "-sW", sample_path], capture_output=True, text=True, timeout=timeout)
         symbols = []
         for line in (r2.stdout or "").splitlines():
             m = re.match(r'\s+\d+:\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)', line)
@@ -3866,12 +4114,40 @@ def elf_analyze(sample_path: str, timeout: int = 30) -> dict:
         return out
 
 
+def _is_pyc_file(sample_path: str) -> bool:
+    """Detect CPython 3.x .pyc magic (`\r\n` at bytes 2..4)."""
+    try:
+        with open(sample_path, "rb") as fh:
+            hdr = fh.read(16)
+        return len(hdr) >= 8 and hdr[2:4] == b"\r\n" and hdr[:2] != b"MZ"
+    except OSError:
+        return False
+
+
+def _has_pyinstaller_cookie(sample_path: str) -> bool:
+    try:
+        size = os.path.getsize(sample_path)
+        with open(sample_path, "rb") as fh:
+            if size > 65536:
+                fh.seek(max(0, size - 65536))
+            tail = fh.read(65536)
+        return b"MEI\x0c\x0b\x0a\x0b\x0e" in tail
+    except OSError:
+        return False
+
+
 def pycdc_decompile(sample_path: str, timeout: int = 60) -> dict:
     """Decompile Python bytecode (.pyc) files using pycdc (Decompyle++)."""
     import os, subprocess
     out: dict = {"pycdc_ok": False, "sample": sample_path}
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
+        return out
+    if _has_pyinstaller_cookie(sample_path):
+        out["pyinstaller_detected"] = True
+    if not _is_pyc_file(sample_path):
+        out["skipped"] = True
+        out["reason"] = "not_pyc_bytecode"
         return out
     try:
         r = run_process_group(
@@ -3894,19 +4170,74 @@ def pycdc_decompile(sample_path: str, timeout: int = 60) -> dict:
         return out
 
 
+_RUST_MARKERS = (b"rustc", b".cargo/registry", b".cargo\\registry", b"core::panicking")
+
+
+def _extract_rust_metadata_static(sample_path: str) -> dict:
+    """Deterministic static fallback extractor for Rust commit/version & crates."""
+    try:
+        with open(sample_path, "rb") as fh:
+            data = fh.read(16 * 1024 * 1024)
+    except OSError:
+        return {"is_rust": False, "crates": []}
+    if not any(m in data for m in _RUST_MARKERS):
+        return {"is_rust": False, "crates": []}
+    commit = ""
+    m_c = re.search(rb"/rustc/([0-9a-f]{40})[/\\]", data)
+    if m_c:
+        commit = m_c.group(1).decode("ascii", "ignore")
+    ver = ""
+    m_v = re.search(rb"rustc\s+(1\.\d+\.\d+)", data)
+    if m_v:
+        ver = m_v.group(1).decode("ascii", "ignore")
+    crates_seen: list[str] = []
+    seen_set: set[str] = set()
+    for m in re.finditer(rb"\.cargo[/\\]registry[/\\]src[/\\][^/\\\x00]{1,64}[/\\]([A-Za-z0-9_.-]{2,64})", data):
+        cname = m.group(1).decode("ascii", "ignore")
+        if cname and cname not in seen_set:
+            seen_set.add(cname)
+            crates_seen.append(cname)
+            if len(crates_seen) >= 100:
+                break
+    for m in re.finditer(rb"[/\\]library[/\\](std|core|alloc|proc_macro|test)[/\\]", data):
+        cname = m.group(1).decode("ascii", "ignore")
+        if cname and cname not in seen_set:
+            seen_set.add(cname)
+            crates_seen.append(cname)
+    return {
+        "is_rust": bool(commit or ver or crates_seen),
+        "rust_version": ver or (f"commit:{commit[:12]}" if commit else ""),
+        "commit_hash": commit,
+        "crates": crates_seen,
+    }
+
+
 def rift_analyze(sample_path: str, timeout: int = 120) -> dict:
-    """Rust binary analysis using RIFT. Extracts Rust version, crates, architecture, compiler."""
+    """Rust binary analysis using RIFT + static rustc/cargo fallback."""
     import os, subprocess, re
     out: dict = {"rift_ok": False, "sample": sample_path}
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
         return out
+    static_meta = _extract_rust_metadata_static(sample_path)
+    if not static_meta.get("is_rust"):
+        out["is_rust"] = False
+        out["skipped"] = True
+        out["reason"] = "no_rust_markers"
+        return out
     rift_cli = "/opt/rift/rift_cli.py"
     rift_cfg = "/opt/rift/rift_config_linux.cfg"
     if not os.path.isfile(rift_cli):
-        out["error"] = "rift_cli.py not found"
+        out.update({
+            "rust_version": static_meta.get("rust_version", ""),
+            "commit_hash": static_meta.get("commit_hash", ""),
+            "crates": static_meta.get("crates") or [],
+            "crate_count": len(static_meta.get("crates") or []),
+            "is_rust": True,
+            "rift_ok": True,
+            "source": "static_fallback",
+        })
         return out
-    # Ensure output dirs exist
     os.makedirs(os.path.expanduser("~/Output"), exist_ok=True)
     try:
         cmd = ["python3", rift_cli, "-f", sample_path, "--only-meta", "-o", os.path.expanduser("~/Output")]
@@ -3918,7 +4249,6 @@ def rift_analyze(sample_path: str, timeout: int = 120) -> dict:
         out["rift_stderr"] = stderr[:2000]
         out["rift_returncode"] = r.returncode
 
-        # Parse metadata from combined output (RIFT prints metadata to stdout, logs to stderr)
         combined = stdout + "\n" + stderr
         for line in combined.splitlines():
             line_s = line.strip()
@@ -3937,7 +4267,6 @@ def rift_analyze(sample_path: str, timeout: int = 120) -> dict:
             elif line_s.startswith("Target Triple:"):
                 out["target_triple"] = line_s.split(":", 1)[1].strip()
 
-        # Parse crates
         crates = []
         in_crates = False
         for line in stdout.splitlines():
@@ -3950,10 +4279,18 @@ def rift_analyze(sample_path: str, timeout: int = 120) -> dict:
                     crates.append(line_s[2:])
                 elif line_s and not line_s.startswith("-"):
                     in_crates = False
+        if not out.get("rust_version") and static_meta.get("rust_version"):
+            out["rust_version"] = static_meta["rust_version"]
+            out["source"] = "static_fallback"
+        if not out.get("commit_hash") and static_meta.get("commit_hash"):
+            out["commit_hash"] = static_meta["commit_hash"]
+        if not crates and static_meta.get("crates"):
+            crates = static_meta["crates"]
+            out.setdefault("source", "static_fallback")
         out["crates"] = crates[:100]
         out["crate_count"] = len(crates)
-        out["is_rust"] = bool(out.get("rust_version"))
-        out["rift_ok"] = out["is_rust"]  # Metadata extraction succeeds even without pcf/sigmake
+        out["is_rust"] = bool(out.get("rust_version") or crates)
+        out["rift_ok"] = out["is_rust"]
         return out
     except subprocess.TimeoutExpired:
         out["error"] = f"rift timed out after {timeout}s"
@@ -3981,6 +4318,13 @@ def ilspy_decompile(sample_path: str, timeout: int = 120) -> dict:
         out["ilspy_stderr"] = stderr[:2000]
         out["ilspy_returncode"] = r.returncode
         out["decompiled_length"] = len(stdout)
+        # Extract structured metadata from FULL C# before truncation.
+        if stdout:
+            out["namespaces"] = sorted(set(re.findall(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", stdout)))[:30]
+            out["classes"] = sorted(set(re.findall(r"\b(?:class|struct|interface)\s+([A-Za-z_][A-Za-z0-9_]*)", stdout)))[:50]
+            out["pinvoke_methods"] = sorted(set(re.findall(r'\[DllImport\([^]]+\)\][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(', stdout)))[:40]
+            out["method_names"] = sorted(set(re.findall(r"\b(?:public|private|internal|protected)\s+(?:static\s+)?(?:async\s+)?[\w<>[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stdout)))[:80]
+            out["interesting_strings"] = sorted(set(re.findall(r'"(https?://[^"]{4,140}|[A-Za-z]:\\[^"]{4,140}|SOFTWARE\\[^"]{4,140})"', stdout)))[:30]
         out["ilspy_ok"] = (r.returncode == 0 and len(stdout) > 100)
         return out
     except subprocess.TimeoutExpired:
@@ -3998,6 +4342,11 @@ def goresym_analyze(sample_path: str, timeout: int = 120) -> dict:
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
         return out
+    if not _is_go_binary_fast(sample_path):
+        out["is_go"] = False
+        out["skipped"] = True
+        out["reason"] = "no_go_markers"
+        return out
     goresym_bin = "/opt/goresym/GoReSym"
     if not os.path.isfile(goresym_bin):
         out["error"] = "GoReSym not found at /opt/goresym/GoReSym"
@@ -4012,7 +4361,6 @@ def goresym_analyze(sample_path: str, timeout: int = 120) -> dict:
         out["goresym_stderr"] = stderr[:500]
         out["goresym_returncode"] = r.returncode
 
-        # Parse JSON output
         try:
             data = _json.loads(stdout)
         except _json.JSONDecodeError:
@@ -4020,15 +4368,42 @@ def goresym_analyze(sample_path: str, timeout: int = 120) -> dict:
             out["goresym_stdout"] = stdout[:2000]
             return out
 
-        # Extract key fields
-        out["goversion"] = data.get("GoVersion", "")
-        out["modules"] = data.get("Modules", [])[:50]
+        build_info = data.get("BuildInfo") if isinstance(data.get("BuildInfo"), dict) else {}
+        out["goversion"] = (
+            data.get("Version")
+            or data.get("GoVersion")
+            or build_info.get("GoVersion")
+            or ""
+        )
+        out["arch"] = data.get("Arch", "")
+        out["os"] = data.get("OS", "")
+        out["build_id"] = data.get("BuildId", "")
+        out["build_path"] = build_info.get("Path", "")
+        mods: list[Any] = []
+        if isinstance(data.get("Modules"), list):
+            mods.extend(data["Modules"])
+        if isinstance(build_info.get("Main"), dict) and build_info["Main"].get("Path"):
+            mods.append(build_info["Main"]["Path"])
+        for dep in (build_info.get("Deps") or []):
+            if isinstance(dep, dict) and dep.get("Path"):
+                mods.append(dep["Path"])
+        if isinstance(data.get("ModuleMeta"), dict) and data["ModuleMeta"]:
+            out["module_meta"] = data["ModuleMeta"]
+        out["modules"] = mods[:50]
         out["user_functions"] = [
-            {"name": f.get("FullName", ""), "addr": f.get("StartAddr", ""), "size": f.get("End", 0) - f.get("Start", 0)}
+            {
+                "name": f.get("FullName", ""),
+                "addr": hex(int(f["Start"])) if f.get("Start") is not None else (f.get("StartAddr", "")),
+                "end": hex(int(f["End"])) if f.get("End") is not None else "",
+                "size": (int(f.get("End") or 0) - int(f.get("Start") or 0)),
+            }
             for f in (data.get("UserFunctions") or [])[:100]
         ]
         out["stdlib_functions"] = [
-            {"name": f.get("FullName", ""), "addr": f.get("StartAddr", "")}
+            {
+                "name": f.get("FullName", ""),
+                "addr": hex(int(f["Start"])) if f.get("Start") is not None else (f.get("StartAddr", "")),
+            }
             for f in (data.get("StdFunctions") or [])[:50]
         ]
         out["user_function_count"] = len(data.get("UserFunctions") or [])
@@ -4056,7 +4431,7 @@ def diec_analyze(sample_path: str, timeout: int = 60) -> dict:
         return out
     try:
         r = run_process_group(
-            ["diec", "-j", sample_path],
+            ["diec", "-j", "--heuristicscan", sample_path],
             capture_output=True, text=True, timeout=timeout,
         )
         stdout = r.stdout or ""
@@ -4101,6 +4476,12 @@ def diec_analyze(sample_path: str, timeout: int = 60) -> dict:
         out["languages"] = [v for v in all_values if v["type"] == "Language"]
         out["installers"] = [v for v in all_values if v["type"] == "Installer"]
 
+        only_unknown = (
+            len(all_values) == 1
+            and str(all_values[0].get("type") or "").lower() == "unknown"
+            and str(all_values[0].get("name") or "").lower() == "unknown"
+        )
+        out["detected"] = bool(all_values) and not only_unknown
         out["diec_ok"] = (r.returncode == 0 and bool(all_values))
         return out
     except Exception as e:
@@ -4108,11 +4489,12 @@ def diec_analyze(sample_path: str, timeout: int = 60) -> dict:
         return out
 
 
-def findcrypt_headless(sample_path: str, timeout: int = 300) -> dict:
+def findcrypt_headless(sample_path: str, timeout: int = 300,
+                       existing_gpr: str | None = None) -> dict:
     """Detect crypto constants (AES, SHA, RC4, ChaCha20, RSA, etc.) using FindCrypt GhidraScript.
 
-    Runs Ghidra headless with FindCrypt.java as a postScript. Parses output for
-    detected crypto algorithms and addresses.
+    Reuses `existing_gpr` when supplied (and present on disk) to avoid a
+    redundant throwaway import. Decouples `findcrypt_ok` from `crypto_count`.
     """
     import os, subprocess, re, tempfile
     out: dict = {"findcrypt_ok": False, "sample": sample_path, "crypto_found": []}
@@ -4125,34 +4507,61 @@ def findcrypt_headless(sample_path: str, timeout: int = 300) -> dict:
         out["error"] = "FindCrypt.java not found in Ghidra scripts dir"
         return out
     try:
-        with tempfile.TemporaryDirectory(prefix="findcrypt_") as project_dir:
+        if existing_gpr and os.path.isfile(existing_gpr):
+            gpr_p = Path(existing_gpr)
             cmd = [
                 f"{ghidra_home}/support/analyzeHeadless",
-                project_dir, "findcrypt_run",
-                "-import", sample_path,
+                str(gpr_p.parent), gpr_p.stem,
+                "-process", os.path.basename(sample_path),
+                "-noanalysis",
                 "-postScript", "FindCrypt.java",
                 "-scriptPath", "/opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts",
-                "-deleteProject",
+                "-readOnly",
             ]
             r = run_process_group(cmd, capture_output=True, text=True, timeout=timeout)
+        else:
+            with tempfile.TemporaryDirectory(prefix="findcrypt_") as project_dir:
+                cmd = [
+                    f"{ghidra_home}/support/analyzeHeadless",
+                    project_dir, "findcrypt_run",
+                    "-import", sample_path,
+                    "-postScript", "FindCrypt.java",
+                    "-scriptPath", "/opt/ghidra/Ghidra/Features/BytePatterns/ghidra_scripts",
+                    "-deleteProject",
+                ]
+                r = run_process_group(cmd, capture_output=True, text=True, timeout=timeout)
         stdout = r.stdout or ""
         stderr = r.stderr or ""
         out["findcrypt_stdout"] = stdout[-8000:]
         out["findcrypt_stderr"] = stderr[-2000:]
         out["findcrypt_returncode"] = r.returncode
 
-        # Parse FindCrypt output lines
+        # Parse FindCrypt output lines (supports "%s (%s) -> %s", "%s -> %s", and legacy "Found: ... at ...")
         crypto_found = []
         for line in stdout.splitlines():
             m = re.search(r"Found:\s*(\S+)\s+at\s+(0x[0-9a-fA-F]+)", line)
             if m:
                 crypto_found.append({"algorithm": m.group(1), "address": m.group(2)})
+            else:
+                m_fc = re.match(
+                    r"^\s*([^(\n]+?)\s*(?:\(([^)]+)\))?\s*->\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]{4,})\s*$",
+                    line,
+                )
+                if m_fc:
+                    entry: dict[str, Any] = {
+                        "algorithm": m_fc.group(1).strip(),
+                        "address": m_fc.group(3).strip(),
+                    }
+                    if m_fc.group(2):
+                        entry["function"] = m_fc.group(2).strip()
+                    crypto_found.append(entry)
             m2 = re.search(r"Loaded\s+(\d+)\s+signatures", line)
             if m2:
                 out["signatures_loaded"] = int(m2.group(1))
         out["crypto_found"] = crypto_found
         out["crypto_count"] = len(crypto_found)
-        out["findcrypt_ok"] = (r.returncode == 0 and len(crypto_found) > 0)
+        # Tool success = clean exit, decoupled from whether crypto hits were found.
+        out["findcrypt_ok"] = (r.returncode == 0)
         return out
     except subprocess.TimeoutExpired:
         out["error"] = f"findcrypt timed out after {timeout}s"
@@ -4312,19 +4721,20 @@ def pdfid_analyze(sample_path: str, timeout: int = 30) -> dict:
         out["pdfid_stderr"] = (r.stderr or "")[:500]
         out["pdfid_returncode"] = r.returncode
 
-        # Parse counts from pdfid output
-        suspicious = {}
+        # Parse whitespace-aligned counts from PDFiD 0.2.x (no colon after keyword)
+        elements: dict[str, int] = {}
+        suspicious: dict[str, int] = {}
         for line in stdout.splitlines():
-            line_s = line.strip()
-            if line_s.startswith("/") and ":" in line_s:
-                parts = line_s.split()
-                if len(parts) >= 2:
-                    name = parts[0]
-                    try:
-                        count = int(parts[-1])
-                        suspicious[name] = count
-                    except ValueError:
-                        pass
+            m_pi = re.match(
+                r"^\s*(/[A-Za-z0-9#]+|obj|endobj|stream|endstream|xref|trailer|startxref)\s+(\d+)\b",
+                line,
+            )
+            if m_pi:
+                name, count = m_pi.group(1), int(m_pi.group(2))
+                elements[name] = count
+                if name.startswith("/") and count > 0:
+                    suspicious[name] = count
+        out["elements"] = elements
         out["suspicious_elements"] = suspicious
 
         # Flag high-signal elements
@@ -4768,10 +5178,13 @@ def _categorize_string(s: str) -> str:
         return "misc"
     if _URL_RE.search(s):
         return "urls"
-    if _IPV4_RE.search(s):
+    low = s.lower()
+    # Command-line self-delete tricks ("ping 127.0.0.1 -n 2 > nul & del ...")
+    # belong under suspicious, not bare IPs.
+    if _IPV4_RE.search(s) and not any(tok in low for tok in ("ping ", " > nul", "& del ", "cmd.exe")):
         return "ips"
     # Registry keys (handle truncated "oftware\\..." too — sometimes stripped by binary loaders)
-    if _REG_RE.search(s) or s.lower().startswith("oftware\\") or s.lower().startswith("software\\"):
+    if _REG_RE.search(s) or low.startswith("oftware\\") or low.startswith("software\\"):
         return "registry"
     if _MUTEX_RE.search(s) or s.startswith("Global\\") or s.startswith("Local\\"):
         return "mutex"
@@ -4876,26 +5289,25 @@ def _malcat_to_card(result: dict) -> str:
         if info:
             lines.append(f"  YARA (info, {len(info)} total): {', '.join(info[:10])}{'…' if len(info) > 10 else ''}")
 
-    # 4. Functions (top by MalCat — note: fns_top_list doesn't return scores, so show top by size if available)
+    # 4. Functions (prioritize user/non-stdlib functions, then size desc)
     functions = result.get("functions") or []
     if isinstance(functions, list) and functions:
-        # Try to get size via fn_infos for the top 5
         annotated = []
-        for f in functions[:15]:
+        for f in functions[:40]:
             if not isinstance(f, dict):
                 continue
             name = f.get("name") or "?"
             ea = f.get("ea") or f.get("address") or "?"
             sz = f.get("size") or 0
-            annotated.append((sz, name, ea))
-        # Sort by size desc (MalCat returns in some order; size is the best signal)
-        annotated.sort(key=lambda x: -(x[0] or 0))
+            is_user = 0 if (name.startswith("main.") or name.startswith("sub_") or name == "EntryPoint") else 1
+            annotated.append((is_user, -(sz or 0), name, ea, sz))
+        annotated.sort()
         if annotated:
-            sample = [f"{n}@{ea} (size={sz})" for sz, n, ea in annotated[:15] if (sz or 0) > 0]
+            sample = [f"{n}@{ea} (size={sz})" for _, _, n, ea, sz in annotated[:15] if (sz or 0) > 0]
             if sample:
-                lines.append(f"  Top functions by size: {', '.join(sample)}")
+                lines.append(f"  Top functions: {', '.join(sample)}")
             else:
-                lines.append(f"  Functions ({len(annotated)}): {', '.join(f'{n}@{ea}' for sz, n, ea in annotated[:15])}")
+                lines.append(f"  Functions ({len(annotated)}): {', '.join(f'{n}@{ea}' for _, _, n, ea, _ in annotated[:15])}")
 
     # 5. Imports (top by signal score)
     imports = result.get("views", {}).get("imports") or []
@@ -5007,7 +5419,17 @@ def _malcat_to_card(result: dict) -> str:
                     break
             lines.append(f"  Strings/{cat} ({len(items)} total): {', '.join(deduped)}")
         if misc_count:
-            lines.append(f"  Strings (other, {misc_count} items, omitted)")
+            if not groups:
+                # Avoid dropping 100% of strings (e.g., Rust PE64): surface top interesting samples.
+                other_samples = [
+                    str(s.get("summary") or s.get("text") or s.get("value") or "").strip()[:100]
+                    for s in strings
+                    if isinstance(s, dict) and len(str(s.get("summary") or s.get("text") or "").strip()) >= 8
+                ][:12]
+                if other_samples:
+                    lines.append(f"  Strings/sample ({misc_count} total): {', '.join(other_samples)}")
+            else:
+                lines.append(f"  Strings (other, {misc_count} items, omitted)")
 
     # 8. Carved files (binaries MalCat extracted from this file)
     carved = result.get("carved_files") or []
@@ -5105,11 +5527,33 @@ def _revai_tools_to_card(tool_name: str):
                 lines.append("  (no mitigations findings)")
         elif tool_name == "revai_tools_sinks":
             sinks = result.get("sinks") or []
-            lines.append(f"  sink_count: {result.get('sink_count') or 0}")
+            if not sinks:
+                return ""
+            lines.append(f"  sink_count: {result.get('sink_count') or len(sinks)}")
             for s in sinks[:15]:
                 if isinstance(s, dict):
                     lines.append(f"  {s.get('api') or '?'} @ {s.get('address') or '?'} ({s.get('function') or '?'})")
                 else:
                     lines.append(f"  {s}")
+        elif tool_name == "revai_tools_audit":
+            findings = result.get("findings") or []
+            if not findings:
+                return ""
+            lines.append(f"  finding_count: {len(findings)}")
+            for f in findings[:15]:
+                if isinstance(f, dict):
+                    pats = ",".join(f.get("patterns") or [])
+                    lines.append(f"  {f.get('api') or '?'} @ {f.get('address') or '?'} [{pats}]")
+                else:
+                    lines.append(f"  {f}")
+        elif tool_name == "revai_tools_iocs":
+            parts = []
+            for k in ("urls", "ips", "domains", "emails", "wallets_btc", "wallets_eth", "registry_keys"):
+                vals = result.get(k) or []
+                if vals:
+                    parts.append(f"  {k} ({len(vals)}): {', '.join(str(v) for v in vals[:10])}")
+            if not parts:
+                return ""
+            lines.extend(parts)
         return "\n".join(lines)
     return to_card

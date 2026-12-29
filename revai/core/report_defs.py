@@ -2796,6 +2796,22 @@ def _pe_imports_to_card(result) -> str:
     return "\n".join(lines)
 
 
+def _format_capa_attack(entry: Any) -> str:
+    """Format a single capa ATT&CK entry (str or Malcat dict) cleanly."""
+    if isinstance(entry, dict):
+        tid = str(entry.get("id") or "").strip()
+        tech = str(entry.get("technique") or entry.get("behavior") or "").strip()
+        if not tech and isinstance(entry.get("parts"), list):
+            parts = [str(x).strip() for x in entry["parts"] if x]
+            tech = " / ".join(parts)
+        label = f"{tid} {tech}".strip() if tid else tech
+    else:
+        label = str(entry or "").strip()
+    if label and "T1027" in label and "Indicator Removal from Tools" in label:
+        label = label.replace("Indicator Removal from Tools", "Obfuscated Files or Information")
+    return label
+
+
 def _capa_to_card(result) -> str:
     """Convert capa output → compact evidence card."""
     if not isinstance(result, dict):
@@ -2808,7 +2824,10 @@ def _capa_to_card(result) -> str:
     if not rules:
         return "## capa\n  (no rules matched)\n"
     total = result.get("rule_count") or len(rules)
-    lines = [f"## capa evidence ({total} total, showing top {len(rules)})"]
+    engine = result.get("engine") or "capa"
+    omitted = max(0, int(total) - len(rules))
+    omitted_note = f", {omitted} omitted" if omitted else ""
+    lines = [f"## capa evidence ({total} total, showing top {len(rules)}{omitted_note}, engine={engine})"]
     by_attack: dict = {}
     no_attack = []
     for r in rules:
@@ -2818,16 +2837,22 @@ def _capa_to_card(result) -> str:
         attack = r.get("attack") or []
         if isinstance(attack, list) and attack:
             for a in attack:
-                by_attack.setdefault(str(a), []).append(name)
+                fmt_a = _format_capa_attack(a)
+                if fmt_a:
+                    by_attack.setdefault(fmt_a, []).append(name)
+        elif isinstance(attack, dict) and attack:
+            fmt_a = _format_capa_attack(attack)
+            if fmt_a:
+                by_attack.setdefault(fmt_a, []).append(name)
         elif isinstance(attack, str) and attack:
-            by_attack.setdefault(attack, []).append(name)
+            by_attack.setdefault(_format_capa_attack(attack), []).append(name)
         else:
             no_attack.append(name)
     if by_attack:
-        for attack, names in sorted(by_attack.items(), key=lambda x: -len(x[1]))[:12]:
+        for attack, names in sorted(by_attack.items(), key=lambda x: -len(x[1]))[:15]:
             lines.append(f"  ATT&CK {attack} ({len(names)}): {', '.join(names[:6])}")
     if no_attack:
-        lines.append(f"  All rules ({len(no_attack)}): {', '.join(no_attack[:20])}")
+        lines.append(f"  All rules ({len(no_attack)}): {', '.join(no_attack[:25])}")
     return "\n".join(lines)
 
 
@@ -2934,9 +2959,21 @@ def _olevba_to_card(result) -> str:
     if not result.get("is_office_doc"):
         return "## olevba\n  (not an Office document)\n"
     macros = result.get("macros") or []
-    if not macros:
+    has_filepass = bool(result.get("has_filepass"))
+    has_xlm = bool(result.get("has_xlm_macro"))
+    hidden = result.get("hidden_sheets") or []
+    sflags = result.get("summary_flags") or {}
+    if not macros and not has_filepass and not has_xlm and not hidden and not sflags:
         return "## olevba\n  (Office document, no macros)\n"
-    lines = [f"## olevba ({len(macros)} macros)"]
+    lines = [f"## olevba ({len(macros)} macro hits)"]
+    if has_filepass:
+        lines.append("  - FILEPASS: password-protected / encrypted Office document")
+    if has_xlm:
+        lines.append("  - XLM / Excel 4.0 macro stream detected")
+    if hidden:
+        lines.append(f"  - hidden sheets ({len(hidden)}): {'; '.join(str(h)[:100] for h in hidden[:4])}")
+    if sflags:
+        lines.append(f"  - flags: {', '.join(f'{k}={v}' for k, v in sflags.items())}")
     for m in macros[:8]:
         if isinstance(m, dict):
             name = m.get("name") or m.get("macro_name") or "?"
@@ -2953,12 +2990,20 @@ def _peepdf_to_card(result) -> str:
     if not result.get("is_pdf"):
         return "## peepdf\n  (not a PDF)\n"
     susp = result.get("suspicious") or []
-    obj_count = result.get("pdf_obj_count")
+    meta_parts = []
+    if result.get("pdf_obj_count"):
+        meta_parts.append(f"objects={result['pdf_obj_count']}")
+    if result.get("pdf_stream_count"):
+        enc = result.get("pdf_encoded_count")
+        meta_parts.append(f"streams={result['pdf_stream_count']}" + (f" (encoded={enc})" if enc else ""))
+    if result.get("pdf_updates"):
+        meta_parts.append(f"updates={result['pdf_updates']}")
+    if result.get("pdf_title"):
+        meta_parts.append(f"title={result['pdf_title']!r}")
     lines = ["## peepdf"]
-    if obj_count:
-        lines.append(f"  objects={obj_count}")
+    if meta_parts:
+        lines.append("  " + ", ".join(meta_parts))
     if susp:
-        # dedup
         seen = set()
         deduped = []
         for s in susp:
@@ -2972,6 +3017,16 @@ def _peepdf_to_card(result) -> str:
     else:
         lines.append("  (no suspicious objects / JS / embedded files detected)")
     return "\n".join(lines)
+
+
+def _trim_dotnet_il_boilerplate(il_text: str) -> str:
+    """Skip assembly-attribute header boilerplate so the IL excerpt shows real types/methods."""
+    lines = (il_text or "").splitlines()
+    for i, ln in enumerate(lines):
+        ls = ln.strip()
+        if ls.startswith(".class ") or ls.startswith(".method "):
+            return "\n".join(lines[i:])
+    return il_text or ""
 
 
 def _dotnet_to_card(result) -> str:
@@ -3005,9 +3060,9 @@ def _dotnet_to_card(result) -> str:
         lines.append("  - SuppressIldasmAttribute (anti-RE)")
     if result.get("shellcode_embed_hint"):
         lines.append("  - shellcode-embed pattern (ldc.i4 + newarr + InitializeArray)")
-    il = result.get("il_excerpt") or ""
+    il = _trim_dotnet_il_boilerplate(result.get("il_excerpt") or "")
     if il:
-        lines.append(f"  IL excerpt (first 2000 of {result.get('il_total_lines', '?')} lines):")
+        lines.append(f"  IL excerpt (first 2000 chars of {result.get('il_total_lines', '?')} lines):")
         lines.append("```il")
         lines.append(il[:2000])
         lines.append("```")
@@ -3021,15 +3076,196 @@ def _r2_to_card(result) -> str:
     decs = result.get("disassembly") or {}
     if not decs:
         return f"## radare2 ({engine})\n  (no disassembly)\n"
-    lines = [f"## radare2 ({engine}) — {len(decs)} functions (asm)"]
+    fence = "asm" if ("pdf" in str(engine).lower() or "disasm" in str(engine).lower()) else "c"
+    lines = [f"## radare2 ({engine}) — {len(decs)} functions ({fence})"]
     import re as _re
     for addr, body in list(decs.items())[:5]:
         lines.append(f"  ### {addr}")
         clean = _re.sub(r"\x1b\[[0-9;]*m", "", str(body))
-        lines.append("```c")
+        lines.append(f"```{fence}")
         lines.append(clean[:2500])
         lines.append("```")
     return "\n".join(lines)
+
+
+def _lief_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("lief_ok"):
+        return ""
+    auth = result.get("authenticode") or {}
+    parts = [f"format={result.get('format', '?')}"]
+    if result.get("imported_function_count") is not None:
+        parts.append(f"imports={result['imported_function_count']} ({result.get('import_count', 0)} DLLs)")
+    if result.get("export_count"):
+        parts.append(f"exports={result['export_count']}")
+    if result.get("imphash"):
+        parts.append(f"imphash={result['imphash']}")
+    if result.get("overlay"):
+        ov = result["overlay"]
+        parts.append(f"overlay={ov.get('size', '?')}B@{ov.get('offset', '?')}")
+    if result.get("tls_callbacks"):
+        parts.append(f"tls_callbacks={len(result['tls_callbacks'])}")
+    if auth:
+        parts.append(f"signed={bool(auth.get('signed'))}")
+    if result.get("has_nx") is not None:
+        parts.append(f"nx={result['has_nx']}")
+    if result.get("is_pie") is not None:
+        parts.append(f"pie={result['is_pie']}")
+    return "## LIEF structure\n  " + ", ".join(parts)
+
+
+def _diec_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("detected"):
+        return ""
+    items = [d.get("string") or f"{d.get('type')}: {d.get('name')}" for d in (result.get("detects") or []) if isinstance(d, dict)]
+    if not items:
+        return ""
+    return f"## Detect It Easy (diec)\n  {', '.join(items[:10])}"
+
+
+def _findcrypt_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped"):
+        return ""
+    hits = result.get("crypto_found") or []
+    if not hits:
+        return ""
+    formatted = [f"{h.get('algorithm')}@{h.get('address')}" for h in hits[:20] if isinstance(h, dict)]
+    return f"## FindCrypt ({len(hits)} hits)\n  {', '.join(formatted)}"
+
+
+def _ilspy_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("ilspy_ok"):
+        return ""
+    lines = [f"## ILSpy C# decompile ({result.get('decompiled_length', 0)} chars)"]
+    if result.get("namespaces"):
+        lines.append(f"  namespaces: {', '.join(result['namespaces'][:10])}")
+    if result.get("classes"):
+        lines.append(f"  classes: {', '.join(result['classes'][:15])}")
+    if result.get("pinvoke_methods"):
+        lines.append(f"  P/Invoke: {', '.join(result['pinvoke_methods'][:15])}")
+    if result.get("interesting_strings"):
+        lines.append(f"  strings: {', '.join(result['interesting_strings'][:10])}")
+    src = (result.get("ilspy_stdout") or "").strip()
+    if src:
+        lines.append("```csharp")
+        lines.append(src[:1500])
+        lines.append("```")
+    return "\n".join(lines)
+
+
+def _goresym_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("is_go"):
+        return ""
+    lines = [f"## GoReSym (Go {result.get('goversion') or '?'})"]
+    if result.get("build_path"):
+        lines.append(f"  build_path: {result['build_path']}")
+    ufns = result.get("user_functions") or []
+    if ufns:
+        sample = [f"{f.get('name')}@{f.get('addr') or '?'}" for f in ufns[:20] if isinstance(f, dict)]
+        lines.append(f"  user_functions ({result.get('user_function_count', len(ufns))}): {', '.join(sample)}")
+    mods = result.get("modules") or []
+    if mods:
+        lines.append(f"  modules: {', '.join(str(m) for m in mods[:10])}")
+    return "\n".join(lines)
+
+
+def _rift_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("is_rust"):
+        return ""
+    lines = [f"## RIFT Rust metadata (rustc {result.get('rust_version') or '?'})"]
+    if result.get("commit_hash"):
+        lines.append(f"  commit: {result['commit_hash']}")
+    crates = result.get("crates") or []
+    if crates:
+        lines.append(f"  crates ({result.get('crate_count', len(crates))}): {', '.join(str(c) for c in crates[:20])}")
+    return "\n".join(lines)
+
+
+def _pycdc_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("pycdc_ok"):
+        return ""
+    src = (result.get("pycdc_stdout") or "").strip()
+    if not src:
+        return ""
+    return f"## pycdc (.pyc decompile, {result.get('decompiled_length', len(src))} chars)\n```python\n{src[:2000]}\n```"
+
+
+def _elf_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("elf_ok"):
+        return ""
+    secs = result.get("sections") or []
+    sec_names = [s.get("name") for s in secs[:15] if isinstance(s, dict) and s.get("name")]
+    parts = [
+        f"class={result.get('elf_class', '?')}",
+        f"machine={result.get('machine', '?')}",
+        f"entry={result.get('entrypoint', '?')}",
+        f"sections={len(secs)}",
+        f"symbols={result.get('symbol_count', 0)}",
+        f"dyn_exports={result.get('dynamic_export_count', 0)}",
+    ]
+    out = ["## ELF structure", "  " + ", ".join(parts)]
+    if sec_names:
+        out.append(f"  section_names: {', '.join(sec_names)}")
+    return "\n".join(out)
+
+
+def _pdfid_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("pdfid_ok"):
+        return ""
+    susp = result.get("suspicious_elements") or {}
+    flags = result.get("flags") or []
+    if not susp and not flags:
+        return ""
+    parts = [f"{k}={v}" for k, v in list(susp.items())[:15]]
+    lines = ["## pdfid"]
+    if flags:
+        lines.append(f"  flags: {', '.join(flags)}")
+    if parts:
+        lines.append(f"  counts: {', '.join(parts)}")
+    return "\n".join(lines)
+
+
+def _shellcode_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("skipped") or not result.get("shellcode_ok"):
+        return ""
+    lines = [f"## shellcode (scdbg, section={result.get('shellcode_section', '?')}, steps={result.get('step_count', 0)})"]
+    out = (result.get("scdbg_stdout") or "").strip()
+    if out:
+        lines.append(f"```\n{out[:1200]}\n```")
+    return "\n".join(lines)
+
+
+def _speakeasy_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or result.get("skipped") or not result.get("speakeasy_ok"):
+        return ""
+    apis = result.get("api_calls") or []
+    events = result.get("key_events") or []
+    strs = result.get("strings") or []
+    errs = result.get("errors") or []
+    if not (apis or events or strs or errs):
+        return ""
+    lines = [f"## Speakeasy emulation (base={result.get('module_base', '?')}, ep={result.get('entry_point', '?')})"]
+    if apis:
+        api_names = [a.get("api_name") if isinstance(a, dict) else str(a) for a in apis[:20]]
+        lines.append(f"  apis ({len(apis)}): {', '.join(str(x) for x in api_names if x)}")
+    if events:
+        lines.append(f"  events ({len(events)}): {', '.join(str(e)[:80] for e in events[:10])}")
+    if strs:
+        lines.append(f"  strings ({len(strs)}): {', '.join(str(s)[:60] for s in strs[:10])}")
+    if errs:
+        lines.append(f"  errors ({len(errs)}): {str(errs[0])[:160]}")
+    return "\n".join(lines)
+
+
+def _frida_probe_to_card(result) -> str:
+    if not isinstance(result, dict) or result.get("error") or not result.get("frida_available"):
+        return ""
+    cands = ((result.get("pe_probe") or {}).get("hook_candidates") or [])
+    if not cands:
+        return ""
+    return (
+        f"## Frida static probe (v{result.get('frida_version', '?')}, executed=False)\n"
+        f"  hook_candidates ({len(cands)}): {', '.join(str(c) for c in cands[:20])}"
+    )
 
 
 def _sql_evidence_to_card(evidence_list, engine_label: str) -> str:
@@ -3223,26 +3459,41 @@ class EvidenceAssembler:
 
     TOOL_CARDS = {
         "malcat": _malcat_to_card,
+        "diec": _diec_to_card,
+        "lief": _lief_to_card,
         "capa": _capa_to_card,
         "pe_imports": _pe_imports_to_card,
         "yara": _yara_to_card,
         "floss": _floss_to_card,
         "upx": _upx_to_card,
         "xor": _xor_to_card,
+        "findcrypt": _findcrypt_to_card,
         "olevba": _olevba_to_card,
         "peepdf": _peepdf_to_card,
+        "pdfid": _pdfid_to_card,
         "dotnet": _dotnet_to_card,
+        "ilspy": _ilspy_to_card,
+        "goresym": _goresym_to_card,
+        "rift": _rift_to_card,
+        "pycdc": _pycdc_to_card,
+        "elf": _elf_to_card,
+        "shellcode": _shellcode_to_card,
+        "speakeasy": _speakeasy_to_card,
+        "frida_probe": _frida_probe_to_card,
         "r2": _r2_to_card,
         "revai_tools_sec": _revai_tools_to_card("revai_tools_sec"),
         "revai_tools_sinks": _revai_tools_to_card("revai_tools_sinks"),
         "revai_tools_audit": _revai_tools_to_card("revai_tools_audit"),
+        "revai_tools_iocs": _revai_tools_to_card("revai_tools_iocs"),
     }
 
-    # Priority order: high-signal static evidence first.
+    # Priority order: compact metadata & high-signal static evidence first.
     PRIORITY = (
-        "malcat", "capa", "pe_imports", "yara", "floss", "dotnet",
-        "r2", "upx", "xor", "olevba", "peepdf", "revai_tools_sec",
-        "revai_tools_sinks", "revai_tools_audit",
+        "diec", "lief", "goresym", "rift", "elf", "pdfid",
+        "malcat", "capa", "pe_imports", "yara", "floss", "findcrypt",
+        "dotnet", "ilspy", "pycdc", "speakeasy", "shellcode", "frida_probe",
+        "r2", "upx", "xor", "olevba", "peepdf",
+        "revai_tools_sec", "revai_tools_sinks", "revai_tools_audit", "revai_tools_iocs",
     )
 
     def __init__(self, budget_chars: int = 50000):

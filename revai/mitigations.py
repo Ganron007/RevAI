@@ -64,13 +64,19 @@ def _analyze_pe(pe: pe_mod.PE) -> dict[str, Any]:
         claimed = bool(flags & bit)
         if key == "aslr":
             present = claimed and has_reloc
-            note = "claim only: DYNAMIC_BASE set but no .reloc section — loads at preferred base"
-            if not claimed:
+            if present:
+                note = "DYNAMIC_BASE set with .reloc section"
+            elif claimed:
+                note = "claim only: DYNAMIC_BASE set but no .reloc section — loads at preferred base"
+            else:
                 note = "no DYNAMIC_BASE flag"
         elif key == "cfg":
             present = claimed and guard_table_present
-            note = "claim only: GUARD_CF set but guard function table empty — checks nothing"
-            if not claimed:
+            if present:
+                note = "GUARD_CF set with non-empty guard function table"
+            elif claimed:
+                note = "claim only: GUARD_CF set but guard function table empty — checks nothing"
+            else:
                 note = "no GUARD_CF flag"
         elif key == "seh":
             present = not claimed

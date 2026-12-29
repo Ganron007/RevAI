@@ -706,6 +706,12 @@ else
 fi
 
 # CFF-deflatten (angr-based control-flow-flattening recovery)
+if [[ -f /opt/rift/rift_config_linux.cfg ]] && [[ -x /opt/ghidra/support/analyzeHeadless ]]; then
+  if grep -q "AnalyzeHeadlessPath\s*=\s*NOT_SET" /opt/rift/rift_config_linux.cfg 2>/dev/null; then
+    sed -i 's|AnalyzeHeadlessPath *= *NOT_SET|AnalyzeHeadlessPath = /opt/ghidra/support/analyzeHeadless|' /opt/rift/rift_config_linux.cfg \
+      && ok "rift_config_linux.cfg: AnalyzeHeadlessPath wired to /opt/ghidra/support/analyzeHeadless" || true
+  fi
+fi
 if [[ -d "$REPO_EXT/cff-deflatten" ]]; then
   mkdir -p /opt/revai/cff-deflatten
   cp -r "$REPO_EXT/cff-deflatten/"* /opt/revai/cff-deflatten/
