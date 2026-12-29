@@ -401,6 +401,70 @@ def run_for_case(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
         return {"ok": False, "result": payload}
 
 
+_CRYPTO_LEAD_RE = __import__("re").compile(
+    r"\b(aes(?:[-_ ]?(?:128|192|256))?(?:[-_ ]?(?:gcm|cbc|ecb|ctr))?|"
+    r"chacha20|salsa20|rc4|xor|rsa|sha-?256|pbkdf2|license\.dat|overlay)\b",
+    __import__("re").IGNORECASE,
+)
+
+
+def _collect_crypto_leads(root: Path) -> list[dict[str, Any]]:
+    """Inspect deep_dive/agentic_deep_dive.json and 01-tools-raw.json for
+    crypto/config leads when no explicit decoder hypothesis.json was emitted."""
+    leads: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    dd_path = root / "deep_dive" / "agentic_deep_dive.json"
+    if dd_path.is_file():
+        try:
+            dd = json.loads(dd_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            dd = {}
+        for h in (dd.get("history") or []):
+            if not isinstance(h, dict):
+                continue
+            tool = str(h.get("tool") or "")
+            if tool not in ("domain:crypto", "domain:unpacking", "domain:config", "payload_feedback"):
+                continue
+            res = h.get("result") if isinstance(h.get("result"), dict) else {}
+            text = str(res.get("answer") or res.get("summary") or "")
+            if not text:
+                continue
+            if tool == "domain:crypto" or _CRYPTO_LEAD_RE.search(text):
+                matches = sorted({m.group(0).lower() for m in _CRYPTO_LEAD_RE.finditer(text)})
+                key = f"{tool}:{'|'.join(matches)}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                leads.append({
+                    "source": tool,
+                    "indicators": matches[:10],
+                    "excerpt": text[:240],
+                })
+    tr_path = root / "deep_dive" / "01-tools-raw.json"
+    if tr_path.is_file():
+        try:
+            tr = json.loads(tr_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            tr = {}
+        if isinstance(tr, dict):
+            pf = tr.get("payload_feedback") if isinstance(tr.get("payload_feedback"), dict) else {}
+            if pf.get("ok"):
+                leads.append({
+                    "source": "payload_feedback",
+                    "indicators": ["unpacked_payload"],
+                    "excerpt": str(pf.get("payload_path") or "")[:200],
+                })
+            lief = tr.get("lief") if isinstance(tr.get("lief"), dict) else {}
+            ov_sz = int(((lief.get("overlay") or {}).get("size") or 0) if isinstance(lief.get("overlay"), dict) else (lief.get("overlay_size") or 0))
+            if ov_sz >= 4096:
+                leads.append({
+                    "source": "lief.overlay",
+                    "indicators": ["overlay"],
+                    "excerpt": f"overlay size {ov_sz} bytes",
+                })
+    return leads[:12]
+
+
 def _run_for_case_impl(sha: str, *, case_dir: Path | None = None) -> dict[str, Any]:
     """Orchestrator entrypoint: emit verified_decodings.json from hypothesis spec or deterministic XOR-PE overlay probe."""
     if not decoder_verify_enabled():
@@ -451,6 +515,7 @@ def _run_for_case_impl(sha: str, *, case_dir: Path | None = None) -> dict[str, A
             rec["auto_detected"] = True
             _persist_output(root, rec)
             return {"ok": bool(rec.get("verified")), "result": rec}
+        leads_observed = _collect_crypto_leads(root)
         payload = {
             "schema": "revai-verified-decodings/v1",
             "sha256": sha,
@@ -461,7 +526,12 @@ def _run_for_case_impl(sha: str, *, case_dir: Path | None = None) -> dict[str, A
             "verified": False,
             "exit_code": None,
             "skipped": True,
-            "reason": "no decoder hypothesis emitted by deep dive",
+            "leads_observed": leads_observed,
+            "reason": (
+                "crypto_lead_without_static_key_material"
+                if leads_observed
+                else "no_decoder_hypothesis"
+            ),
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
         _persist_output(root, payload)

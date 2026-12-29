@@ -714,7 +714,11 @@ def _unpacked_image_context(findings: dict) -> str:
         d for d in (findings.get("winre_unpacked_dumps") or [])
         if _is_pe_dump_entry(d)
     ]
-    packed_claim = bool(up.get("ok") or upx.get("upx_ok"))
+    pf = findings.get("payload_feedback") if isinstance(findings.get("payload_feedback"), dict) else {}
+    ps = findings.get("payload_sql") if isinstance(findings.get("payload_sql"), dict) else {}
+    pd = findings.get("payload_decompilation") if isinstance(findings.get("payload_decompilation"), dict) else {}
+    has_payload_data = bool(pf or ps or pd)
+    packed_claim = bool(up.get("ok") or upx.get("upx_ok") or has_payload_data)
     if not (packed_claim or winre_dumps):
         return ""
 
@@ -745,6 +749,44 @@ def _unpacked_image_context(findings: dict) -> str:
                 lines.append(f"Unpacked {key}: {str(v)[:600]}")
     if upx.get("upx_ok"):
         lines.append(f"UPX unpack: succeeded ({str(upx.get('sample'))[-60:]})")
+    if pf:
+        pf_path = str(pf.get("payload_path") or "")
+        lines.append(
+            f"Payload feedback ({pf.get('engine') or 'unpacked'}): "
+            f"path={pf_path[-80:]} size={pf.get('payload_size') or '?'} ok={pf.get('ok')}"
+        )
+        mc_sum = pf.get("malcat_summary") if isinstance(pf.get("malcat_summary"), dict) else {}
+        if mc_sum:
+            if mc_sum.get("anomalies"):
+                lines.append(f"  payload malcat anomalies: {', '.join(str(a)[:60] for a in mc_sum['anomalies'][:12])}")
+            if mc_sum.get("strings"):
+                lines.append(f"  payload strings: {', '.join(str(s)[:60] for s in mc_sum['strings'][:18])}")
+            if mc_sum.get("imports"):
+                lines.append(f"  payload imports: {', '.join(str(i)[:40] for i in mc_sum['imports'][:20])}")
+            if mc_sum.get("functions"):
+                lines.append(f"  payload functions ({len(mc_sum['functions'])}): {', '.join(str(fn)[:40] for fn in mc_sum['functions'][:15])}")
+        if pf.get("capa_top_rules"):
+            lines.append(f"  payload capa rules: {', '.join(str(r)[:60] for r in pf['capa_top_rules'][:15])}")
+        if pf.get("yara_rules"):
+            lines.append(f"  payload yara rules: {', '.join(str(r)[:60] for r in pf['yara_rules'][:12])}")
+    if ps:
+        lines.append(
+            f"Payload SQL ({ps.get('engine') or 'idasql'}): "
+            f"ok={ps.get('ok')} functions={ps.get('function_count') or 0}"
+        )
+        _gh = ps.get("ghidra") if isinstance(ps.get("ghidra"), dict) else {}
+        if _gh:
+            lines.append(
+                f"Payload SQL (ghidrasql): ok={_gh.get('ok')} functions={_gh.get('function_count') or 0}"
+            )
+    if pd:
+        _entries = pd.get("functions") or pd.get("entries") or []
+        if _entries:
+            _names = [
+                str(e.get("name") or e.get("ea") or "")
+                for e in _entries[:12] if isinstance(e, dict)
+            ]
+            lines.append(f"Payload decompilation: {len(_entries)} function(s): {', '.join(n for n in _names if n)}")
     if winre_dumps:
         lines.append("WinRE unpacked dumps (RE-4 primary image): " + ", ".join(
             f"{d.get('source_tool')}:{d.get('relative_path') or d.get('path')} (VA={d.get('va') or '?'})"
@@ -1384,13 +1426,64 @@ def _domain_final_answer(per_domain: dict, helpers: dict,
             "investigated, and do not let their absence inflate confidence.\n")
     try:
         raw = llm_judge(prompt, model=verdict_model)
-        return coerce(raw) or {}
+        ans = coerce(raw) or {}
     except Exception as exc:
         # FALSY, not `unknown`: a synthesis that failed has produced no
         # verdict, and returning a shaped one here suppresses the caller's
         # flat-engine fallback.
         print(f"[agentic_langgraph] domain synthesis failed: {exc}", flush=True)
         return {}
+    if not isinstance(ans, dict) or not ans:
+        return {}
+    # Preserve substantive domain findings so synthesis cannot collapse a rich
+    # multi-domain dive into a shallow YARA-only summary or drop key evidence.
+    substantive = []
+    for k, v in (per_domain or {}).items():
+        if not isinstance(v, dict):
+            continue
+        st = str(v.get("status") or "").strip().lower()
+        body = str(v.get("answer") or "").strip()
+        if st in (dg.STATUS_UNDERSTOOD, dg.STATUS_PARTIAL) and body:
+            substantive.append((k, st, body, [str(e) for e in (v.get("evidence") or [])[:4]]))
+    if substantive:
+        cur_sum = str(ans.get("summary") or "").strip()
+        cur_low = cur_sum.lower()
+        missing_doms = [
+            (k, st, body, evs)
+            for k, st, body, evs in substantive
+            if k.lower() not in cur_low and body[:40].lower() not in cur_low
+        ]
+        # Only augment when the LLM omitted concrete domain findings or wrote
+        # a shallow summary (<350 chars or falsely claiming imports not observed
+        # while a domain provided substantive evidence).
+        shallow = (
+            len(cur_sum) < 350
+            or "imports: not observed" in cur_low
+            or len(missing_doms) >= max(2, len(substantive) // 2)
+        )
+        if missing_doms and shallow:
+            add_lines = [
+                f"- domain:{k} [{st}]: {body[:260]}"
+                for k, st, body, _ in missing_doms[:8]
+            ]
+            ans["summary"] = (
+                (cur_sum + "\n\n" if cur_sum else "")
+                + "Substantive domain findings preserved:\n"
+                + "\n".join(add_lines)
+            ).strip()
+        ev_list = list(ans.get("key_evidence") or [])
+        ev_blob = " ".join(str(x) for x in ev_list).lower()
+        for k, st, body, evs in substantive:
+            if len(ev_list) >= 24:
+                break
+            marker = f"domain:{k}"
+            if marker not in ev_blob:
+                snippet = f"{marker} [{st}]: {(evs[0] if evs else body)[:160]}"
+                ev_list.append(snippet)
+                ev_blob += " " + snippet.lower()
+        if ev_list:
+            ans["key_evidence"] = ev_list
+    return ans
 
 
 def run_langgraph_deep_dive(sha: str, max_steps: int = 10, helpers: dict | None = None) -> dict:
@@ -1572,8 +1665,21 @@ not found instead of recalling an answer.
             verdict_model=get_verdict_model())
         if _dom:
             return _finalize_agentic_result(
-                _dom, history, findings, verdict_model=get_verdict_model(),
-                label="langgraph-domains")
+                sha=sha,
+                session=session,
+                history=history,
+                findings=findings,
+                tools_raw=tools_raw,
+                tool_gate=tool_gate,
+                checklist_ok=checklist_ok,
+                sql_ok=_history_has_sql_deep(history),
+                final_answer=_dom,
+                planner_model=planner_model,
+                verdict_model=verdict_model,
+                intake_validation=intake_validation,
+                engine="langgraph-domains",
+                redundant_calls=discipline["state"].get("redundant", 0),
+            )
         # An empty result means the graph itself failed: fall through to the
         # flat engine rather than ending the dive with nothing.
 

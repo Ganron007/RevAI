@@ -448,7 +448,11 @@ OPTIONAL_DEEP_TOOLS = {
 SOFT_FAIL_ON_LARGE = frozenset({"capa"})
 
 # Triage tools that quick_scan already runs — deep must reuse, not re-pay.
-CACHEABLE_TRIAGE_TOOLS = frozenset({"malcat", "capa", "pe_imports", "yara", "floss"})
+CACHEABLE_TRIAGE_TOOLS = frozenset({
+    "malcat", "capa", "pe_imports", "yara", "floss",
+    "lief", "diec", "packer", "revai_tools_sec", "revai_tools_sinks",
+    "upx", "elf",
+})
 
 
 def tool_result_reusable(info: dict | None) -> bool:
@@ -465,15 +469,27 @@ def tool_result_reusable(info: dict | None) -> bool:
 
 
 def load_quick_tools_cache(sha256: str) -> dict:
-    """Load quick_scan/00-tools-raw.json if present."""
-    path = Path(LOGS_DIR) / sha256 / "quick_scan" / "00-tools-raw.json"
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text())
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+    """Load quick_scan/00-tools-raw.json if present (mode-keyed first, flat fallback)
+    and verify its sha256 provenance matches."""
+    candidates = [
+        case_dir(sha256) / "quick_scan" / "00-tools-raw.json",
+        Path(LOGS_DIR) / sha256 / "quick_scan" / "00-tools-raw.json",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        prov = data.get("_cadre_provenance") if isinstance(data.get("_cadre_provenance"), dict) else {}
+        stamped_sha = str(prov.get("sha256") or data.get("sha256") or "").strip().lower()
+        if stamped_sha and stamped_sha != str(sha256).strip().lower():
+            continue
+        return data
+    return {}
 
 
 def merge_cached_triage_tools(
@@ -3025,22 +3041,37 @@ try:
             return flat
         return [val]
 
+    def _flatten_strings(raw):
+        out = []
+        if raw is None:
+            return out
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                out.extend(_flatten_strings(item))
+        elif isinstance(raw, dict):
+            # Speakeasy 3.x nests strings 2 levels deep:
+            # strings.static.(ansi/unicode), strings.in_memory.(ansi/unicode)
+            if any(k in raw for k in ("value", "string", "data")) and not any(
+                isinstance(raw.get(k), (dict, list, tuple)) for k in ("static", "in_memory", "ansi", "unicode")
+            ):
+                s = str(raw.get("value") or raw.get("string") or raw.get("data") or "").strip()
+                if s:
+                    out.append(s)
+            else:
+                for k in sorted(raw.keys(), key=str):
+                    out.extend(_flatten_strings(raw[k]))
+        else:
+            s = str(raw).strip()
+            if s:
+                out.append(s)
+        return out
+
     def _normalize_speakeasy_strings(raw, limit=30):
         out_s = []
         seen_s = set()
-        for item in _as_list(raw):
-            if isinstance(item, str):
-                s = item.strip()
-            elif isinstance(item, dict):
-                s = str(item.get("value") or item.get("string") or item.get("data") or "").strip()
-            elif item is None:
-                s = ""
-            else:
-                s = str(item).strip()
-            if not s:
-                continue
+        for s in _flatten_strings(raw):
             s = s[:200]
-            if s in seen_s:
+            if not s or s in seen_s:
                 continue
             seen_s.add(s)
             out_s.append(s)
@@ -3052,15 +3083,23 @@ try:
     api_calls = _as_list(report.get("api_calls"))
     key_events = _as_list(report.get("key_events"))
     entry_point = report.get("entry_point")
+    run_summaries = []
     net_events = []
     file_events = []
     reg_events = []
     for run in runs:
         if not isinstance(run, dict):
             continue
-        if entry_point is None and run.get("start_addr") is not None:
-            entry_point = run.get("start_addr")
-        for api in _as_list(run.get("apis")):
+        r_ep = run.get("start_address") if run.get("start_address") is not None else run.get("start_addr")
+        if entry_point is None and r_ep is not None:
+            entry_point = r_ep
+        r_apis = _as_list(run.get("apis"))
+        run_summaries.append({{
+            "start_address": r_ep,
+            "instruction_count": run.get("instruction_count"),
+            "api_call_count": run.get("api_call_count") if run.get("api_call_count") is not None else len(r_apis),
+        }})
+        for api in r_apis:
             if len(api_calls) < 40:
                 api_calls.append(api)
         ne = run.get("network_events") or {{}}
@@ -3088,6 +3127,7 @@ try:
         "file_type": report.get("file_type"),
         "module_base": report.get("image_base") or report.get("module_base"),
         "entry_point": entry_point,
+        "runs": run_summaries[:10],
         "key_events": key_events[:20],
         "api_calls": api_calls[:40],
         "network_events": net_events[:15],
@@ -4642,122 +4682,40 @@ def signature_match(func_name: str, imports: list | None = None,
                     size: int = 0) -> dict:
     """Match a function against signature DBs (crypto/stdlib/winapi).
 
-    Args:
-        func_name: function name or address
-        imports: list of import/external symbol names referenced by the function
-        strings: list of string contents referenced by the function
-        constants: list of int constants referenced by the function
-        size: function size in bytes
-
-    Returns:
-        {'matched': bool, 'name': str, 'score': float, 'matched_rules': [str], 'notes': str}
-        or {'matched': False} if no match above threshold.
+    Delegates directly to `recovery.signatures.SignatureDB` so there is a
+    single normalized scoring implementation across the pipeline.
     """
-    import json as _json
     from pathlib import Path
 
+    try:
+        if __package__ and __package__.startswith("revai"):
+            from revai.recovery.signatures import DEFAULT_THRESHOLD, SignatureDB
+        else:
+            from recovery.signatures import DEFAULT_THRESHOLD, SignatureDB
+    except Exception as exc:
+        return {"matched": False, "error": f"SignatureDB unavailable: {exc}"}
+
     sig_dirs = [
-        # Explicit operator overrides remain first. In both the source tree
-        # (`revai/core/tool_manifest.py` -> `revai/`) and the flat VM deployment
-        # (`/opt/scripts/core/tool_manifest.py` -> `/opt/scripts/`), the shipped
-        # databases sit in the pipeline root (parent of `core/`), with a legacy
-        # fallback to this file's directory.
         Path("/opt/revai/signatures"),
         Path(__file__).resolve().parent.parent / "signatures",
         Path(__file__).resolve().parent / "signatures",
         Path(__file__).resolve().parent.parent / "v4-deploy" / "signatures",
     ]
-
-    entries = []
-    seen_files = set()
-    for d in sig_dirs:
-        if not d.exists():
-            continue
-        for path in sorted(d.glob("*.json")):
-            resolved = path.resolve()
-            if resolved in seen_files:
-                continue
-            seen_files.add(resolved)
-            try:
-                data = _json.loads(path.read_text())
-                entries.extend((entry, path.stem)
-                               for entry in data.get("signatures", []))
-            except Exception:
-                continue
-
-    if not entries:
+    db = SignatureDB(signature_dirs=sig_dirs, threshold=DEFAULT_THRESHOLD)
+    if not db.entries:
         return {"matched": False, "error": "no signature DBs found"}
 
-    imports_set = {i for i in (imports or [])}
-    strings_set = {s.lower() for s in (strings or [])}
-    constants_set = set(constants or [])
-    threshold = 0.80
-
-    best = None
-    for entry, source_db in entries:
-        ind = entry.get("indicators", {})
-        heur = entry.get("heuristics", {})
-        score = 0.0
-        hits = []
-
-        # Structural bounds
-        min_size = ind.get("min_size")
-        max_size = ind.get("max_size")
-        if min_size is not None and size < min_size:
-            continue
-        if max_size is not None and size > max_size:
-            continue
-
-        # Import matching
-        ext = ind.get("external_symbol_contains", [])
-        if ext and any(any(p.lower() in imp.lower() for p in ext) for imp in imports_set):
-            score += 0.45
-            hits.append("external_symbol")
-
-        # String matching
-        want_strings = {s.lower() for s in ind.get("string_refs", [])}
-        if want_strings and strings_set & want_strings:
-            score += 0.35
-            hits.append("string_ref")
-
-        # Constant matching
-        want_hex = ind.get("constants_hex", [])
-        for h in want_hex:
-            try:
-                val = int(h, 16)
-                if val in constants_set:
-                    score += 0.20
-                    hits.append(f"constant_{h}")
-                    break
-            except ValueError:
-                continue
-
-        # Heuristic adjustments
-        h_cc_max = heur.get("cyclomatic_max")
-        if h_cc_max is not None:
-            score += 0.10
-        h_out_max = heur.get("call_out_max")
-        if h_out_max is not None:
-            score += 0.10
-        h_str = {s.lower() for s in heur.get("string_hints", [])}
-        if h_str and strings_set & h_str:
-            score += 0.10
-
-        score = min(score, entry.get("score", 0.85))
-        if score >= threshold:
-            import re as _re
-            canonical = _re.sub(r"[^A-Za-z0-9_]", "_", entry["name"])
-            if best is None or score > best["score"]:
-                best = {
-                    "matched": True,
-                    "name": canonical,
-                    "score": round(score, 3),
-                    "matched_rules": hits,
-                    "notes": ind.get("notes", ""),
-                    "source_db": source_db,
-                }
-
-    return best or {"matched": False}
+    hit = db.match(
+        {"name": func_name, "size": size},
+        {
+            "imports": imports or [],
+            "strings": strings or [],
+            "constants": constants or [],
+        },
+    )
+    if not hit:
+        return {"matched": False}
+    return {"matched": True, **hit}
 
 
 def pdfid_analyze(sample_path: str, timeout: int = 30) -> dict:

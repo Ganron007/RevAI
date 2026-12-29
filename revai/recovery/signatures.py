@@ -34,13 +34,22 @@ class SignatureDB:
         self.threshold = threshold
         self.entries: list[dict] = []
         dirs = signature_dirs or [Path(__file__).parent.parent / "signatures"]
+        seen_files: set[Path] = set()
         for d in dirs:
             if not d.exists():
                 continue
             for path in sorted(d.glob("*.json")):
+                resolved = path.resolve()
+                if resolved in seen_files:
+                    continue
+                seen_files.add(resolved)
                 try:
-                    data = json.loads(path.read_text())
-                    self.entries.extend(data.get("signatures", []))
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    stem = path.stem
+                    for entry in data.get("signatures", []):
+                        rec = dict(entry)
+                        rec.setdefault("_source_db", stem)
+                        self.entries.append(rec)
                 except Exception:
                     continue
 
@@ -72,7 +81,9 @@ class SignatureDB:
         for entry in self.entries:
             ind = entry.get("indicators", {})
             heur = entry.get("heuristics", {})
-            score = 0.0
+            available_weight = 0.0
+            matched_weight = 0.0
+            strong_hit = False
             hits: list[str] = []
 
             # Structural bounds
@@ -83,39 +94,69 @@ class SignatureDB:
             if max_size is not None and size > max_size:
                 continue
 
-            # Import / external symbol matching
+            # Import / external symbol matching (weight 0.45)
             ext = ind.get("external_symbol_contains", [])
-            if ext and any(any(p.lower() in imp.lower() for p in ext) for imp in imports):
-                score += 0.45
-                hits.append("external_symbol")
+            if ext:
+                available_weight += 0.45
+                if any(any(p.lower() in imp.lower() for p in ext) for imp in imports):
+                    matched_weight += 0.45
+                    strong_hit = True
+                    hits.append("external_symbol")
 
-            # String reference matching
-            want_strings = {s.lower() for s in ind.get("string_refs", [])}
-            if want_strings and strings & want_strings:
-                score += 0.35
-                hits.append("string_ref")
+            # String reference matching (weight 0.35; exact or substring for decorated strings)
+            want_strings = {s.lower() for s in ind.get("string_refs", []) if s}
+            if want_strings:
+                available_weight += 0.35
+                exact_hit = bool(strings & want_strings)
+                sub_hit = (
+                    not exact_hit
+                    and any(len(w) >= 3 and any(w in s for s in strings) for w in want_strings)
+                )
+                if exact_hit or sub_hit:
+                    matched_weight += 0.35
+                    strong_hit = True
+                    hits.append("string_ref")
 
-            # Constant matching
+            # Constant matching (weight 0.20; strong multi-constant or 32-bit magic boost)
             want_hex = ind.get("constants_hex", [])
-            for h in want_hex:
-                try:
-                    val = int(h, 16)
+            matched_consts: list[str] = []
+            strong_const = False
+            if want_hex:
+                available_weight += 0.20
+                for h in want_hex:
+                    try:
+                        val = int(h, 16)
+                    except ValueError:
+                        continue
                     if val in constants:
-                        score += 0.20
-                        hits.append(f"constant_{h}")
-                        break
-                except ValueError:
-                    continue
+                        matched_consts.append(h)
+                        if val >= 0x10000:
+                            strong_const = True
+                if matched_consts:
+                    matched_weight += 0.20
+                    strong_hit = True
+                    hits.append(f"constant_{matched_consts[0]}")
 
-            # Heuristic adjustments
+            if not strong_hit or available_weight <= 0:
+                continue
+
+            # Normalized ratio over the indicator categories this entry defines
+            score = matched_weight / available_weight
+            if strong_const or len(matched_consts) >= 2:
+                score = max(score, 0.90)
+
+            # Heuristic adjustments (additive bonus when a strong indicator hit)
             h_cc_max = heur.get("cyclomatic_max")
             if h_cc_max is not None and cc <= h_cc_max:
                 score += 0.10
             h_out_max = heur.get("call_out_max")
             if h_out_max is not None and out_count <= h_out_max:
                 score += 0.10
-            h_str = {s.lower() for s in heur.get("string_hints", [])}
-            if h_str and strings & h_str:
+            h_str = {s.lower() for s in heur.get("string_hints", []) if s}
+            if h_str and (
+                strings & h_str
+                or any(len(w) >= 3 and any(w in s for s in strings) for w in h_str)
+            ):
                 score += 0.10
 
             # Clamp and compare to threshold
@@ -127,6 +168,7 @@ class SignatureDB:
                         "score": round(score, 3),
                         "matched_rules": hits,
                         "notes": ind.get("notes", ""),
+                        "source_db": entry.get("_source_db", ""),
                     }
         return best
 

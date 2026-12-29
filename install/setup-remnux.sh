@@ -652,16 +652,31 @@ if [[ ! -d /opt/capa-rules ]]; then
 else
   ok "capa-rules already present"
 fi
-mkdir -p /opt/samples/rules/flat
+mkdir -p /opt/samples/rules/flat /opt/samples/rules/quarantine
 if [[ -d /usr/local/yara-rules ]]; then
+  skipped_yr=0
   find /usr/local/yara-rules -name "*.yar" -not -name "*_index.yar" -not -name "index.yar" 2>/dev/null | \
   while read -r f; do
     bn=$(basename "$f")
+    # Quarantine rules requiring unsupported yara-x modules (e.g. androguard)
+    # or failing yara_x compile validation so fresh installs have 0 compile errors.
+    if grep -qE '^\s*import\s+"androguard"' "$f" 2>/dev/null; then
+      cp "$f" "/opt/samples/rules/quarantine/$bn" 2>/dev/null || true
+      skipped_yr=$((skipped_yr + 1))
+      continue
+    fi
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import yara_x' >/dev/null 2>&1; then
+      if ! python3 -c 'import sys, yara_x; yara_x.compile(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read())' "$f" >/dev/null 2>&1; then
+        cp "$f" "/opt/samples/rules/quarantine/$bn" 2>/dev/null || true
+        skipped_yr=$((skipped_yr + 1))
+        continue
+      fi
+    fi
     if [[ ! -f "/opt/samples/rules/flat/$bn" ]]; then
       cp "$f" "/opt/samples/rules/flat/$bn"
     fi
   done
-  ok "YARA flat rules: $(ls /opt/samples/rules/flat 2>/dev/null | wc -l)"
+  ok "YARA flat rules: $(ls /opt/samples/rules/flat 2>/dev/null | wc -l) (quarantined: $(ls /opt/samples/rules/quarantine 2>/dev/null | wc -l))"
 else
   warn "/usr/local/yara-rules not found; add rules under /opt/samples/rules/flat/ later"
 fi

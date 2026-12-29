@@ -175,10 +175,12 @@ def build_behavioural_model(sha: str, logs_dir: Path | None = None,
     # (`yara_scan` -> `yara`). A token with no branch keeps its own spelling
     # and stays honestly unresolved at validation time.
     raw_keys: set[str] = set()
+    raw_doc: dict[str, Any] = {}
     for cand in (root / "deep_dive" / "01-tools-raw.json",
                  base / sha / "deep_dive" / "01-tools-raw.json"):
         if cand.is_file():
             d = _load_json(cand)
+            raw_doc = d
             raw_keys = {k for k in d.keys() if not k.startswith("_")}
             break
 
@@ -226,6 +228,68 @@ def build_behavioural_model(sha: str, logs_dir: Path | None = None,
                     cap["citations"] = cites
                     break
 
+    # --- unpacked payload feedback (RC-90 / Pass 2B) -----------------------
+    # When a packed sample was unpacked, surface its Malcat/capa/SQL indicators
+    # directly so a concise summary or stub-only domain pass cannot hide them.
+    payload_summary: dict[str, Any] = {}
+    _pf = raw_doc.get("payload_feedback") if isinstance(raw_doc.get("payload_feedback"), dict) else {}
+    _pf_tools = _pf.get("tools") if isinstance(_pf.get("tools"), dict) else {}
+    _pf_mc = _pf_tools.get("malcat") if isinstance(_pf_tools.get("malcat"), dict) else {}
+    if _pf_mc:
+        _anoms = [
+            str(a.get("name") or a)
+            for a in (_pf_mc.get("anomalies") or [])[:15]
+            if a
+        ]
+        _strs = [
+            str(s.get("value") or s.get("string") or s)[:120]
+            if isinstance(s, dict) else str(s)[:120]
+            for s in ((_pf_mc.get("views") or {}).get("strings") or _pf_mc.get("strings") or [])[:25]
+            if s
+        ]
+        _imps = [
+            str(i.get("name") or i)[:80]
+            if isinstance(i, dict) else str(i)[:80]
+            for i in ((_pf_mc.get("views") or {}).get("imports") or _pf_mc.get("imports") or [])[:25]
+            if i
+        ]
+        _fns = [
+            str(f.get("name") or f.get("ea") or f)[:80]
+            if isinstance(f, dict) else str(f)[:80]
+            for f in (_pf_mc.get("functions") or [])[:25]
+            if f
+        ]
+        if _anoms:
+            payload_summary["anomalies"] = _anoms
+            observations.append({
+                "domain": "unpacked_payload",
+                "engine": "payload_feedback",
+                "table": "malcat.anomalies",
+                "text": ", ".join(_anoms[:12])[:400],
+            })
+        if _strs:
+            payload_summary["strings"] = _strs
+            observations.append({
+                "domain": "unpacked_payload",
+                "engine": "payload_feedback",
+                "table": "malcat.strings",
+                "text": ", ".join(_strs[:12])[:400],
+            })
+        if _imps:
+            payload_summary["imports"] = _imps
+        if _fns:
+            payload_summary["functions"] = _fns
+        _pf_capa = _pf_tools.get("capa") if isinstance(_pf_tools.get("capa"), dict) else {}
+        if _pf_capa.get("top_rules"):
+            payload_summary["capa_top_rules"] = [
+                str(r.get("name") or r)[:80]
+                for r in (_pf_capa.get("top_rules") or [])[:15]
+                if r
+            ]
+    _ps = raw_doc.get("payload_sql") if isinstance(raw_doc.get("payload_sql"), dict) else {}
+    if _ps:
+        payload_summary["sql_function_count"] = int(_ps.get("function_count") or 0)
+
     pc = (cov or {}).get("provenance_counts") or {}
     model = {
         "engine": "behavioural-model",
@@ -244,6 +308,7 @@ def build_behavioural_model(sha: str, logs_dir: Path | None = None,
         "unknown": (cov or {}).get("unknown") or [],
         "verdict_hint": (cov or {}).get("honest"),
         "iocs_present": bool(iocs),
+        **({"payload_feedback": payload_summary} if payload_summary else {}),
     }
     return model
 

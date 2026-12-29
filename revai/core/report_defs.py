@@ -3241,9 +3241,31 @@ def _speakeasy_to_card(result) -> str:
     events = result.get("key_events") or []
     strs = result.get("strings") or []
     errs = result.get("errors") or []
-    if not (apis or events or strs or errs):
+    runs = result.get("runs") or []
+    if not (apis or events or strs or errs or runs):
         return ""
-    lines = [f"## Speakeasy emulation (base={result.get('module_base', '?')}, ep={result.get('entry_point', '?')})"]
+    base = result.get("module_base") or result.get("image_base") or "?"
+    ep = result.get("entry_point")
+    if ep is None and runs and isinstance(runs[0], dict):
+        ep = runs[0].get("start_address") or runs[0].get("start_addr")
+    lines = [f"## Speakeasy emulation (base={base}, ep={ep if ep is not None else '?'})"]
+    if runs:
+        run_parts = []
+        for idx, run in enumerate(runs[:5]):
+            if not isinstance(run, dict):
+                continue
+            r_ep = run.get("start_address") or run.get("start_addr") or "?"
+            insns = run.get("instruction_count")
+            acnt = run.get("api_call_count")
+            seg = f"run{idx}(ep={r_ep}"
+            if insns is not None:
+                seg += f", insns={insns}"
+            if acnt is not None:
+                seg += f", apis={acnt}"
+            seg += ")"
+            run_parts.append(seg)
+        if run_parts:
+            lines.append(f"  runs ({len(runs)}): {', '.join(run_parts)}")
     if apis:
         api_names = [a.get("api_name") if isinstance(a, dict) else str(a) for a in apis[:20]]
         lines.append(f"  apis ({len(apis)}): {', '.join(str(x) for x in api_names if x)}")
@@ -3515,6 +3537,13 @@ class EvidenceAssembler:
         if result is None:
             self.note_missing(tool, "the stage supplied a null result")
             return False
+        if (
+            isinstance(result, dict)
+            and result.get("skipped")
+            and str(result.get("reason") or "").startswith("not_applicable")
+        ):
+            self.not_supplied.pop(tool, None)
+            return False
         card = self.TOOL_CARDS[tool](result)
         if not card:
             self.note_missing(tool, "the evidence-card renderer returned no content")
@@ -3565,6 +3594,7 @@ def package_stage_evidence(
     budget_chars: int = 50000,
     sha: str = "",
     persist: bool = True,
+    sample_format: str = "",
 ) -> str:
     """Ranked stage-tagged tool evidence pack (no KB passages).
 
@@ -3573,11 +3603,24 @@ def package_stage_evidence(
     ``logs/<sha>/<stage>/evidence-pack.md``.
     """
     tools = tools or {}
+    fmt = str(sample_format or tools.get("_format") or "").strip().lower()
+    _fmt_applies = None
+    if fmt and fmt != "unknown":
+        try:
+            from v2_lib import tool_applies_to_format as _fmt_applies  # type: ignore[no-redef]
+        except Exception:
+            try:
+                from revai.core.tool_manifest import tool_applies_to_format as _fmt_applies  # type: ignore[no-redef]
+            except Exception:
+                _fmt_applies = None
     asm = EvidenceAssembler(budget_chars=budget_chars)
     for tool in EvidenceAssembler.PRIORITY:
         if tool in tools:
             asm.add(tool, tools.get(tool))
         else:
+            manifest_key = "r2_decomp" if tool == "r2" else tool
+            if _fmt_applies is not None and not _fmt_applies(manifest_key, fmt):
+                continue
             asm.note_missing(tool, "the stage did not supply a result")
     # Include any extra known cards not in PRIORITY order
     for tool, result in tools.items():

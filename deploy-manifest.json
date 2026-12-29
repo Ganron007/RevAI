@@ -32,6 +32,13 @@
       "prune": false
     },
     {
+      "name": "cff_deflatten_helpers",
+      "src": "extensions/cff-deflatten",
+      "dst": "/opt/revai/cff-deflatten",
+      "exclude": ["__pycache__", "*.pyc", "tests", "test-results"],
+      "prune": false
+    },
+    {
       "name": "ui_bundle",
       "src": "revai/ui/dist",
       "dst": "/opt/scripts/ui",

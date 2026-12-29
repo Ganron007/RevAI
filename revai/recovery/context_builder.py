@@ -43,12 +43,16 @@ class ContextBuilder:
     def __init__(self, client, session_id: str,
                  normalizer: Normalizer | None = None,
                  max_func_size: int = 8000,
-                 max_context_funcs: int = 5):
+                 max_context_funcs: int = 5,
+                 ida_client: Any = None,
+                 ida_session_id: str | None = None):
         self.client = client
         self.session_id = session_id
         self.normalizer = normalizer or Normalizer()
         self.max_func_size = max_func_size
         self.max_context_funcs = max_context_funcs
+        self.ida_client = ida_client
+        self.ida_session_id = ida_session_id
 
     def build(self, func: dict, resolved: dict[str, dict],
               obfuscation_flags: dict | None = None) -> dict:
@@ -101,14 +105,45 @@ class ContextBuilder:
             last = str(rows[0]["error"])
         return [{"error": last}]
 
+    def _ida_pseudocode(self, addr: str) -> str | None:
+        if not self.ida_session_id:
+            return None
+        try:
+            addr_int = int(addr)
+        except (TypeError, ValueError):
+            try:
+                addr_int = int(str(addr), 16)
+            except (TypeError, ValueError):
+                return None
+        sql = f"SELECT text FROM pseudocode WHERE func_addr = {addr_int} LIMIT 1"
+        try:
+            if self.ida_client is not None and hasattr(self.ida_client, "query"):
+                res = self.ida_client.query(self.ida_session_id, sql)
+            elif self.ida_client is not None and hasattr(self.ida_client, "ida_query"):
+                res = self.ida_client.ida_query(self.ida_session_id, sql)
+            else:
+                return None
+            rows = (res or {}).get("rows") or []
+            if rows and isinstance(rows[0], dict) and rows[0].get("text"):
+                return str(rows[0]["text"])
+        except Exception:
+            return None
+        return None
+
     def _pseudocode(self, addr: str) -> str | None:
+        ghidra_text: str | None = None
         rows = self._query(
             f"SELECT text FROM pseudocode WHERE func_addr = '{addr}' AND is_stale = '0' LIMIT 1",
             max_rows=1,
         )
-        if rows and "text" in rows[0]:
-            return rows[0]["text"]
-        return None
+        if rows and "text" in rows[0] and rows[0]["text"]:
+            ghidra_text = str(rows[0]["text"])
+        if ghidra_text and len(ghidra_text.strip()) >= 40:
+            return ghidra_text
+        ida_text = self._ida_pseudocode(addr)
+        if ida_text and len(ida_text.strip()) > len((ghidra_text or "").strip()):
+            return ida_text
+        return ghidra_text
 
     def _string_refs(self, addr: str, size: int) -> list[str]:
         """Strings referenced by this function.

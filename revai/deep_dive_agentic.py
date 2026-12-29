@@ -1488,6 +1488,34 @@ def _run_payload_feedback_pass(
             })
             continue
         tools_raw["payload_feedback"] = second
+        _pf_tools = second.get("tools") if isinstance(second.get("tools"), dict) else {}
+        _pf_mc = _pf_tools.get("malcat") if isinstance(_pf_tools.get("malcat"), dict) else {}
+        _pf_mc_views = _pf_mc.get("views") if isinstance(_pf_mc.get("views"), dict) else {}
+        _pf_mc_sum = {}
+        if _pf_mc:
+            _pf_mc_sum = {
+                "anomalies": [
+                    str(a.get("name") or a)[:80]
+                    for a in (_pf_mc.get("anomalies") or [])[:15] if a
+                ],
+                "strings": [
+                    str(s.get("value") or s.get("string") or s)[:100]
+                    if isinstance(s, dict) else str(s)[:100]
+                    for s in (_pf_mc_views.get("strings") or _pf_mc.get("strings") or [])[:25] if s
+                ],
+                "imports": [
+                    str(i.get("name") or i)[:60]
+                    if isinstance(i, dict) else str(i)[:60]
+                    for i in (_pf_mc_views.get("imports") or _pf_mc.get("imports") or [])[:25] if i
+                ],
+                "functions": [
+                    str(f.get("name") or f.get("ea") or f)[:60]
+                    if isinstance(f, dict) else str(f)[:60]
+                    for f in (_pf_mc.get("functions") or [])[:25] if f
+                ],
+            }
+        _pf_capa = _pf_tools.get("capa") if isinstance(_pf_tools.get("capa"), dict) else {}
+        _pf_yara = _pf_tools.get("yara") if isinstance(_pf_tools.get("yara"), dict) else {}
         findings["payload_feedback"] = {
             "engine": engine,
             "payload_path": payload_path,
@@ -1495,6 +1523,15 @@ def _run_payload_feedback_pass(
             "ok": second.get("ok"),
             "tool_ok": second.get("tool_ok"),
             "skipped_reason": second.get("skipped_reason"),
+            **({"malcat_summary": _pf_mc_sum} if _pf_mc_sum else {}),
+            **({"capa_top_rules": [
+                str(r.get("name") or r)[:80]
+                for r in (_pf_capa.get("top_rules") or [])[:15] if r
+            ]} if _pf_capa.get("top_rules") else {}),
+            **({"yara_rules": [
+                str(m.get("rule") or m)[:80]
+                for m in (_pf_yara.get("matches") or [])[:15] if m
+            ]} if _pf_yara.get("matches") else {}),
         }
         # The payload is a real analysis target for the agent: name it, with its
         # size and hash, so the LLM can decompile and query it instead of
@@ -1838,7 +1875,13 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
         if (_v2m is not None and manifest_key in getattr(
                 _v2m, "CACHEABLE_TRIAGE_TOOLS", set())):
             cached_res = qs_cache.get(manifest_key)
-            if isinstance(cached_res, dict) and _v2m.tool_result_reusable(cached_res):
+            _profile_ok = not (
+                manifest_key == "malcat"
+                and isinstance(cached_res, dict)
+                and str(args.get("profile") or "deep") == "deep"
+                and str(cached_res.get("profile") or "").lower() == "triage"
+            )
+            if _profile_ok and isinstance(cached_res, dict) and _v2m.tool_result_reusable(cached_res):
                 res = dict(cached_res)
                 res["_cached_from"] = "quick_scan"
                 print(
@@ -2088,7 +2131,17 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
     # capa/floss incomplete on packer-flagged samples soft-fails (recorded,
     # never hidden) instead of blocking the pipeline.
     try:
-        packer_res = run_packer_scan(session.get("sample_path") or "")
+        _cached_pk = qs_cache.get("packer")
+        if (
+            isinstance(_cached_pk, dict)
+            and _cached_pk.get("ok")
+            and not _cached_pk.get("error")
+        ):
+            packer_res = dict(_cached_pk)
+            packer_res["_cached_from"] = "quick_scan"
+            print("[deep_dive_agentic] checklist reuse packer from quick_scan cache", flush=True)
+        else:
+            packer_res = run_packer_scan(session.get("sample_path") or "")
         tools_raw["packer"] = packer_res
         findings["checklist_packer"] = packer_res
         history.append({
@@ -2121,24 +2174,22 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
             json.dumps(tools_raw["upx_second_pass"], indent=2, default=str)
         )
     # Same stage-tagged evidence pack as deep_dive_v2.
-    tools_for_pack = {
-        "malcat": tools_raw.get("malcat"),
-        "capa": tools_raw.get("capa"),
-        "yara": tools_raw.get("yara"),
-        "floss": tools_raw.get("floss"),
-        "dotnet": tools_raw.get("dotnet"),
-        "r2": tools_raw.get("r2_decomp"),
-        "upx": tools_raw.get("upx"),
-        "xor": tools_raw.get("xor"),
-        "olevba": tools_raw.get("olevba"),
-        "peepdf": tools_raw.get("peepdf"),
-        "pe_imports": tools_raw.get("pe_imports"),
-        "speakeasy": tools_raw.get("speakeasy"),
-        "frida_probe": tools_raw.get("frida_probe"),
-        "revai_tools_sec": tools_raw.get("revai_tools_sec"),
-        "revai_tools_sinks": tools_raw.get("revai_tools_sinks"),
-        "revai_tools_audit": tools_raw.get("revai_tools_audit"),
-    }
+    # Pass every available tool result present in tools_raw whose key exists in
+    # EvidenceAssembler.TOOL_CARDS (mapping r2_decomp -> r2) so Track 1 tools
+    # (diec, lief, goresym, findcrypt, elf, ilspy, rift, pycdc, pdfid,
+    # shellcode, revai_tools_iocs, etc.) are never dropped.
+    try:
+        from v2_lib import EvidenceAssembler as _EvAsm
+        _known_cards = _EvAsm.TOOL_CARDS
+    except Exception:
+        _known_cards = {}
+    tools_for_pack: dict = {"_format": fmt}
+    for _tk, _tv in tools_raw.items():
+        if _tk.startswith("_"):
+            continue
+        _card_key = "r2" if _tk == "r2_decomp" else _tk
+        if (not _known_cards or _card_key in _known_cards) and _tv is not None:
+            tools_for_pack[_card_key] = _tv
     # The WinRE detonation pack, when present. Adding it here (not to `findings`)
     # lets report verification ground a dynamic-observed value against a source
     # the reader can also see, and keeps the agent-facing path separate from the
@@ -2159,6 +2210,7 @@ def _run_standard_checklist(registry: "ToolRegistry", session: dict, sha: str) -
             }
     pack = package_stage_evidence(
         "deep_dive", tools_for_pack, budget_chars=60000, sha=sha, persist=True,
+        sample_format=fmt,
     )
     print(
         f"[deep_dive_agentic] checklist gate_ok={gate['ok']} "
@@ -2948,6 +3000,12 @@ def _finalize_agentic_result(
 
     ev_dir = case_dir(sha) / "deep_dive"
     ev_dir.mkdir(parents=True, exist_ok=True)
+    _dom_text = str((findings or {}).get("domain_findings") or "").strip()
+    if _dom_text:
+        (ev_dir / "domain-findings.md").write_text(
+            "# Domain Graph Findings\n\n" + _dom_text + "\n",
+            encoding="utf-8",
+        )
     final_answer = stamp_case_artifact(
         final_answer, sha, "deep_dive/agentic_deep_dive.json")
     (ev_dir / "agentic_deep_dive.json").write_text(json.dumps(final_answer, indent=2, default=str))

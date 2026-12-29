@@ -200,7 +200,14 @@ def _collect(sample_path: str, wall_budget: int, emu_seconds: int) -> dict:
         _finish(se2)
 
         run_note = str(out.get("run_note") or "")
-        not_supported = "NotSupportedError" in run_note
+        run_low = run_note.lower()
+        not_supported = (
+            "notsupportederror" in run_low
+            or "inputerror" in run_low
+            or "not a pe" in run_low
+            or "not currently supported" in run_low
+            or "unsupported format" in run_low
+        )
         out.update({
             "ok": not not_supported,
             **({"skipped": True, "reason": "not_supported"} if not_supported else {}),

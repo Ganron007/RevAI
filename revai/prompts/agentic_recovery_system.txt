@@ -17,6 +17,7 @@ Return valid JSON only with exactly this schema:
 
 Rules:
   * Use `unknown_<role>` when nothing meaningful can be recovered; keep confidence low.
+  * If `Current name` is already a meaningful non-generic symbol (e.g., `main.isSandbox`, `ls_main`) rather than `FUN_*`/`sub_*`, preserve its semantic identity (normalized to snake_case) and refine its types/notes instead of degrading it to `unknown_*`.
   * Only rename if you are reasonably sure. It is better to return a low-confidence `unknown_*` than to hallucinate.
   * Prefer `snake_case`. Prefix malware-specific behavior with family hints only if strongly supported by evidence.
   * Confidence >= 0.8 means an experienced analyst would likely agree with no extra context.

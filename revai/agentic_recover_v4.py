@@ -84,6 +84,7 @@ def recovery_enabled() -> bool:
 
 
 DEFAULT_MAX_FUNCS = _env_int("REVAI_AGENTIC_RECOVERY_MAX_FUNCS", "AGENTIC_RECOVERY_MAX_FUNCS", 200)
+DEFAULT_BENIGN_RECOVERY_CAP = _env_int("REVAI_BENIGN_RECOVERY_CAP", "BENIGN_RECOVERY_CAP", 12)
 DEFAULT_CONFIDENCE_THRESHOLD = _env_float("REVAI_AGENTIC_RECOVERY_CONF_THRESHOLD", "AGENTIC_RECOVERY_CONF_THRESHOLD", 0.7)
 DEFAULT_FUNC_CAP_PER_TIER = _env_int("REVAI_AGENTIC_RECOVERY_TIER_CAP", "AGENTIC_RECOVERY_TIER_CAP", 20)
 DEFAULT_WORKERS = _env_int("REVAI_AGENTIC_RECOVERY_WORKERS", "AGENTIC_RECOVERY_WORKERS", 8)
@@ -172,7 +173,14 @@ def _high_value_import_sql() -> str:
     )
 
 
-def enumerate_functions(client, session_id: str, max_funcs: int) -> list[dict]:
+def enumerate_functions(
+    client,
+    session_id: str,
+    max_funcs: int,
+    *,
+    case_root: Path | None = None,
+    ida_funcs: list[dict] | None = None,
+) -> list[dict]:
     """Select candidate functions by RELEVANCE, not size (2026-08-09).
 
     "Focus on functions that are not identified as library functions" plus
@@ -220,9 +228,70 @@ def enumerate_functions(client, session_id: str, max_funcs: int) -> list[dict]:
     rows = client.ghidra_query(
         session_id,
         "SELECT addr AS address, name, size FROM funcs "
-        "WHERE name LIKE 'FUN_%' OR name LIKE 'func_%' OR name = ''",
+        "WHERE name LIKE 'FUN_%' OR name LIKE 'func_%' OR name LIKE 'main.%' OR name = ''",
         max_rows=100000,
     ).get("rows", [])
+
+    # Merge GoReSym user functions and IDA symbols so named application logic
+    # (e.g., main.isSandbox, main.mutateSelf) is never excluded just because
+    # Ghidra/GoReSym/IDA gave it a non-FUN_ name.
+    resolved_case = case_root
+    if resolved_case is None:
+        try:
+            _sha = str(session_id).rsplit("-", 1)[-1] if "-" in str(session_id) else ""
+            if _sha:
+                resolved_case = case_dir(_sha)
+        except Exception:
+            resolved_case = None
+    priority_addrs, priority_names = load_priority_symbols(resolved_case) if resolved_case else (set(), set())
+    ida_name_map: dict[str, str] = {}
+    for _ir in (ida_funcs or []):
+        if not isinstance(_ir, dict):
+            continue
+        _ia = _addr_key(_ir.get("addr") if _ir.get("addr") is not None else _ir.get("address"))
+        _in = str(_ir.get("name") or "").strip()
+        if _ia and _in:
+            ida_name_map[_ia] = _in
+
+    row_by_addr: dict[str, dict] = {}
+    for r in rows:
+        a = _addr_key(r.get("address"))
+        if not a:
+            continue
+        nm = str(r.get("name") or "")
+        if (not nm or nm.startswith(("FUN_", "func_"))) and a in ida_name_map:
+            r = dict(r)
+            r["name"] = ida_name_map[a]
+        row_by_addr[a] = r
+    for _ir in (ida_funcs or []):
+        if not isinstance(_ir, dict):
+            continue
+        _ia = _addr_key(_ir.get("addr") if _ir.get("addr") is not None else _ir.get("address"))
+        _in = str(_ir.get("name") or "").strip()
+        if _ia and _ia not in row_by_addr and _in and not is_boilerplate_function(_in):
+            if _is_user_priority_symbol(_in, _ia, priority_addrs, priority_names):
+                row_by_addr[_ia] = {
+                    "address": _ir.get("addr") if _ir.get("addr") is not None else _ir.get("address"),
+                    "name": _in,
+                    "size": int(_ir.get("size") or 0),
+                }
+    if resolved_case and priority_addrs:
+        _gs_rows = _load_goresym_user_rows(resolved_case)
+        for _gr in _gs_rows:
+            _ga = _addr_key(_gr.get("address"))
+            _gn = str(_gr.get("name") or "").strip()
+            if _ga and _gn and not is_boilerplate_function(_gn):
+                if _ga in row_by_addr:
+                    cur_n = str(row_by_addr[_ga].get("name") or "")
+                    if not cur_n or cur_n.startswith(("FUN_", "func_")):
+                        row_by_addr[_ga] = dict(row_by_addr[_ga])
+                        row_by_addr[_ga]["name"] = _gn
+                else:
+                    row_by_addr[_ga] = _gr
+    rows = [
+        r for r in row_by_addr.values()
+        if not is_boilerplate_function(str(r.get("name") or ""))
+    ]
 
     metric_rows = client.ghidra_query(
         session_id,
@@ -317,12 +386,16 @@ def enumerate_functions(client, session_id: str, max_funcs: int) -> list[dict]:
         )
         hv = len(hv_srcs.get(_addr_key(f["address"]), set()))
         aa = int(aa_scores.get(_addr_key(f["address"]), 0))
-        score = call_in * 2 + str_refs + hv * 3 + aa
+        fname = str(f.get("name") or "")
+        a_key = _addr_key(f["address"])
+        is_user_pri = _is_user_priority_symbol(fname, a_key, priority_addrs, priority_names)
+        score = call_in * 2 + str_refs + hv * 3 + aa + (1000 if is_user_pri else 0)
         f["relevance_score"] = score
         f["call_in_count"] = call_in
         f["string_ref_count"] = str_refs
         f["high_value_imports"] = hv
         f["anti_analysis_signals"] = aa
+        f["priority_symbol"] = is_user_pri
         scored.append((score, f))
     scored.sort(key=lambda pair: (-pair[0], -(int(pair[1].get("size") or 0))))
 
@@ -360,6 +433,11 @@ def enumerate_functions(client, session_id: str, max_funcs: int) -> list[dict]:
         (f for f in rows if _addr_key(f["address"]) in oracle_exec),
         key=lambda f: -(int(f.get("relevance_score") or 0)),
     )
+    user_pool = sorted(
+        (f for f in rows if f.get("priority_symbol")),
+        key=lambda f: (-int(f.get("relevance_score") or 0), -(int(f.get("size") or 0))),
+    )
+    _take(user_pool, max_funcs)
     _take(hv_pool, hv_slots)
     _take(size_pool, size_slots)
     _take(resolve_pool, resolve_slots)
@@ -391,16 +469,181 @@ _BOILERPLATE_FUNC_PREFIXES = (
     "_rtc_", "__tmain", "__scrt_", "_atexit", "atexit_", "guard_",
     "curl_", "llist_", "mbedtls_", "openssl_", "ssl_", "evp_", "crypto_",
     "zlib_", "inflate", "deflate", "adler32", "crc32_",
+    # Go / runtime stdlib boilerplate (keep main.* user functions untouched)
+    "runtime.", "runtime/", "internal/", "syscall.", "sync.", "sync/",
+    "reflect.", "unicode.", "unicode/", "fmt.", "strconv.", "crypto/internal/",
+    "type:.eq.", "type:.hash.", "type:.", "go.", "math.", "math/", "sort.",
+    "io.", "os.", "time.", "bytes.", "strings.", "errors.", "encoding/",
+    "net/http.", "path/", "bufio.", "context.", "flag.", "log.", "regexp.",
 )
 
 
 def is_boilerplate_function(name: str) -> bool:
-    """Return True for CRT startup / statically linked library boilerplate
-    that should not consume LLM function-recovery budget."""
+    """Return True for CRT startup / statically linked library / Go stdlib
+    boilerplate that should not consume LLM function-recovery budget."""
     low = str(name or "").strip().lower()
     if not low:
         return False
+    if low.startswith("main."):
+        return False
     return low.startswith(_BOILERPLATE_FUNC_PREFIXES)
+
+
+def _is_user_priority_symbol(
+    name: str,
+    addr_key: str,
+    priority_addrs: set[str],
+    priority_names: set[str],
+) -> bool:
+    low = str(name or "").strip().lower()
+    if low.startswith("main."):
+        return True
+    if addr_key and addr_key in priority_addrs:
+        return True
+    if low and low in priority_names:
+        return True
+    return False
+
+
+def _load_goresym_user_rows(case_root: Path | None) -> list[dict]:
+    if case_root is None:
+        return []
+    out: list[dict] = []
+    for rel in ("deep_dive/01-tools-raw.json", "quick_scan/00-tools-raw.json"):
+        p = case_root / rel
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        gs = doc.get("goresym") if isinstance(doc, dict) else None
+        if not isinstance(gs, dict):
+            continue
+        for fn in (gs.get("user_functions") or []):
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("FullName") or fn.get("name") or fn.get("Name") or "").strip()
+            raw_addr = fn.get("Start") if fn.get("Start") is not None else fn.get("addr")
+            if raw_addr is None:
+                raw_addr = fn.get("address")
+            if not name or raw_addr is None:
+                continue
+            if is_boilerplate_function(name):
+                continue
+            out.append({
+                "address": raw_addr,
+                "name": name,
+                "size": int(fn.get("End") - fn.get("Start")) if isinstance(fn.get("End"), int) and isinstance(fn.get("Start"), int) and fn["End"] >= fn["Start"] else int(fn.get("size") or 0),
+            })
+        if out:
+            break
+    return out
+
+
+def load_priority_symbols(case_root: Path | None) -> tuple[set[str], set[str]]:
+    """Load GoReSym user functions and domain:*-referenced addresses."""
+    addrs: set[str] = set()
+    names: set[str] = set()
+    if case_root is None:
+        return addrs, names
+    for row in _load_goresym_user_rows(case_root):
+        a = _addr_key(row.get("address"))
+        n = str(row.get("name") or "").strip().lower()
+        if a:
+            addrs.add(a)
+        if n:
+            names.add(n)
+    dd_path = case_root / "deep_dive" / "agentic_deep_dive.json"
+    if dd_path.is_file():
+        try:
+            dd = json.loads(dd_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            dd = {}
+        for h in (dd.get("history") or []):
+            if not isinstance(h, dict) or not str(h.get("tool") or "").startswith("domain:"):
+                continue
+            blob = json.dumps(h.get("result") or {}, default=str)
+            for m in re.findall(r"0x[0-9a-fA-F]{4,}", blob):
+                try:
+                    addrs.add(str(int(m, 16)))
+                except ValueError:
+                    continue
+    return addrs, names
+
+
+def benign_recovery_cap(case_root: Path | None, max_funcs: int) -> tuple[int, str | None]:
+    """Tightly cap function_recovery on high-confidence benign controls."""
+    cap = max(1, _env_int("REVAI_BENIGN_RECOVERY_CAP", "BENIGN_RECOVERY_CAP", DEFAULT_BENIGN_RECOVERY_CAP))
+    if case_root is None or max_funcs <= cap:
+        return max_funcs, None
+    verdict_label = ""
+    malicious_domains = 0
+    for rel in ("deep_dive/agentic_deep_dive.json", "verdict.json"):
+        p = case_root / rel
+        if not p.is_file():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if not verdict_label:
+            verdict_label = str(d.get("verdict") or "").strip().lower()
+        if rel.endswith("agentic_deep_dive.json"):
+            for h in (d.get("history") or []):
+                if not isinstance(h, dict) or not str(h.get("tool") or "").startswith("domain:"):
+                    continue
+                res = h.get("result") if isinstance(h.get("result"), dict) else {}
+                ans = str(res.get("answer") or "").lower()
+                if "malicious" in ans and "not malicious" not in ans and "no malicious" not in ans:
+                    malicious_domains += 1
+    art_not_app = False
+    ag_path = case_root / "artifact_gen" / "artifact-gen.json"
+    if ag_path.is_file():
+        try:
+            ag = json.loads(ag_path.read_text(encoding="utf-8", errors="replace"))
+            art_not_app = bool(isinstance(ag, dict) and ag.get("not_applicable"))
+        except Exception:
+            pass
+    is_benign = verdict_label in ("benign", "clean", "legitimate", "likely_legitimate")
+    if (is_benign and malicious_domains == 0) or (art_not_app and is_benign):
+        return min(max_funcs, cap), f"benign_control_cap:{verdict_label}:{cap}"
+    return max_funcs, None
+
+
+def resolve_deobfuscation_report(deob: Any, timeout: int = 120) -> dict:
+    """Run CFF deflatten, falling back to angr CFGFast when jpype/pyghidra is missing."""
+    deob_status = deob.deobfuscation_status()
+    if deob_status.get("available"):
+        deob_report = deob.run_cff_deflatten(timeout=timeout)
+    elif getattr(deob, "cff_candidates", None):
+        angr_res = deob.run_z3_or_angr("cff_dispatcher", timeout=timeout)
+        ok = isinstance(angr_res, dict) and not angr_res.get("error")
+        deob_report = {
+            "skipped": not ok,
+            "fallback": "angr_cfgfast",
+            "reason": deob_status.get("reason"),
+            "angr_fallback": angr_res,
+            "note": (
+                "jpype/pyghidra unavailable; fell back to angr CFGFast "
+                "dispatcher analysis on detected CFF candidates"
+            ),
+        }
+    else:
+        deob_report = {
+            "skipped": True,
+            "unavailable": "missing_dependency",
+            "reason": deob_status.get("reason"),
+            "note": ("deobfuscation did not run, so no function in this "
+                     "case received flattened control flow; obfuscation "
+                     "flags below are heuristic only"),
+        }
+    deob_report["status"] = deob_status
+    if not deob_report.get("cff_candidates") and getattr(deob, "cff_candidates", None):
+        deob_report["cff_detector_candidates"] = list(deob.cff_candidates)
+    return deob_report
 
 
 def resolve_unpacked_recovery_target(case_root: Path) -> str | None:
@@ -704,12 +947,32 @@ def main():
         return
 
     client = get_ghidra_sql_client()
+    ida_session_id = session.get("ida_session_id")
+    ida_client = None
+    ida_funcs: list[dict] = []
+    if ida_session_id:
+        try:
+            from ida_sql_client import get_ida_sql_client
+            ida_client = get_ida_sql_client()
+            _ir = ida_client.query(ida_session_id, "SELECT addr, name, size FROM funcs LIMIT 50000")
+            if isinstance(_ir, dict):
+                ida_funcs = list(_ir.get("rows") or [])
+        except Exception:
+            ida_client = None
+            ida_funcs = []
+    eff_max_funcs, cap_reason = benign_recovery_cap(case_dir(sha), args.max_funcs)
+    if cap_reason:
+        print(f"[agentic_recover_v4] {cap_reason} -> max_funcs={eff_max_funcs}", file=sys.stderr, flush=True)
     try:
-        audit_write(sha, {"source": "agentic_recover_v4", "phase": "start", "model": model})
+        audit_write(sha, {"source": "agentic_recover_v4", "phase": "start", "model": model,
+                          **({"benign_cap_reason": cap_reason} if cap_reason else {})})
 
         # ---- Triage ----
         try:
-            all_funcs = enumerate_functions(client, session_id, args.max_funcs)
+            all_funcs = enumerate_functions(
+                client, session_id, eff_max_funcs,
+                case_root=case_dir(sha), ida_funcs=ida_funcs,
+            )
             total_funcs = int(client.ghidra_query(
                 session_id, "SELECT count(*) as c FROM funcs", max_rows=1
             )["rows"][0]["c"])
@@ -761,7 +1024,10 @@ def main():
             if _psess:
                 session_id = _psess["session_id"]
                 try:
-                    all_funcs = enumerate_functions(client, session_id, args.max_funcs)
+                    all_funcs = enumerate_functions(
+                        client, session_id, eff_max_funcs,
+                        case_root=case_dir(sha), ida_funcs=ida_funcs,
+                    )
                     total_funcs = int(client.ghidra_query(
                         session_id, "SELECT count(*) as c FROM funcs", max_rows=1
                     )["rows"][0]["c"])
@@ -803,7 +1069,10 @@ def main():
         # ---- Deobfuscation flags ----
         deob = DeobfuscatorPass(sample_path)
         normalizer = Normalizer()
-        cb = ContextBuilder(client, session_id, normalizer=normalizer)
+        cb = ContextBuilder(
+            client, session_id, normalizer=normalizer,
+            ida_client=ida_client, ida_session_id=ida_session_id,
+        )
         for f in all_funcs:
             addr = _addr_key(f["address"])
             pseudo = None
@@ -817,31 +1086,21 @@ def main():
                     pseudo = rows[0].get("text")
             except Exception:
                 pass
+            if (not pseudo or len(str(pseudo).strip()) < 40) and ida_client and ida_session_id:
+                pseudo = cb._ida_pseudocode(addr) or pseudo
             contexts[addr]["obfuscation"] = deob.analyze(f, pseudo)
             contexts[addr]["context_builder"] = cb
 
-        # Probe availability first. cff_deflatten has failed on every run since
-        # 2026-09-28 (pyghidra is not importable from this interpreter), so the
-        # leg contributed nothing while the stage still exited rc=0. Asking
-        # first costs ~0.2 s and turns a silent no-op into a stated capability.
-        deob_status = deob.deobfuscation_status()
-        if deob_status.get("available"):
-            deob_report = deob.run_cff_deflatten(timeout=120)
-        else:
-            deob_report = {
-                "skipped": True,
-                "unavailable": "missing_dependency",
-                "reason": deob_status.get("reason"),
-                "note": ("deobfuscation did not run, so no function in this "
-                         "case received flattened control flow; obfuscation "
-                         "flags below are heuristic only"),
-            }
+        # Probe availability first; when jpype/pyghidra is missing and CFF
+        # candidates exist, fall back cleanly to angr CFGFast.
+        deob_report = resolve_deobfuscation_report(deob, timeout=120)
+        if deob_report.get("unavailable"):
             print(f"[agentic_recover_v4] deobfuscation leg unavailable: "
-                  f"{deob_status.get('reason')} -- recorded, not silent",
+                  f"{(deob_report.get('status') or {}).get('reason')} -- recorded, not silent",
                   file=sys.stderr, flush=True)
-        deob_report["status"] = deob_status
-        if not deob_report.get("cff_candidates") and deob.cff_candidates:
-            deob_report["cff_detector_candidates"] = list(deob.cff_candidates)
+        elif deob_report.get("fallback") == "angr_cfgfast":
+            print("[agentic_recover_v4] deobfuscation leg fell back to angr CFGFast",
+                  file=sys.stderr, flush=True)
         (ev_dir / "01-deobfuscation.json").write_text(json.dumps(deob_report, indent=2, default=str))
 
         # ---- Bottom-up call-graph-ordered LLM analysis ----
@@ -1026,6 +1285,11 @@ def main():
         print(f"[agentic_recover_v4] -> {recovery_path}")
         print(json.dumps(triage_report, indent=2))
     finally:
+        if ida_client is not None:
+            try:
+                ida_client.close(ida_session_id)
+            except Exception:
+                pass
         client.close()
 
 

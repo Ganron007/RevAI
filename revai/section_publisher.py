@@ -148,6 +148,36 @@ else:
 import types as _types
 
 
+def _resolve_shared_v3_verdict(sha: str, tools_results: dict | None) -> str | None:
+    """Resolve one authoritative verdict label shared by BOTH master_v3 and
+    technical_v3 so the two v3 reports can never diverge on the same run.
+
+    Priority:
+      1. `_verdict_control_label` (deterministic control / OS utility override)
+      2. `verdict-calibration.json` `to` (calibrated verdict-of-record)
+      3. `tools_results["verdict"]["verdict"]` (verdict.json label)
+      4. `tools_results["deep"]["verdict"]` (fallback only when verdict.json lacks one)
+    """
+    tr = tools_results if isinstance(tools_results, dict) else {}
+    ctrl = str(tr.get("_verdict_control_label") or "").strip()
+    if ctrl:
+        return ctrl
+    _cal_file = case_dir(sha) / "verdict-calibration.json"
+    if _cal_file.is_file():
+        try:
+            _cal = json.loads(_cal_file.read_text(encoding="utf-8"))
+            _to = str((_cal or {}).get("to") or "").strip()
+            if _to:
+                return _to
+        except Exception:
+            pass
+    qv = str((tr.get("verdict") or {}).get("verdict") or "").strip()
+    if qv:
+        return qv
+    dv = str((tr.get("deep") or {}).get("verdict") or "").strip()
+    return dv or None
+
+
 class _SectionPublisherFacade(_types.ModuleType):
     """Mirror monkeypatch.setattr(SP, ...) into quality.repairs."""
 
@@ -1557,7 +1587,8 @@ def run_section_based_publish(sha: str, tools_results: dict,
         except Exception:
             pass
     _cal_verdict = _cal_data.get("to")
-    expected_master_verdict = _control_label or _cal_verdict or quick_verdict
+    _shared_v3 = _resolve_shared_v3_verdict(sha, tools_results)
+    expected_master_verdict = _shared_v3
     if _cal_verdict:
         report_markdown = prepend_verdict_calibration_note(
             report_markdown, _cal_data)
@@ -2168,11 +2199,7 @@ def _finalize_technical(sha: str, technical_report: dict,
         except Exception:
             pass
     _cal_verdict = _cal_data.get("to")
-    _expected_verdict = (
-        _control_label
-        or _cal_verdict
-        or (tools_results.get("verdict") or {}).get("verdict")
-    )
+    _expected_verdict = _resolve_shared_v3_verdict(sha, tools_results)
     if _cal_verdict:
         tech_md = prepend_verdict_calibration_note(tech_md, _cal_data)
     if _expected_verdict:

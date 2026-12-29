@@ -25,6 +25,7 @@ from steering import (  # noqa: E402
 )
 from ghidra_sql_client import get_ghidra_sql_client  # noqa: E402
 from v2_lib import (  # noqa: E402
+    EvidenceAssembler,
     LOGS_DIR,
     case_dir,
     TOOL_MANIFEST,
@@ -32,18 +33,21 @@ from v2_lib import (  # noqa: E402
     cap_rows_for_prompt,
     capa_analyze,
     diec_analyze,
+    elf_analyze,
     ensure_pipeline_runtime_env,
     evaluate_tool_checklist,
     floss_extract,
     get_llm_api_url,
     get_llm_model,
     get_verdict_model,
+    goresym_analyze,
     ida_query_remote,
     lief_analyze,
     llm_judge,
     load_session,
     malcat_analyze,
     pe_import_signals,
+    upx_unpack,
     apply_citation_confidence_gate,
     apply_yara_family_verdict_gate,
     is_catalog_signed_os_utility,
@@ -222,7 +226,8 @@ def build_prompt(session, ghidra_ev, ida_ev, capa, yara, floss, malcat,
                  intake_validation: dict | None = None, pe_imports=None,
                  ti_enrich: dict | None = None, packer: dict | None = None,
                  revai_sec=None, revai_sinks=None,
-                 steering: str | None = None) -> str:
+                 steering: str | None = None,
+                 extra_tools: dict | None = None) -> str:
     intake_validation = intake_validation or {}
     source_decisions = intake_validation.get("source_decisions", {})
 
@@ -265,23 +270,36 @@ def build_prompt(session, ghidra_ev, ida_ev, capa, yara, floss, malcat,
         p.append("### " + cap_rows_for_prompt(ev))
         p.append("")
 
-    # Ranked stage-tagged tool pack (primary LLM evidence path)
+    # Ranked stage-tagged tool pack (primary LLM evidence path).
+    # Pass every available tool result whose key exists in EvidenceAssembler.TOOL_CARDS
+    # (never drop diec/lief/upx/elf/goresym/revai_tools_iocs etc.).
     sha = (session.get("sha256") if isinstance(session, dict) else "") or ""
+    pack_tools: dict = {
+        "malcat": malcat,
+        "capa": capa,
+        "pe_imports": pe_imports,
+        "yara": yara,
+        "floss": floss,
+        "packer": packer,
+        "revai_tools_sec": revai_sec,
+        "revai_tools_sinks": revai_sinks,
+    }
+    if isinstance(extra_tools, dict):
+        if extra_tools.get("_format"):
+            pack_tools["_format"] = extra_tools["_format"]
+        for _tk, _tv in extra_tools.items():
+            if _tk.startswith("_"):
+                continue
+            _card_key = "r2" if _tk == "r2_decomp" else _tk
+            if _card_key in EvidenceAssembler.TOOL_CARDS and _tv is not None:
+                pack_tools[_card_key] = _tv
     tool_pack = package_stage_evidence(
         "quick_scan",
-        {
-            "malcat": malcat,
-            "capa": capa,
-            "pe_imports": pe_imports,
-            "yara": yara,
-            "floss": floss,
-            "packer": packer,
-            "revai_tools_sec": revai_sec,
-            "revai_tools_sinks": revai_sinks,
-        },
+        pack_tools,
         budget_chars=28000,
         sha=sha,
         persist=True,
+        sample_format=str(pack_tools.get("_format") or ""),
     )
     p.append(tool_pack)
     p.append("")
@@ -560,6 +578,21 @@ def main():
             if tool_applies_to_format("diec", fmt)
             else None
         )
+        fupx = (
+            pool.submit(_timed_retry, upx_unpack, sample)
+            if tool_applies_to_format("upx", fmt)
+            else None
+        )
+        felf = (
+            pool.submit(_timed_retry, elf_analyze, sample, 30)
+            if tool_applies_to_format("elf", fmt)
+            else None
+        )
+        fgoresym = (
+            pool.submit(_timed_retry, goresym_analyze, sample, 45)
+            if tool_applies_to_format("goresym", fmt)
+            else None
+        )
         if fc:
             capa, capa_dt = fc.result()
         else:
@@ -617,6 +650,9 @@ def main():
             }, 0.0
         lief_res, lief_dt = flief.result() if flief else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
         diec_res, diec_dt = fdiec.result() if fdiec else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
+        upx_res, upx_dt = fupx.result() if fupx else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
+        elf_res, elf_dt = felf.result() if felf else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
+        goresym_res, goresym_dt = fgoresym.result() if fgoresym else ({"skipped": True, "reason": f"not_applicable:{fmt}"}, 0.0)
 
     print("[quick_scan_v2] phase_B ghidra/ida after triage tools", flush=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -645,6 +681,9 @@ def main():
         "revai_tools_sinks": rts_sinks,
         "lief": lief_res,
         "diec": diec_res,
+        "upx": upx_res,
+        "elf": elf_res,
+        "goresym": goresym_res,
         "_format": fmt,
         "_timings": {
             "capa": capa_dt,
@@ -657,6 +696,9 @@ def main():
             "revai_tools_sinks": rts_sinks_dt,
             "lief": lief_dt,
             "diec": diec_dt,
+            "upx": upx_dt,
+            "elf": elf_dt,
+            "goresym": goresym_dt,
         },
         "_stage": "quick_scan",
     }
@@ -788,6 +830,7 @@ def main():
         revai_sec=rts_sec,
         revai_sinks=rts_sinks,
         steering=_eff_note,
+        extra_tools=tools_raw,
     )
     log_dir = audit_path.parent
     (log_dir / "prompt.txt").write_text(prompt)
