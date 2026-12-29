@@ -1070,10 +1070,23 @@ def _dynamic_absence_claim(md: str, dyn_status: dict) -> str | None:
         lower = sentence.lower()
         previous_lower = previous_sentence.lower()
         # A meta-statement explicitly refuting a denial ("Any statement that no
-        # dynamic analysis was performed ... would be wrong.") affirms execution.
+        # dynamic analysis was performed ... would be wrong.") or forbidding an
+        # overbroad denial ("prevents an overbroad statement that dynamic
+        # analysis was not performed") affirms execution.
         if re.search(
             r"\b(?:any\s+(?:statement|claim)|saying|claiming)\s+that\b"
             r".*\bwould\s+be\s+(?:wrong|false|incorrect|inaccurate)\b",
+            lower,
+        ):
+            continue
+        if re.search(
+            r"\b(?:prevents?|avoids?|forbids?|prohibits?|refutes?|rebuts?|rules?\s+out|"
+            r"does\s+not\s+(?:mean|imply|establish|permit|justify|support)|"
+            r"cannot\s+(?:claim|state|assert|conclude)|"
+            r"must\s+not\s+(?:claim|state|assert))\b"
+            r".{0,80}\b(?:statement|claim|assertion|conclusion)?\s*that\b"
+            r".{0,60}\bdynamic\s+(?:analysis|execution)\b.{0,30}"
+            r"\b(?:was\s+not|were\s+not|did\s+not|never)\b",
             lower,
         ):
             continue

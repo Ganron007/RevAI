@@ -37,8 +37,13 @@ verdict is not supported.
 2. **Mixed boolean arithmetic.** Arithmetic identities that compute a simple
    expression through bitwise noise. Tell: long chains of `xor`/`and`/`or`/`mul`
    with constants, no side effects, feeding a comparison. Attack: a solver
-   (`z3_solve`) reduces the expression; treat the result as recovered logic, not
-   as the original source.
+   (`z3_solve` / `invoke_z3_or_angr`) reduces the expression using an AST-safe
+   evaluator — always supply a non-empty `claim_text` equality expression (empty
+   inputs return `error`, never `unsat`), and treat the result as recovered
+   logic, not as the original source.
+   For `cff_dispatcher` / `control_flow_obfuscation`: when `jpype`/`pyghidra` is
+   unavailable for `cff_deflatten`, `invoke_z3_or_angr` automatically falls back
+   to `angr 10.0.10` `CFGFast` dispatcher/cyclomatic-complexity recovery.
 3. **String encryption.** No useful plaintext strings, but a short routine called
    with a pointer and a length. Tell: the loop with the xor/add and the stack
    buffer. Attack: decrypt at the call site; our oracle's decoded strings are

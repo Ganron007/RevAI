@@ -1299,20 +1299,26 @@ def _verdict_match_is_metalinguistic(body: str, match_start: int) -> bool:
         body.rfind("\n", 0, match_start),
     ) + 1
     prefix = body[sentence_start:match_start]
-    # Walk quote characters that can open or close a span. An apostrophe
-    # between word characters ("analyst's") is neither, so contractions and
-    # possessives cannot fake an unmatched opener. A span still open at the
-    # match means the verdict phrase itself is quoted content.
-    depth = 0
+    # Walk quote/backtick spans independently so wrapper pairs like `` `" ``
+    # cannot cancel each other out and read as balanced (handles both
+    # line-leading and inline quoted prose such as `"verdict is suspicious
+    # rather than malicious"`). An apostrophe between word characters
+    # ("analyst's") is ignored so contractions/possessives cannot fake an opener.
+    in_bt = False
+    in_dq = False
+    in_sq = False
     for i, ch in enumerate(prefix):
-        if ch not in "'\"`\u201c\u201d\u2018\u2019":
-            continue
-        prev_word = i > 0 and prefix[i - 1].isalnum()
-        next_word = i + 1 < len(prefix) and prefix[i + 1].isalnum()
-        if prev_word and next_word:
-            continue
-        depth = 1 - depth
-    if depth:
+        if ch == "`":
+            in_bt = not in_bt
+        elif ch in "\"\u201c\u201d":
+            in_dq = not in_dq
+        elif ch in "'\u2018\u2019":
+            prev_word = i > 0 and prefix[i - 1].isalnum()
+            next_word = i + 1 < len(prefix) and prefix[i + 1].isalnum()
+            if prev_word and next_word:
+                continue
+            in_sq = not in_sq
+    if in_bt or in_dq or in_sq:
         return True
     # RC-64: If the match is inside unclosed parentheses within the sentence
     # (e.g. "- **[Note]** The v1_summary (verdict: malicious, score: 290)")

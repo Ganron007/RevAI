@@ -461,6 +461,18 @@ grep -aoE '\[[a-z_0-9]+\] [a-z_0-9]+ rc=[0-9]+ [0-9.]+s' "$RUN_LOG" 2>/dev/null 
   | sed -E 's/^\[[a-z_0-9]+\] ([a-z_0-9]+) rc=([0-9]+) ([0-9.]+)s$/\1 rc=\2 \3s/' \
   | awk '{printf "  %-22s %-10s %s\n", $1, $2, $3}'
 
+if [[ -f "$CASE_DIR/depth-status.json" ]]; then
+  python3 - "$CASE_DIR/depth-status.json" <<'PY' 2>/dev/null || true
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+st = d.get("status") or ("skipped" if d.get("skipped") else "ran")
+rc = d.get("rc", "-")
+prof = d.get("profile") or "-"
+reason = f" ({d['reason'][:60]})" if d.get("reason") else ""
+print(f"  {'run_depth':22s} rc={str(rc):7s} status={st} profile={prof}{reason}")
+PY
+fi
+
 printf '\n'
 for sig in stage-kill llm-timeout llm-empty http-429 http-5xx; do
   case "$sig" in

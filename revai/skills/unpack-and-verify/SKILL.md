@@ -26,6 +26,16 @@ resolved at runtime that the original table never listed, or a genuine import th
 reconstruction missed. Treat a rebuilt import exactly as you would treat a model
 assertion: it must verify against something else before it enters a report.
 
+## Automated RevAI unpack handoff (check first!)
+
+When RevAI automatically unpacks a binary (e.g., `upx -d` or a carved/decoded
+payload), it records the unpacked image and second-pass analysis under
+`payload_feedback.tools.malcat`, `payload_sql`, and `payload_decompilation`
+inside `deep_dive/01-tools-raw.json` (plus `unpack/`). **Always inspect and
+synthesize those recovered payload artifacts** instead of stopping at the 1-
+function packer stub — cite the unpacked artifact explicitly as a derived
+image (separate hash/provenance from the packed container).
+
 ## Procedure
 
 1. **Confirm the sample is actually packed.** The packer checklist plus entropy

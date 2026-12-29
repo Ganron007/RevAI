@@ -450,7 +450,9 @@ def _build_lc_tools(registry: Any, session: dict, history: list, findings: dict,
 
         def _runner(**kwargs):
             # Feature 2: redundant-call detection — identical (tool,args) skipped.
-            if _call_signature is not None and _loop_flag("REVAI_REDUNDANT_NUDGE"):
+            # `load_skill` has its own session-scoped cache reply (`already_loaded=true`)
+            # so repeated methodology loads get a concise pointer instead of an error.
+            if name != "load_skill" and _call_signature is not None and _loop_flag("REVAI_REDUNDANT_NUDGE"):
                 sig = _call_signature(name, kwargs or {})
                 if sig in state["seen"]:
                     state["redundant"] += 1
@@ -475,6 +477,17 @@ def _build_lc_tools(registry: Any, session: dict, history: list, findings: dict,
             # exhausts a domain node before it inspects code.
             if name != "load_skill":
                 state["calls"] += 1
+            else:
+                _skill_name = str((kwargs or {}).get("skill") or (kwargs or {}).get("name") or "").strip()
+                _loaded = state.setdefault("loaded_skills", set())
+                if _skill_name and _skill_name in _loaded:
+                    return (
+                        f"[load_skill] already_loaded=true skill={_skill_name!r} "
+                        "(reuse the procedure already loaded in this session)."
+                        + _budget_note()
+                    )
+                if _skill_name:
+                    _loaded.add(_skill_name)
             # A skill is a procedure document, not a query result: it needs its
             # own (larger) cap or the stop-conditions section -- the part that says
             # when to stop digging -- is the part that gets cut. See TOOL_RESULT_CHARS.

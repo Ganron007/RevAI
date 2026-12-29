@@ -201,6 +201,11 @@ _GENERIC_MARKERS = (
     "afxwin1.inl", "afxwin2.inl", "afxwin.h", "appcore.cpp", "notepad.cpp",
     "xxtype.cpp", 'version="6.0.0.0"', "ftp://%s:%s@%s",
     "schemas.microsoft.com", "www.w3.org", "whale_update.pdb",
+    "debugcal", "b.symtab", "runtime.h9", "runtime h", "error: h",
+    "go.buildid", "go build id:", "type:.eq.", "$(h9c8u",
+)
+_GO_ASM_JUNK_RE = re.compile(
+    r"(?:H9[A-Z0-9]{1,3}|\\?\?\?\\t=H|\$\(H9|^[A-Za-z_.]+\s+H9?$|^runtime\.)",
 )
 _GENERIC_SOURCE_SUFFIXES = (
     ".inl", ".cpp", ".hpp", ".cxx", ".obj", ".lib",
@@ -300,6 +305,8 @@ def is_generic_rule_string(s: str) -> bool:
     if t.startswith(("api-ms-win-", "ext-ms-win-")):
         return True
     if _API_NAME_RE.match(s.strip()):  # AllocateAndInitializeSid, SleepEx, ...
+        return True
+    if _GO_ASM_JUNK_RE.search(s.strip()):
         return True
     if _is_packed_garbage(s):
         return True
@@ -410,16 +417,54 @@ def collect_verified_decoded_payload(
     return out[:24], overlay_hex_sig
 
 
+_BENIGN_FAMILY_MARKERS = (
+    "gnu coreutils", "coreutils utility", "ls-like filesystem listing",
+    "windows inbox", "microsoft signed", "clean control",
+)
+
+
+def _is_benign_control(
+    verdict_label: str | None,
+    family: str | None = None,
+    case_path: Path | None = None,
+) -> bool:
+    """True when a binary should emit stub rules instead of live detection rules."""
+    low_v = str(verdict_label or "").strip().lower()
+    if any(w in low_v for w in ("benign", "clean", "legitimate")):
+        return True
+    if "malicious" not in low_v:
+        low_f = str(family or "").strip().lower()
+        if any(m in low_f for m in _BENIGN_FAMILY_MARKERS):
+            return True
+        if case_path is not None:
+            for cand in (
+                case_path / "artifact_gen" / "artifact_gen.json",
+                case_path / "artifact_gen.json",
+            ):
+                if cand.is_file():
+                    try:
+                        ag = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(ag, dict) and (
+                            ag.get("not_applicable") is True
+                            or str(ag.get("status") or "").lower() == "not_applicable"
+                        ):
+                            return True
+                    except Exception:
+                        pass
+    return False
+
+
 def build_yara_rule(family: str, sha256: str, strings: list[str],
                     imphash: str | None = None,
                     sample_path: Path | None = None,
                     verdict_label: str | None = None,
                     payload_strings: list[str] | None = None,
-                    overlay_hex: str | None = None) -> str:
+                    overlay_hex: str | None = None,
+                    is_benign_override: bool = False) -> str:
     name = f"CADRE_v2_{slugify(family)}_{sha256[:12]}"
     _prov = revai_provenance()
-    severity = _rule_severity_for_verdict(verdict_label)
-    is_benign = severity == "informational"
+    is_benign = is_benign_override or _is_benign_control(verdict_label, family)
+    severity = "informational" if is_benign else _rule_severity_for_verdict(verdict_label)
     if is_benign:
         chosen: list[str] = []
         degraded = True
@@ -683,11 +728,33 @@ def extract_iocs(sha256: str, sample_path: Path, verdict: dict | None,
 
 
 def build_sigma_rule(family: str, sha256: str, strings: list[str],
-                     verdict_label: str | None = None) -> str:
+                     verdict_label: str | None = None,
+                     *, is_elf: bool = False,
+                     is_benign_override: bool = False) -> str:
     title = f"RevAI v2: {family} activity"
     rule_id = slugify(family) + "_" + sha256[:12]
     _prov = revai_provenance()
-    severity = _rule_severity_for_verdict(verdict_label)
+    is_benign = is_benign_override or _is_benign_control(verdict_label, family)
+    severity = "informational" if is_benign else _rule_severity_for_verdict(verdict_label)
+    if is_benign:
+        return f"""title: "{title} (stub — benign/not applicable)"
+id: {rule_id}
+status: unsupported
+level: informational
+description: "Stub Sigma rule: benign or clean control sample — not a detection rule (sha256 prefix {sha256[:12]})"
+author: RevAI yara_gen_v2
+date: {datetime.now(timezone.utc).strftime("%Y/%m/%d")}
+reference: "commit {_prov['commit']} · engine {_prov['engine']}"
+logsource:
+    category: process_creation
+    product: {"linux" if is_elf else "windows"}
+detection:
+    selection:
+        Image: "__revai_benign_stub_never_match__"
+    condition: selection and not selection
+falsepositives:
+    - Benign stub rule (never fires)
+"""
     _reg_shape = re.compile(r"(?i)^(?:hklm|hkcu|hkcr|hku|hkey_|software\\|system\\currentcontrolset\\)")
     distinctive = [
         s for s in distinctive_strings(strings, limit=24)
@@ -713,7 +780,7 @@ tags:
     - attack.execution
 logsource:
     category: process_creation
-    product: windows
+    product: {"linux" if is_elf else "windows"}
 detection:
     selection:
 {sel_block}
@@ -780,15 +847,26 @@ def main():
     hitl_checkpoint("yara_gen_v2", "pre_emit", {"string_count": len(strings), "family": family})
 
     verdict_label = (verdict or {}).get("verdict")
+    is_elf = False
+    if sample_path.is_file():
+        try:
+            with sample_path.open("rb") as _fh:
+                is_elf = _fh.read(4) == b"\x7fELF"
+        except Exception:
+            is_elf = False
+    benign_ctl = _is_benign_control(verdict_label, family, case_path=case)
     payload_strings, overlay_hex = collect_verified_decoded_payload(case, sample_path)
     rule = build_yara_rule(family, args.sha256, strings,
                            imphash=imphash, sample_path=sample_path,
                            verdict_label=verdict_label,
                            payload_strings=payload_strings if (payload_strings or overlay_hex) else None,
-                           overlay_hex=overlay_hex)
+                           overlay_hex=overlay_hex,
+                           is_benign_override=benign_ctl)
     sigma = build_sigma_rule(family, args.sha256,
                              payload_strings if payload_strings else strings,
-                             verdict_label=verdict_label)
+                             verdict_label=verdict_label,
+                             is_elf=is_elf,
+                             is_benign_override=benign_ctl)
 
     yargen_meta = run_yargen(sample_path, family) if args.yargen else {"skipped": True}
 

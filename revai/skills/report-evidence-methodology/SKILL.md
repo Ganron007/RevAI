@@ -81,6 +81,9 @@ procedure file; source metadata is not queried during analysis.
 - A table or list may be addressed by a row key: `$.path` for an exact JSONPath,
   `field=value` for a named row, and `table: key` for a row of a named table.
   Use whichever the artifact supports, and copy the table path exactly.
+- For Malcat `file_summary` citations, prefer canonical keys matching the
+  section manifest (`type`, not `file_type`; `file_path` / top-level `path`;
+  and `views.analyse_infos.<k>` when citing metadata fields).
 
 
 ## Verdict calibration

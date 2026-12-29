@@ -48,6 +48,13 @@ most** until behaviour says otherwise.
    description of the sample — they are true and useful, they are just not intent.
 3. If no behavioural evidence exists, the verdict is not malicious. It may be
    suspicious; say why.
+   - **Clean signed OS and known coreutils binaries** (e.g., GNU coreutils,
+     Microsoft inbox executables) with zero malicious behavioral findings remain
+     **`benign`** even when unrelated non-fatal tool warnings occur (such as
+     incompatible third-party YARA rules failing to compile). Never escalate a
+     clean binary to `suspicious` solely because of non-fatal warning noise.
+   - The single calibrated verdict-of-record governs **both** Master and Technical
+     reports identically — never publish conflicting labels across the pair.
 4. Cross-check the triage verdict, the deep-dive verdict and the final agentic
    verdict against the same contract. A disagreement between them is a finding,
    not something to average away.

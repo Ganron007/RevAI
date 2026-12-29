@@ -1300,6 +1300,38 @@ def _resolve_json_path(value: Any, expression: str,
                 and rest[1] not in ("carved", "entropy")
                 and (rest[1] == "views" or rest[1] in _MALCAT_VIEW_KEYS)):
             rest = rest[1:]
+        # Canonical alias mapping for common Malcat `file_summary` leaf names
+        # (`file_type` -> `type`, `path` -> `file_path` or top-level `path`,
+        # `metadata.<k>` -> `views.analyse_infos.<k>` / `file_summary.<k>`).
+        if len(rest) >= 2 and rest[0] == "file_summary" and isinstance(value, dict):
+            _mnode = value
+            for _t in tokens[:idx + 1]:
+                _mnode = _mnode.get(_t) if isinstance(_mnode, dict) else None
+            _fs = _mnode.get("file_summary") if isinstance(_mnode, dict) else None
+            if isinstance(_fs, dict):
+                _leaf = rest[1]
+                if _leaf == "file_type" and "file_type" not in _fs and "type" in _fs:
+                    rest = ["file_summary", "type"] + rest[2:]
+                    tokens = tokens[:idx + 1] + rest
+                elif _leaf == "path" and "path" not in _fs:
+                    if "file_path" in _fs:
+                        rest = ["file_summary", "file_path"] + rest[2:]
+                        tokens = tokens[:idx + 1] + rest
+                    elif isinstance(_mnode, dict) and "path" in _mnode:
+                        rest = ["path"] + rest[2:]
+                        tokens = tokens[:idx + 1] + rest
+                elif _leaf == "metadata" and "metadata" not in _fs and len(rest) >= 3:
+                    _views = _mnode.get("views") if isinstance(_mnode, dict) else None
+                    _ai = _views.get("analyse_infos") if isinstance(_views, dict) else None
+                    if isinstance(_ai, dict) and rest[2] in _ai:
+                        rest = ["views", "analyse_infos"] + rest[2:]
+                        tokens = tokens[:idx + 1] + rest
+                    elif rest[2] in _fs:
+                        rest = ["file_summary"] + rest[2:]
+                        tokens = tokens[:idx + 1] + rest
+                    elif isinstance(_mnode, dict) and "metadata" in _mnode:
+                        rest = ["metadata"] + rest[2:]
+                        tokens = tokens[:idx + 1] + rest
         if rest[:1] and rest[0] in _MALCAT_VIEW_KEYS and rest[0] != "carved":
             tokens = tokens[:idx + 1] + ["views"] + rest
         elif rest[:2] in (["views", "decompilations"], ["views", "carved_files"]):

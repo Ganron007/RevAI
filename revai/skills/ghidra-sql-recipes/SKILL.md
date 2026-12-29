@@ -24,17 +24,28 @@ instead, and the prompt carries only the one-line index.
 
 ## Procedure
 
-1. **Enumerate before you query.** Start from the address tables the client
+1. **Prefer Hex-Rays pseudocode over raw disassembly.** Use `ida_decompile`
+   (or query `pseudocode` / `ctree` in `ida_query`) FIRST whenever IDA has
+   functions — reading raw `instructions` disassembly pages burns turns and
+   loses exact numeric constants. Use `ghidra_decompile` when Ghidra has
+   stronger coverage or symbols.
+2. **Route to the stronger engine first.** Check `intake-validation.json` /
+   `source-decisions.json`: prefer IDA when IDA has more functions/named
+   symbols (e.g., Go, Rust, Borland C++ FLIRT), and Ghidra when Ghidra leads.
+   On `ghidrasql v0.0.7`, call edges live in `call_edges` (NOT
+   `callgraph_edges`); on IDA, `string_refs` does not exist — use `xrefs` or
+   `pseudocode`.
+3. **Enumerate before you query.** Start from the address tables the client
    already exposes, not from a hand-written SQL join. `ghidra_query` and
    `ida_query` wrap the bridges; the wrappers exist because the raw SQL schema
    changed between ghidrasql releases and we re-validated our queries each time.
-2. **Prefer the wrapper to raw SQL.** If a wrapper answers the question, use it.
+4. **Prefer the wrapper to raw SQL.** If a wrapper answers the question, use it.
    Raw SQL is for questions the wrapper does not cover, and a raw query is a
    claim about the schema that must be re-checked after every bridge upgrade.
-3. **Spelling tolerance.** A symbol as written by a disassembler is the input.
+5. **Spelling tolerance.** A symbol as written by a disassembler is the input.
    `api_lookup` accepts the spelling a disassembler emits (`__imp_`, `@N`, A/W,
    Nt/Zw). Do what it does: strip decoration before comparing.
-4. **Zero rows is a finding, not a failure.** If a query returns nothing, the
+6. **Zero rows is a finding, not a failure.** If a query returns nothing, the
    honest report is "not found", with the query you ran. Do not substitute
    recollection for an empty result.
 

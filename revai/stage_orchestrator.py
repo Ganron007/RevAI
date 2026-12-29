@@ -1049,11 +1049,25 @@ class StageRunner:
         except Exception as exc:  # pragma: no cover - not deployed
             return {"ok": True, "skipped": True,
                     "reason": f"depth_agent unavailable: {exc}"}
+        def _write_depth_status(payload: dict) -> None:
+            try:
+                _dst = case_dir(self.sha) / "depth-status.json"
+                _dst.parent.mkdir(parents=True, exist_ok=True)
+                _dst.write_text(json.dumps({
+                    **payload,
+                    "sha256": self.sha,
+                    "timestamp": _utc(),
+                }, indent=2, default=str), encoding="utf-8")
+            except Exception:
+                pass
+
         if not depth_requested():
             out = {"ok": True, "skipped": True,
+                   "status": "skipped",
                    "reason": "REVAI_DEPTH is not set",
                    "note": "depth mode is opt-in; set REVAI_DEPTH=1 (or "
                            "REVAI_DEPTH=full for the #26 profile) to enable"}
+            _write_depth_status(out)
             self.events.append({"type": "observe", "tool": "depth_understanding",
                                 "data": out, "ts": _utc()})
             return out
@@ -1063,6 +1077,7 @@ class StageRunner:
         # Pass the PROFILE through, not a flattened "1": REVAI_DEPTH=full must
         # reach depth_agent as "full" or the domain-node substrate never runs.
         env["REVAI_DEPTH"] = depth_profile() or "1"
+        _profile = env["REVAI_DEPTH"]
         try:
             proc = run_process_group(
                 [sys.executable, str(SCRIPTS / "depth_agent.py"), self.sha, "--run"],
@@ -1070,16 +1085,25 @@ class StageRunner:
                 env=env, cwd=str(SCRIPTS),
             )
         except subprocess.TimeoutExpired:
-            return {"ok": True, "skipped": True,
-                    "reason": "depth hit its ceiling; the run is not failed by it"}
+            out = {"ok": True, "skipped": True, "status": "timeout",
+                   "profile": _profile,
+                   "reason": "depth hit its ceiling; the run is not failed by it"}
+            _write_depth_status(out)
+            return out
         except Exception as exc:
-            return {"ok": True, "skipped": True, "reason": str(exc)}
+            out = {"ok": True, "skipped": True, "status": "error",
+                   "profile": _profile, "reason": str(exc)}
+            _write_depth_status(out)
+            return out
         # Depth never gates this pipeline, so a non-zero rc is recorded, not
         # raised: the objective is understanding, and a partial map is a result.
         out = {"ok": proc.returncode == 0, "rc": proc.returncode,
+               "status": "ran" if proc.returncode == 0 else "failed_advisory",
+               "profile": _profile,
                "case_dir": str(case),
                "stdout_tail": (proc.stdout or "")[-600:],
                "stderr_tail": (proc.stderr or "")[-300:]}
+        _write_depth_status(out)
         self.events.append({"type": "observe", "tool": "depth_understanding",
                             "data": out, "ts": _utc()})
         return out

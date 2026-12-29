@@ -1993,8 +1993,15 @@ def yara_scan(sample_path: str, rules_glob: str = YARA_RULES) -> dict:
         "noise_filtered": filtered_noise,
     }
     if compile_errors and cached is None:
-        result["compile_errors"] = compile_errors[:10]
-        result["incomplete"] = True
+        if ok_files > 100:
+            # Non-fatal errors in unrelated third-party rules (e.g., Android
+            # `androguard` rules when scanning PE/ELF) must not mark a clean
+            # scan incomplete or skew downstream verdicts.
+            result["skipped_incompatible_rules"] = len(compile_errors)
+            result["compile_errors_nonfatal"] = compile_errors[:10]
+        else:
+            result["compile_errors"] = compile_errors[:10]
+            result["incomplete"] = True
     return result
 
 

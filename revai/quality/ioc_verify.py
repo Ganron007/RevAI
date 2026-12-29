@@ -483,6 +483,52 @@ cc tv pw su tk ml ga cf gq ws to fm am nu la sh st ws
 """.split())
 
 
+_CODE_SYMBOL_PREFIXES = frozenset({
+    "main", "runtime", "syscall", "context", "sync", "reflect", "crypto",
+    "internal", "os", "io", "net", "fmt", "strings", "bytes", "encoding",
+    "time", "math", "errors", "sort", "path", "filepath", "bufio", "regexp",
+    "unicode", "strconv", "unsafe", "atomic", "http", "json", "binary", "hex",
+    "base64", "tls", "x509", "cipher", "aes", "sha256", "sha512", "md5", "rc4",
+})
+
+
+def _looks_like_code_symbol(raw: str, scan: str = "", start: int = 0, end: int = 0) -> bool:
+    """True for Go/C#/Python/Rust qualified symbols that happen to end in a ccTLD.
+
+    Examples: `context.Co`, `main.ME`, `syscall.Ru`, `runtime.Go`, `fmt.Println`.
+    Defanged tokens (`[.]`) and URL hosts (`http://`/`https://`) are NEVER treated
+    as code symbols.
+    """
+    if "[.]" in raw or "://" in raw:
+        return False
+    if scan:
+        pre = scan[max(0, start - 10):start].lower()
+        if pre.endswith(("http://", "https://", "ftp://", "hxxp://", "hxxps://", "[:]//")):
+            return False
+        post = scan[end:min(len(scan), end + 2)]
+        if post and post[0] in ("(", "{", "[", ":"):
+            return True
+    plain = raw.strip(".")
+    if "." not in plain:
+        return False
+    parts = plain.split(".")
+    last = parts[-1]
+    first = parts[0].lower()
+    # Known Go stdlib/package prefix with a non-URL two-part or CamelCase identifier
+    # (e.g., `context.Co`, `main.ME`, `syscall.Ru`, `main.isSandbox`).
+    if len(parts) == 2 and first in _CODE_SYMBOL_PREFIXES:
+        return True
+    # Mixed-case or ALL-CAPS short identifier right after dot (e.g., `foo.Co`, `bar.ME`)
+    # when the token is not purely lowercase or purely capitalized prose/domain.
+    if len(parts) == 2 and last.isupper() and len(last) <= 3 and parts[0].islower():
+        return True
+    if len(parts) == 2 and len(last) <= 3 and last[0].isupper() and any(c.islower() for c in last):
+        # e.g., `context.Co`, `syscall.Ru` (lowercase pkg + TitleCase 2-3 char symbol)
+        if parts[0].islower():
+            return True
+    return False
+
+
 def _looks_like_domain(value: str) -> bool:
     plain = _plain_claim(value).strip(".")
     if plain.count(".") < 1:
@@ -1032,7 +1078,10 @@ def verify_claimed_iocs(markdown: str, evidence_text: str, *,
                 raw += "}"
             if len(raw) < 4:
                 continue
-            if kind == "domain" and not _looks_like_domain(raw):
+            if kind == "domain" and (
+                not _looks_like_domain(raw)
+                or _looks_like_code_symbol(raw, scan, m.start(), m.end())
+            ):
                 continue
             if kind == "url" and "." not in _plain_claim(raw).split("//", 1)[-1]:
                 continue
