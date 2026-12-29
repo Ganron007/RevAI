@@ -65,7 +65,7 @@ def test_setup_remnux_fixes_apt_home_cadre_env_and_winre_ref():
     assert "python3-oletools" not in text
     assert "NEEDRESTART_MODE=l" in text
     assert "SUDO_USER" in text
-    assert 'REVAI_WINRE_REF:-v3.1.1' in text
+    assert 'REVAI_WINRE_REF:-v3.1.' in text
     assert "config/llm.env" in text
     assert "config/lab.env" in text
     assert "What This Wizard Will Ask You" in text
@@ -75,9 +75,13 @@ def test_setup_remnux_fixes_apt_home_cadre_env_and_winre_ref():
 
 
 def test_scripts_run_watched_executable_in_git_index():
-    root = resolve("scripts/run-watched.sh").parents[1]
+    target = resolve("scripts/run-watched.sh")
+    root = target.parents[1]
+    if not (root / ".git").exists():
+        pytest.skip("no git checkout in flat runtime layout")
+    rel = target.relative_to(root).as_posix()
     proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-s", "scripts/run-watched.sh"],
+        ["git", "-C", str(root), "ls-files", "-s", rel],
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0

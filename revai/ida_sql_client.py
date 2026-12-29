@@ -435,8 +435,8 @@ class IdaSqlClient:
             # dead, kill and restart
             self.close(sid)
 
-        # 2. Kill any other idasql serving a DIFFERENT session
-        self._kill_any_idasql()
+        # 2. Kill only tracked idasql processes bound to this DB path
+        self._kill_tracked(db_path=str(i64))
 
         # 2b. If an .i64 already exists next to the raw binary
         # (created by a previous idasql -w call), use it instead
@@ -500,19 +500,59 @@ class IdaSqlClient:
         }
         return base_url
 
+    def _kill_tracked(self, db_path: str | None = None) -> None:
+        """Stop tracked idasql servers for `db_path` (or all owned when None),
+        then sweep matching `/proc` idasql/idat orphans if `db_path` is given."""
+        for sid, entry in list(self._servers.items()):
+            entry_db = str(entry.get("i64") or "")
+            if db_path is not None and entry_db and Path(entry_db) != Path(db_path):
+                continue
+            self.close(sid)
+        self._kill_any_idasql(db_path=db_path)
+
     @staticmethod
-    def _kill_any_idasql() -> None:
-        """Kill any running idasql/idat processes."""
-        import subprocess
-        # Use -x (exact comm name) so we do not match unrelated processes whose
-        # cmdline contains the substring "idat" (e.g. v2_validate.py).
-        for pat in ("idasql", "idat"):
+    def _kill_any_idasql(db_path: str | None = None) -> None:
+        """Scoped `/proc` cleanup of idasql/idat processes matching `db_path`.
+
+        Never uses global `pkill`: when `db_path` is omitted this is a safe
+        no-op so unrelated concurrent IDA sessions are never terminated.
+        """
+        if not db_path:
+            return
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return
+        self_pid = os.getpid()
+        target_name = Path(db_path).name
+        killed = False
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == self_pid:
+                continue
             try:
-                run_process_group(["pkill", "-9", "-x", pat],
-                                  timeout=10, check=False)
-            except Exception:
-                pass
-        time.sleep(1)
+                comm = (entry / "comm").read_text(errors="replace").strip()
+                if comm not in ("idasql", "idat"):
+                    continue
+                cmdline = (entry / "cmdline").read_text(errors="replace")
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                continue
+            if db_path in cmdline or (target_name and target_name in cmdline):
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                killed = True
+        if killed:
+            time.sleep(0.5)
 
     # ---- write-back (rename / bookmark) + snapshot / rollback ----
 
@@ -549,8 +589,8 @@ class IdaSqlClient:
         snap_path = snap_dir / snap_id
         snap_path.mkdir(parents=True, exist_ok=True)
 
-        # Kill idasql first so we can copy the locked .i64
-        self._kill_any_idasql()
+        # Kill tracked idasql for this DB first so we can copy the locked .i64
+        self._kill_tracked(db_path=str(i64))
         time.sleep(1)
 
         # Copy all sibling files
@@ -648,8 +688,8 @@ class IdaSqlClient:
                 "dry_run": True,
             }
 
-        # Kill any running idasql server first (we need exclusive access)
-        self._kill_any_idasql()
+        # Kill any tracked idasql server for this DB first (exclusive access)
+        self._kill_tracked(db_path=str(i64))
 
         # Execute each statement via idasql -w -q
         # NOTE: each idasql -w invocation opens the DB, runs the
@@ -669,15 +709,12 @@ class IdaSqlClient:
             except subprocess.TimeoutExpired:
                 all_ok = False
                 per_stmt_results.append({"sql": sql, "ok": False, "error": "timeout (300s)"})
-                self._kill_any_idasql()
                 continue
             if result.returncode != 0 or "error" in output.lower():
                 all_ok = False
                 per_stmt_results.append({"sql": sql, "ok": False, "output": output[-500:]})
             else:
                 per_stmt_results.append({"sql": sql, "ok": True})
-            # Kill any lingering idasql/idat before the next statement
-            self._kill_any_idasql()
 
         # Log to audit.jsonl
         audit_path = case_dir(sha) / "audit.jsonl"
@@ -756,8 +793,8 @@ class IdaSqlClient:
         i64 = Path(i64_path)
         i64_dir = i64.parent
 
-        # Kill any running idasql so the file is released
-        self._kill_any_idasql()
+        # Kill any tracked idasql for this DB so the file is released
+        self._kill_tracked(db_path=str(i64))
         time.sleep(1)
 
         # Delete ALL ida companion files (.i64, .id0, .id1, .id2,

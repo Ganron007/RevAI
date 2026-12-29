@@ -651,92 +651,127 @@ class GhidraSqlClient:
         return None
 
     @staticmethod
-    def _kill_pid(pid: int) -> None:
-        """Kill a PID and its process group, clean up Ghidra lock files."""
+    def _proc_descendants(root_pid: int) -> list[int]:
+        """Return descendant PIDs of `root_pid` by walking `/proc` (POSIX)."""
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return []
+        children_map: dict[int, list[int]] = {}
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat_txt = (entry / "stat").read_text(errors="replace")
+                rparen = stat_txt.rfind(")")
+                if rparen == -1:
+                    continue
+                ppid = int(stat_txt[rparen + 2:].split()[1])
+                children_map.setdefault(ppid, []).append(int(entry.name))
+            except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError, IndexError):
+                continue
+        found: list[int] = []
+        stack = list(children_map.get(root_pid, ()))
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur <= 1 or cur == os.getpid():
+                continue
+            seen.add(cur)
+            found.append(cur)
+            stack.extend(children_map.get(cur, ()))
+        return found
+
+    @staticmethod
+    def _unlink_project_locks(gpr: str | Path | None = None, gpr_stem: str | None = None) -> None:
+        """Remove `.lock*` files strictly for the specified Ghidra project."""
+        if gpr is not None:
+            p = Path(gpr)
+            targets = list(p.parent.glob(f"{p.stem}.lock*"))
+        elif gpr_stem:
+            targets = list(GPR_ROOT.rglob(f"{gpr_stem}.lock*"))
+        else:
+            return
+        for lp in targets:
+            try:
+                lp.unlink()
+            except OSError:
+                pass
+
+    @classmethod
+    def _kill_pid(cls, pid: int, gpr: str | Path | None = None) -> None:
+        """Kill a tracked PID, its process group, and `/proc` descendants."""
         import signal
-        import subprocess
+        if pid <= 1 or pid == os.getpid():
+            return
+        descendants = cls._proc_descendants(pid)
         try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
+        for child_pid in descendants:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         try:
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-        # Also pkill the matching analyzeHeadless + java children
-        try:
-            run_process_group(["pkill", "-9", "-P", str(pid)],
-                              timeout=10, check=False)
-        except Exception:
-            pass
-        # Clean up lock files
-        for p in GPR_ROOT.rglob("*.lock*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        if gpr is not None:
+            cls._unlink_project_locks(gpr=gpr)
 
-    @staticmethod
-    def _kill_any_ghidrasql() -> None:
-        """Kill ANY ghidra-related process: ghidrasql wrapper, analyzeHeadless
-        bash launcher, AND the java process that holds the RPC port.
-        Without killing the java, the next ghidrasql fails with
-        BindException("Address already in use") on port 18090.
-        Also cleans up .lock* files (held by orphaned processes).
+    @classmethod
+    def _kill_any_ghidrasql(cls, target_gpr_stem: str | None = None) -> None:
+        """Scoped cleanup of tracked ghidrasql servers (and matching `/proc`
+        orphans strictly for `target_gpr_stem` when provided).
+
+        Never invokes global `pkill` and never deletes lock files belonging to
+        unrelated Ghidra projects.
         """
-        import subprocess
         import signal as _sig
-        # Kill ghidrasql wrappers + analyzeHeadless bash launchers
-        for pat in ("analyzeHeadless", "ghidrasql", "LibGhidraHost"):
-            try:
-                run_process_group(["pkill", "-9", "-f", pat],
-                                  timeout=10, check=False)
-            except Exception:
-                pass
-        # Kill any java process whose command line has both
-        # analyzeHeadless and the ghidra JAR. The pkill -f java
-        # would be too broad.
-        for entry in Path("/proc").iterdir():
+        self_pid = os.getpid()
+        with _SERVER_LOCK:
+            to_drop = [
+                (k, v) for k, v in _SHARED_SERVERS.items()
+                if target_gpr_stem is None or Path(k).stem == target_gpr_stem
+            ]
+            for k, _ in to_drop:
+                _SHARED_SERVERS.pop(k, None)
+        for k, entry in to_drop:
+            proc = entry.get("proc")
+            if proc is not None:
+                cls._kill_pid(proc.pid, gpr=k)
+        if not target_gpr_stem:
+            return
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            cls._unlink_project_locks(gpr_stem=target_gpr_stem)
+            return
+        killed_any = False
+        for entry in proc_root.iterdir():
             if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == self_pid:
                 continue
             try:
                 cmdline = (entry / "cmdline").read_text(errors="replace")
             except (FileNotFoundError, PermissionError, ProcessLookupError):
                 continue
-            if ("analyzeHeadless" in cmdline
-                    and "ghidra" in cmdline.lower()):
-                try:
-                    os.kill(int(entry.name), _sig.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-        time.sleep(2)
-        # Force-kill any remaining ghidra java by walking /proc
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                cmdline = (entry / "cmdline").read_text(errors="replace")
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                continue
-            if ("GhidraClassLoader" in cmdline
-                    and "analyzeHeadless" in cmdline):
-                try:
-                    os.kill(int(entry.name), _sig.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-        time.sleep(1)
-        # Clean up all lock files
-        for p in GPR_ROOT.rglob("*.lock*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-        # Also clean up specific project's locks
-        for p in GPR_ROOT.glob("*.lock*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+            is_ghidra = (
+                "ghidrasql" in cmdline
+                or "LibGhidraHost" in cmdline
+                or ("analyzeHeadless" in cmdline and "ghidra" in cmdline.lower())
+                or ("GhidraClassLoader" in cmdline and "analyzeHeadless" in cmdline)
+            )
+            if is_ghidra and target_gpr_stem in cmdline:
+                cls._kill_pid(pid)
+                killed_any = True
+        if killed_any:
+            time.sleep(1)
+        cls._unlink_project_locks(gpr_stem=target_gpr_stem)
 
     # ---- write-back (rename / bookmark) + snapshot / rollback ----
     #
@@ -943,8 +978,8 @@ class GhidraSqlClient:
         gpr = Path(sess["gpr_path"])
         proj_dir = gpr.parent
         import shutil
-        # Kill any running ghidrasql so the lock file is released
-        self._kill_any_ghidrasql()
+        # Kill only ghidrasql processes serving THIS project so the lock is released
+        self._kill_any_ghidrasql(gpr.stem)
         time.sleep(2)
         # Clean up lock files before restoring
         for p in proj_dir.glob(f"{gpr.stem}.lock*"):

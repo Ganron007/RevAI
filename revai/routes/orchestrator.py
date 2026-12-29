@@ -714,7 +714,7 @@ def api_orch_stop(sha):
         return jsonify({"ok": False, "error": "invalid sha"}), 400
     killed = []
     with _orch_procs_lock:
-        proc = _orch_procs.get(sha)
+        proc = _orch_procs.pop(sha, None)
         if proc and proc.poll() is None:
             try:
                 killed_pg = False
@@ -729,28 +729,9 @@ def api_orch_stop(sha):
                         pass
                 if not killed_pg:
                     proc.kill()
-                    killed.append("flask_child")
+                    killed.append(f"pid:{proc.pid}")
             except Exception as e:
                 return jsonify({"ok": False, "error": str(e)}), 500
-    # Best-effort sweep for any remaining stage / SQL / WinRE descendant
-    # holding the exact sample SHA (e.g. tools launched in their own session).
-    try:
-        self_pid = os.getpid()
-        ps = run_process_group(["pgrep", "-af", sha], capture_output=True, text=True, timeout=5)
-        for line in (ps.stdout or "").splitlines():
-            parts = line.strip().split(None, 1)
-            if not parts or not parts[0].isdigit():
-                continue
-            pid = int(parts[0])
-            if pid == self_pid or pid == 1 or "pgrep" in (parts[1] if len(parts) > 1 else ""):
-                continue
-            try:
-                os.kill(pid, signal.SIGKILL)
-                killed.append(str(pid))
-            except OSError:
-                pass
-    except Exception:
-        pass
     return jsonify({"ok": True, "killed": killed, "sha": sha})
 
 

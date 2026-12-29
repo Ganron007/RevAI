@@ -195,7 +195,7 @@ TOOL_MANIFEST = {
     "olevba": {
         "fn": "olevba_analyze",
         "kwargs": {},
-        "applies_to": ["office", "compound"],
+        "applies_to": ["ole", "ooxml"],
         "timeout": 30,
     },
     # peepdf — PDF structure analyzer
@@ -2052,7 +2052,8 @@ def _decompile_budget() -> dict:
 
 
 def malcat_analyze(sample_path: str, views: list[str] | None = None,
-                   profile: str = "deep", limits: dict | None = None) -> dict:
+                   profile: str = "deep", limits: dict | None = None,
+                   timeout: int | None = None) -> dict:
     """Comprehensive MalCat analysis — uses the full MCP toolset.
 
     Profile = "triage" (fast, signal-only) or "deep" (full).
@@ -2074,8 +2075,20 @@ def malcat_analyze(sample_path: str, views: list[str] | None = None,
     # MCP handshake can race (server prints PERSONAL-use WARNING then
     # closes before initialize). Retry once before failing the stage.
     last: dict | None = None
+    deadline = (time.monotonic() + max(1.0, float(timeout))) if timeout is not None else None
     for attempt in range(1, 3):
-        last = _malcat_analyze_once(sample_path, views=views, profile=profile, limits=limits)
+        rem_timeout: float | None = None
+        if deadline is not None:
+            rem_timeout = deadline - time.monotonic()
+            if rem_timeout <= 0:
+                return _annotate_malcat_entropy(
+                    last or {"error": f"malcat_analyze timed out after {timeout}s"},
+                    sample_path,
+                )
+        last = _malcat_analyze_once(
+            sample_path, views=views, profile=profile, limits=limits,
+            timeout=rem_timeout if rem_timeout is not None else timeout,
+        )
         err = str((last or {}).get("error") or "")
         retryable = (
             err.startswith("malcat_analyze top-level: MCP malcat closed")
@@ -2144,7 +2157,8 @@ def revai_tools_iocs(sample_path: str, timeout: int | None = None) -> dict:
 
 
 def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
-                         profile: str = "deep", limits: dict | None = None) -> dict:
+                         profile: str = "deep", limits: dict | None = None,
+                         timeout: float | None = None) -> dict:
     if profile == "triage":
         if views is None:
             views = list(MALCAT_TRIAGE_VIEWS)
@@ -2179,10 +2193,13 @@ def _malcat_analyze_once(sample_path: str, views: list[str] | None = None,
     else:
         from core.evidence_pack import MCP_MALCAT
         from core.llm_transport import DEFAULT_MCP_SCOPES, McpJsonClient
-    try:
-        total_budget = float(os.environ.get("REVAI_MALCAT_BUDGET_S", "1200") or "1200")
-    except (TypeError, ValueError):
-        total_budget = 1200.0
+    if timeout is not None:
+        total_budget = max(1.0, float(timeout))
+    else:
+        try:
+            total_budget = float(os.environ.get("REVAI_MALCAT_BUDGET_S", "1200") or "1200")
+        except (TypeError, ValueError):
+            total_budget = 1200.0
     try:
         cli = McpJsonClient(
             MCP_MALCAT,
@@ -3522,12 +3539,37 @@ def peepdf_analyze(sample_path: str, timeout: int = 30) -> dict:
         return out
 
 
-def lief_analyze(sample_path: str) -> dict:
+def lief_analyze(sample_path: str, timeout: int | None = 30) -> dict:
     """Rich binary structure analysis using LIEF. Works on PE/ELF/Mach-O.
 
     Returns: sections (name, entropy, size, characteristics), imports, exports,
     overlay, TLS callbacks, Authenticode status, imphash, resources.
     """
+    import threading
+    eff_timeout = max(1.0, float(timeout)) if timeout is not None else None
+    if eff_timeout is None:
+        return _lief_analyze_impl(sample_path)
+    box: dict = {}
+
+    def _run():
+        try:
+            box["out"] = _lief_analyze_impl(sample_path)
+        except Exception as exc:  # noqa: BLE001
+            box["out"] = {"lief_ok": False, "sample": sample_path,
+                          "error": f"lief_analyze failed: {exc}"}
+
+    t = threading.Thread(target=_run, daemon=True, name="revai-lief-analyze")
+    t.start()
+    t.join(timeout=eff_timeout)
+    if t.is_alive():
+        return {"lief_ok": False, "sample": sample_path,
+                "error": f"lief_analyze timed out after {int(eff_timeout)}s"}
+    return box.get("out") or {"lief_ok": False, "sample": sample_path,
+                              "error": "lief_analyze returned no result"}
+
+
+def _lief_analyze_impl(sample_path: str) -> dict:
+    """Unbounded inner implementation wrapped by ``lief_analyze``."""
     import os
     import math
     out: dict = {"lief_ok": False, "sample": sample_path}
@@ -4241,18 +4283,24 @@ def signature_match(func_name: str, imports: list | None = None,
 
 def pdfid_analyze(sample_path: str, timeout: int = 30) -> dict:
     """PDF structure analysis using pdfid (Didier Stevens). Counts suspicious elements."""
-    import os, subprocess
+    import os
+    import shutil
     out: dict = {"pdfid_ok": False, "sample": sample_path}
     if not os.path.isfile(sample_path):
         out["error"] = "file not found"
         return out
-    pdfid_script = "/usr/local/bin/pdfid.py"
-    if not os.path.isfile(pdfid_script):
-        out["error"] = "pdfid.py not found"
+    pdfid_bin = (
+        shutil.which("pdfid")
+        or shutil.which("pdfid.py")
+        or ("/usr/local/bin/pdfid.py" if os.path.isfile("/usr/local/bin/pdfid.py") else None)
+    )
+    if not pdfid_bin:
+        out["error"] = "pdfid not found on PATH or at /usr/local/bin/pdfid.py"
         return out
+    cmd = ["python3", pdfid_bin, sample_path] if pdfid_bin.endswith(".py") else [pdfid_bin, sample_path]
     try:
         r = run_process_group(
-            ["python3", pdfid_script, sample_path],
+            cmd,
             capture_output=True, text=True, timeout=timeout,
         )
         stdout = r.stdout or ""

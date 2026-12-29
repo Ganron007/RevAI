@@ -154,7 +154,9 @@ def test_payload_sql_pass_records_ghidra_corroboration(sql_env, monkeypatch, tmp
     assert len(gh.get("functions") or []) == 2
     assert gh["functions"][0] == {"addr": "4198652", "name": "thunk_FUN_0040110e"}
     assert len(fake_g.queries) == 1
-    assert history[-1]["result"]["ghidra_function_count"] == 428
+    sql_entries = [h for h in history if h.get("tool") == "payload_sql"]
+    assert len(sql_entries) == 1
+    assert sql_entries[0]["result"]["ghidra_function_count"] == 428
 
 
 def test_ghidra_payload_sql_failure_is_recorded_never_raised(sql_env, monkeypatch, tmp_path):

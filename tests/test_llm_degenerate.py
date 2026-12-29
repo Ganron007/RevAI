@@ -142,9 +142,23 @@ def test_llm_judge_reasoning_override(monkeypatch):
     monkeypatch.setenv("REVAI_LLM_API_URL", "http://localhost/v1/chat/completions")
     monkeypatch.setenv("REVAI_LLM_MODEL", "step-5-preview")
     monkeypatch.setenv("REVAI_LLM_REASONING", "high")
+    monkeypatch.setenv("REVAI_LLM_STREAM", "0")
 
+    # Generic OpenAI-compatible endpoints omit non-standard `thinking` objects
+    # (which trigger HTTP 400 on OpenAI/vLLM/LM Studio/Ollama).
     _v2.llm_judge("probe", reasoning="disabled")
-    assert calls[0]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in calls[0]
+    assert "reasoning_effort" not in calls[0]
+
+    # DeepRelay maps disabled -> reasoning_effort="none".
+    monkeypatch.setenv("REVAI_LLM_API_URL", "https://api.deeprelay.ai/v1/chat/completions")
+    _v2.llm_judge("probe", reasoning="disabled")
+    assert calls[1]["reasoning_effort"] == "none"
+
+    # Agnes maps disabled -> chat_template_kwargs.enable_thinking=False.
+    monkeypatch.setenv("REVAI_LLM_API_URL", "https://apihub.agnes-ai.com/v1/chat/completions")
+    _v2.llm_judge("probe", reasoning="disabled")
+    assert calls[2]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 def test_json_with_empty_report_body_is_not_usable():
@@ -241,10 +255,12 @@ def test_timeout_skips_ladder_to_no_thinking(monkeypatch):
     assert len(calls) == 3, (
         f"expected hang + one same-effort retry + no-thinking, got "
         f"{len(calls)} calls")
-    assert calls[1].get("thinking") == {"type": "enabled"}, (
+    assert calls[0].get("reasoning_effort") == "high"
+    assert calls[1].get("reasoning_effort") == calls[0].get("reasoning_effort"), (
         "the second attempt must stay at the same reasoning effort")
-    assert calls[1].get("reasoning_effort") == calls[0].get("reasoning_effort")
-    assert calls[2].get("thinking") == {"type": "disabled"}
+    assert "thinking" not in calls[1]
+    assert "thinking" not in calls[2]
+    assert "reasoning_effort" not in calls[2]
     efforts = [c.get("reasoning_effort") for c in calls]
     assert "medium" not in efforts and "low" not in efforts, (
         f"the step-down ladder was walked: {efforts}")

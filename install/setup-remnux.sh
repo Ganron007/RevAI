@@ -281,6 +281,8 @@ _configure_winre_link() {
       else
         warn "C:\\WinRE\\.clean_snapshot missing — finish setup-flarevm.ps1 and take a clean GOLD snapshot"
       fi
+      # Flare keeps its own route, DNS, FakeNet, and peer access;
+      # REMnux does not act as its gateway or modify the guest-facing firewall.
       if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
         local _cap_err=""
         if _cap_err="$("$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" 2>&1)"; then
@@ -297,6 +299,8 @@ _configure_winre_link() {
       break
     elif grep -q 'NO_WINRE' <<<"$_probe_out"; then
       ok "Order B detected: FlareVM is reachable, but C:\\WinRE is not provisioned yet"
+      # Flare keeps its own route, DNS, FakeNet, and peer access;
+      # REMnux does not act as its gateway or modify the guest-facing firewall.
       if [[ -x "$REPO_ROOT/install/setup-winre-capture.sh" ]]; then
         local _cap_err=""
         if _cap_err="$("$REPO_ROOT/install/setup-winre-capture.sh" --guest-ip "$FLARE_HOST" 2>&1)"; then

@@ -210,12 +210,35 @@ def sha256_file(path: str) -> str:
 
 
 def cleanup_sample(sha: str) -> None:
-    # Kill local Ghidra SQL servers if cleanup scripts exist; never fail.
+    # Kill local Ghidra SQL servers scoped to this sample SHA; never fail.
     cleanup_ghidra = SCRIPTS / "cleanup_ghidra.sh"
     if cleanup_ghidra.is_file():
         run_process_group(["bash", str(cleanup_ghidra)], timeout=60, check=False)
-    else:
-        run_process_group(["pkill", "-9", "-f", "ghidrasql"], timeout=30, check=False)
+        return
+    proc_root = Path("/proc")
+    if not proc_root.is_dir() or not sha:
+        return
+    self_pid = os.getpid()
+    import signal as _sig
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_text(errors="replace")
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+        if "ghidrasql" in cmdline and sha in cmdline:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, _sig.SIGKILL)
+                else:
+                    os.kill(pid, _sig.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
     # IDA is local on Remnux via /opt/ida; idasql processes are single-tenant
     # and are managed by ida_sql_client.py. We do NOT SSH to a Windows IDA host.
 

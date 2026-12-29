@@ -1523,6 +1523,8 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
     last_aborted: dict | None = None
     last_empty: dict | None = None
     for attempt in range(1, max_retries + 1):
+        for _rk in ("reasoning_effort", "thinking", "chat_template_kwargs"):
+            body.pop(_rk, None)
         body.update(_build_reasoning_body(current_reasoning, api_url))
         # Stay inside the client-side budget before every attempt: this is what
         # keeps parallel stages (section map-reduce, function recovery) from
@@ -1983,6 +1985,8 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
             f"{fallback_label} (window {fallback_window_s}s)",
             flush=True,
         )
+        for _rk in ("reasoning_effort", "thinking", "chat_template_kwargs"):
+            body.pop(_rk, None)
         body.update(_build_reasoning_body(fallback_reasoning, api_url))
         try:
             req = urllib.request.Request(

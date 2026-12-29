@@ -19,7 +19,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -40,6 +40,7 @@ class _FlakyHandler(BaseHTTPRequestHandler):
     """
 
     fail_first = 0
+    stop_event = threading.Event()
     lock = threading.Lock()
 
     def do_POST(self):  # noqa: N802
@@ -54,8 +55,8 @@ class _FlakyHandler(BaseHTTPRequestHandler):
             else:
                 hang = False
         if hang:
-            # accept the connection and never answer
-            threading.Event().wait(30)
+            # accept the connection and never answer (unblocked promptly on shutdown)
+            _FlakyHandler.stop_event.wait(30)
             return
         body = (b'{"choices":[{"finish_reason":"stop","message":'
                 b'{"content":"{\\"ok\\": true}"}}]}')
@@ -70,9 +71,16 @@ class _FlakyHandler(BaseHTTPRequestHandler):
 
 
 def _serve():
-    srv = HTTPServer(("127.0.0.1", 0), _FlakyHandler)
+    _FlakyHandler.stop_event = threading.Event()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def _stop(srv):
+    _FlakyHandler.stop_event.set()
+    srv.shutdown()
+    srv.server_close()
 
 
 def _point_client_at(srv, monkeypatch, timeout_s="1"):
@@ -95,9 +103,9 @@ def test_one_timeout_is_retried_at_the_same_effort(monkeypatch):
     _point_client_at(srv, monkeypatch)
     try:
         data = v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=3,
-                                reasoning="disabled")
+                                reasoning="disabled", timeout_s=1)
     finally:
-        srv.shutdown()
+        _stop(srv)
     assert v2_lib._llm_response_has_usable_content(data), data
     assert _FlakyHandler.fail_first == 0, "the hanging request was not retried"
 
@@ -112,11 +120,11 @@ def test_a_genuinely_stuck_call_still_terminates(monkeypatch):
     raised = False
     try:
         v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=3,
-                         reasoning="disabled")
+                         reasoning="disabled", timeout_s=1)
     except Exception:
         raised = True
     finally:
-        srv.shutdown()
+        _stop(srv)
     assert raised, "a permanently stuck endpoint must not return data"
 
 
@@ -129,9 +137,9 @@ def test_a_healthy_call_is_not_retried(monkeypatch):
     _point_client_at(srv, monkeypatch)
     try:
         data = v2_lib.llm_judge("Return only {\"ok\": true}", max_retries=3,
-                                reasoning="disabled")
+                                reasoning="disabled", timeout_s=1)
     finally:
-        srv.shutdown()
+        _stop(srv)
     assert v2_lib._llm_response_has_usable_content(data)
     # the retry must not have been consumed: no hangs were staged
     assert _FlakyHandler.fail_first == 0
