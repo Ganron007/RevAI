@@ -6,6 +6,9 @@ from __future__ import annotations
 from typing import Any
 
 
+from .addr import addr_key
+
+
 class CallGraph:
     """Lightweight in-memory call graph built from Ghidra SQL tables."""
 
@@ -24,7 +27,7 @@ class CallGraph:
 
     @staticmethod
     def _addr_key(addr: Any) -> str:
-        return str(int(addr)) if addr is not None else ""
+        return addr_key(addr)
 
     def _build(self, call_edges: list[dict]) -> None:
         for e in call_edges:

@@ -7,6 +7,7 @@ import os
 import sys
 from typing import Any
 
+from .addr import addr_key, parse_addr
 from .normalizer import Normalizer
 
 
@@ -34,7 +35,7 @@ CONTEXT_QUERY_TIMEOUT_S = _context_query_timeout()
 
 
 def _addr_key(addr: Any) -> str:
-    return str(int(addr)) if addr is not None else ""
+    return addr_key(addr)
 
 
 class ContextBuilder:
@@ -108,13 +109,9 @@ class ContextBuilder:
     def _ida_pseudocode(self, addr: str) -> str | None:
         if not self.ida_session_id:
             return None
-        try:
-            addr_int = int(addr)
-        except (TypeError, ValueError):
-            try:
-                addr_int = int(str(addr), 16)
-            except (TypeError, ValueError):
-                return None
+        addr_int = parse_addr(addr)
+        if addr_int is None:
+            return None
         sql = f"SELECT text FROM pseudocode WHERE func_addr = {addr_int} LIMIT 1"
         try:
             if self.ida_client is not None and hasattr(self.ida_client, "query"):
@@ -164,9 +161,9 @@ class ContextBuilder:
         `IN (...)` list (fast, that table is not). The range join forced a scan
         of the un-indexed side of both tables.
         """
-        if size <= 0:
+        start = parse_addr(addr)
+        if size <= 0 or start is None:
             return []
-        start = int(addr)
         end = start + size
         targets = self._query(
             f"""
@@ -199,9 +196,9 @@ class ContextBuilder:
                 if isinstance(r, dict) and r.get("content")][:10]
 
     def _data_xrefs(self, addr: str, size: int) -> list[dict]:
-        if size <= 0:
+        start = parse_addr(addr)
+        if size <= 0 or start is None:
             return []
-        start = int(addr)
         end = start + size
         rows = self._query(
             f"""
@@ -242,11 +239,14 @@ class ContextBuilder:
         return rows[: self.max_context_funcs]
 
     def _neighbors(self, addr: str) -> list[dict]:
+        addr_int = parse_addr(addr)
+        if addr_int is None:
+            return []
         rows = self._query(
             f"""
             SELECT addr AS address, name, size FROM funcs
-            WHERE addr >= '{int(addr) - 0x2000}' AND addr <= '{int(addr) + 0x2000}'
-            ORDER BY ABS(CAST(addr AS INTEGER) - {int(addr)}) ASC
+            WHERE addr >= '{addr_int - 0x2000}' AND addr <= '{addr_int + 0x2000}'
+            ORDER BY ABS(CAST(addr AS INTEGER) - {addr_int}) ASC
             LIMIT 7
             """,
             max_rows=7,

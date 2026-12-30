@@ -121,6 +121,9 @@ def _reason_from_stderr(stderr: str | None) -> str:
     return _clip(lines[-1], 400)
 
 
+from .addr import addr_key
+
+
 class DeobfuscatorPass:
     """Lightweight per-function obfuscation triage."""
 
@@ -132,10 +135,9 @@ class DeobfuscatorPass:
             # cff_detect writes `entry=0x...`; older callers used `function_entry`.
             entry = cand.get("function_entry") or cand.get("entry") or ""
             if entry:
-                try:
-                    self.cff_addrs.add(str(int(entry, 0)))
-                except ValueError:
-                    pass
+                ak = addr_key(entry)
+                if ak.isdigit():
+                    self.cff_addrs.add(ak)
 
     @classmethod
     def _load_cff_candidates(cls) -> list[dict]:
@@ -154,7 +156,7 @@ class DeobfuscatorPass:
         return out
 
     def analyze(self, func: dict, pseudocode: str | None) -> dict:
-        addr = str(int(func["address"])) if func.get("address") is not None else ""
+        addr = addr_key(func.get("address"))
         flags: dict[str, Any] = {
             "is_cff_dispatcher": addr in self.cff_addrs,
             "bogus_flow_score": self._bogus_flow_score(pseudocode or ""),

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 __version__ = "3.1.2"
 
+from .addr import addr_key, parse_addr
 from .call_graph import CallGraph, build_bottom_up_order
 from .context_builder import ContextBuilder
 from .deobfuscator import DeobfuscatorPass
@@ -26,6 +27,8 @@ from .signatures import SignatureDB
 from .synthesizer import Synthesizer
 
 __all__ = [
+    "addr_key",
+    "parse_addr",
     "CallGraph",
     "build_bottom_up_order",
     "ContextBuilder",

@@ -577,10 +577,23 @@ def _run_one_section(section_name: str, sha: str, tools_results: dict,
             uncited_report_claims(result["markdown"])
         )
         try:
-            from report_manifest import extract_manifest_locators, find_out_of_manifest_locators
+            from report_manifest import (
+                extract_manifest_locators,
+                find_out_of_manifest_locators,
+                repair_and_find_invalid_fr_jsonpaths,
+            )
+            if sha:
+                _fixed_md, _fr_rep, _fr_bad = repair_and_find_invalid_fr_jsonpaths(
+                    result["markdown"], case_dir(sha)
+                )
+                result["markdown"] = _fixed_md
+                if _fr_rep:
+                    result["repaired_fr_jsonpaths"] = _fr_rep
+            else:
+                _fr_bad = []
             _sec_manifest = build_section_row_manifest(sha, section_name) if sha else ""
             _allowed = extract_manifest_locators(_sec_manifest)
-            _bad_locs = find_out_of_manifest_locators(result["markdown"], _allowed)
+            _bad_locs = sorted(set(find_out_of_manifest_locators(result["markdown"], _allowed)) | set(_fr_bad))
             if _bad_locs:
                 result["out_of_manifest_locators"] = _bad_locs
                 if not retry_instruction:
@@ -590,9 +603,11 @@ def _run_one_section(section_name: str, sha: str, tools_results: dict,
                         pass1_results=pass1_results,
                         pass_num=pass_num,
                         retry_instruction=(
-                            "out-of-manifest row_or_rule locator(s) rejected: "
+                            "invalid or out-of-manifest row_or_rule locator(s) rejected: "
                             + ", ".join(_bad_locs[:8])
-                            + ". Cite ONLY verbatim row_or_rule IDs from the manifest above."
+                            + ". Cite ONLY verbatim existing JSONPaths/row_or_rule IDs from the manifest above "
+                            "(for function_recovery.json synthesis fields use $.synthesis.unified_names / "
+                            "$.synthesis.conflict_count)."
                         ),
                     )
                     if _rep.get("llm_ok") and not _rep.get("out_of_manifest_locators"):
@@ -1102,10 +1117,23 @@ def _generate_technical_section(
         result["uncited_claim_count"] = len(
             uncited_report_claims(result["markdown"]))
         try:
-            from report_manifest import extract_manifest_locators, find_out_of_manifest_locators
+            from report_manifest import (
+                extract_manifest_locators,
+                find_out_of_manifest_locators,
+                repair_and_find_invalid_fr_jsonpaths,
+            )
+            if sha:
+                _fixed_md, _fr_rep, _fr_bad = repair_and_find_invalid_fr_jsonpaths(
+                    result["markdown"], case_dir(sha)
+                )
+                result["markdown"] = _fixed_md
+                if _fr_rep:
+                    result["repaired_fr_jsonpaths"] = _fr_rep
+            else:
+                _fr_bad = []
             _sec_manifest = build_section_row_manifest(sha, name) if sha else ""
             _allowed = extract_manifest_locators(_sec_manifest)
-            _bad_locs = find_out_of_manifest_locators(result["markdown"], _allowed)
+            _bad_locs = sorted(set(find_out_of_manifest_locators(result["markdown"], _allowed)) | set(_fr_bad))
             if _bad_locs:
                 result["out_of_manifest_locators"] = _bad_locs
                 if not failure_reason:
@@ -1117,8 +1145,10 @@ def _generate_technical_section(
                         source_evidence=source_evidence,
                         locked_verdict=locked_verdict,
                         failure_reason=(
-                            "out-of-manifest row_or_rule locator(s) rejected: "
+                            "invalid or out-of-manifest row_or_rule locator(s) rejected: "
                             + ", ".join(_bad_locs[:8])
+                            + " (for function_recovery.json synthesis fields use "
+                            "$.synthesis.unified_names / $.synthesis.conflict_count)."
                         ),
                     )
                     if _rep.get("llm_ok") and not _rep.get("out_of_manifest_locators"):

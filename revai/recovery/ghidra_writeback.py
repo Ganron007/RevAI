@@ -13,8 +13,11 @@ from pathlib import Path
 from typing import Any
 
 
+from .addr import addr_key
+
+
 def _addr_key(addr: Any) -> str:
-    return str(int(addr)) if addr is not None else ""
+    return addr_key(addr)
 
 
 def _write_symbol_sidecar(sha256: str, records: list[dict]) -> Path | None:

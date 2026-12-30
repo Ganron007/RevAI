@@ -5,7 +5,9 @@ citation-contract validators (D2) for technical and master reports.
 """
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 from v2_lib import (
     SECTION_ROW_SOURCES,
@@ -70,6 +72,99 @@ def verified_decodings_manifest_entries(verified_doc: dict | None) -> list[dict]
     return entries
 
 
+_ARTIFACT_JSONPATH_CITE_RE = re.compile(
+    r"(query_or_table\s*:\s*`?function_recovery\.json`?\s*,\s*row_or_rule\s*:\s*`?)(\$\.[A-Za-z0-9_.\[\]]+)(`?)",
+    re.IGNORECASE,
+)
+
+
+def _walk_dot_path(doc: object, path_expr: str) -> tuple[bool, object]:
+    """Traverse a simple `$.a.b[0].c` JSONPath against `doc`."""
+    cur = doc
+    expr = path_expr.strip()
+    if expr.startswith("$."):
+        expr = expr[2:]
+    elif expr.startswith("$"):
+        expr = expr[1:]
+    for seg in expr.split("."):
+        if not seg:
+            continue
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*)((?:\[\d+\])*)", seg)
+        if not m:
+            return False, None
+        key, idxs = m.group(1), m.group(2)
+        if not isinstance(cur, dict) or key not in cur:
+            return False, None
+        cur = cur[key]
+        if idxs:
+            for im in re.finditer(r"\[(\d+)\]", idxs):
+                idx = int(im.group(1))
+                if not isinstance(cur, list) or idx >= len(cur):
+                    return False, None
+                cur = cur[idx]
+    return True, cur
+
+
+def _suggest_fr_replacement(doc: dict, bad_path: str) -> str | None:
+    """Suggest a canonical existing JSONPath inside `function_recovery.json`."""
+    if bad_path in ("$.conflicts", "$.conflict_count"):
+        if _walk_dot_path(doc, "$.synthesis.conflict_count")[0]:
+            return "$.synthesis.conflict_count"
+    if bad_path == "$.unified_names":
+        if _walk_dot_path(doc, "$.synthesis.unified_names")[0]:
+            return "$.synthesis.unified_names"
+    # Detect a truncated leaf key (e.g. `func_coun` -> `func_count`) only when
+    # there is a UNIQUE sibling key in the parent dict with that exact prefix.
+    parent_expr, _, leaf = bad_path.rpartition(".")
+    if parent_expr and leaf and len(leaf) >= 4:
+        ok, parent = _walk_dot_path(doc, parent_expr)
+        if ok and isinstance(parent, dict):
+            matches = [k for k in parent.keys() if isinstance(k, str) and k.startswith(leaf) and k != leaf]
+            if len(matches) == 1:
+                return f"{parent_expr}.{matches[0]}"
+    return None
+
+
+def repair_and_find_invalid_fr_jsonpaths(
+    markdown: str,
+    case_root: Path | None,
+) -> tuple[str, list[str], list[str]]:
+    """Repair known/uniquely-truncated `function_recovery.json` JSONPaths and
+    return `(updated_markdown, repaired_notes, still_invalid_paths)`."""
+    if not markdown or case_root is None:
+        return markdown, [], []
+    fr_path = Path(case_root) / "function_recovery.json"
+    if not fr_path.is_file():
+        return markdown, [], []
+    try:
+        doc = json.loads(fr_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return markdown, [], []
+    if not isinstance(doc, dict):
+        return markdown, [], []
+
+    repaired: list[str] = []
+    invalid: list[str] = []
+    seen_invalid: set[str] = set()
+
+    def _sub(match: re.Match[str]) -> str:
+        prefix, expr, suffix = match.group(1), match.group(2), match.group(3)
+        ok, _ = _walk_dot_path(doc, expr)
+        if ok:
+            return match.group(0)
+        fixed = _suggest_fr_replacement(doc, expr)
+        if fixed:
+            repaired.append(f"{expr} -> {fixed}")
+            return f"{prefix}{fixed}{suffix}"
+        if expr not in seen_invalid:
+            seen_invalid.add(expr)
+            invalid.append(expr)
+        return match.group(0)
+
+    updated = _ARTIFACT_JSONPATH_CITE_RE.sub(_sub, markdown)
+    return updated, repaired, sorted(invalid)
+
+
 __all__ = [
     "SECTION_ROW_SOURCES",
     "UPX_SECTION_ROW_SOURCES",
@@ -81,5 +176,6 @@ __all__ = [
     "CLOSED_CITATION_RULE",
     "extract_manifest_locators",
     "find_out_of_manifest_locators",
+    "repair_and_find_invalid_fr_jsonpaths",
     "verified_decodings_manifest_entries",
 ]

@@ -162,3 +162,67 @@ def test_agentic_langgraph_flat_synthesis_includes_unpacked_context() -> None:
     lg_src = source("revai/agentic_langgraph.py")
     assert "_flat_unpack_ctx = _unpacked_image_context(findings)" in lg_src
     assert lg_src.count("_flat_unpack_ctx") >= 3
+
+
+def test_pass2e_recovery_hex_addr_sweep() -> None:
+    from recovery.addr import addr_key, parse_addr
+    from recovery.call_graph import CallGraph
+    from recovery.context_builder import ContextBuilder
+    from recovery.deobfuscator import DeobfuscatorPass
+    from recovery.ghidra_writeback import _addr_key as wb_addr_key
+
+    for raw, want in (
+        ("0x4bce40", 0x4BCE40),
+        ("0X4BCE40", 0x4BCE40),
+        ("4968000", 4968000),
+        (4968000, 4968000),
+    ):
+        assert parse_addr(raw) == want
+        assert addr_key(raw) == str(want)
+        assert CallGraph._addr_key(raw) == str(want)
+        assert wb_addr_key(raw) == str(want)
+
+    assert parse_addr(None) is None
+    assert addr_key(None) == ""
+
+    # DeobfuscatorPass.analyze must never raise ValueError on hex strings.
+    deob = DeobfuscatorPass("/nonexistent/sample.exe")
+    deob.cff_addrs = {addr_key("0x4bce40")}
+    flags = deob.analyze({"address": "0x4bce40", "name": "main.foo"}, "")
+    assert flags["is_cff_dispatcher"] is True
+
+    # ContextBuilder._neighbors / _string_refs accept hex string addresses safely.
+    class _EmptyGhidra:
+        def ghidra_query(self, *args, **kwargs):
+            return {"rows": []}
+
+    cb = ContextBuilder(_EmptyGhidra(), "ghidra-test")
+    assert cb._neighbors("0x4bce40") == []
+    assert cb._string_refs("0x4bce40", 64) == []
+
+
+def test_pass2e_repair_and_find_invalid_fr_jsonpaths(tmp_path: Path) -> None:
+    import report_manifest as rm
+
+    (tmp_path / "function_recovery.json").write_text(json.dumps({
+        "deobfuscation": {"angr_fallback": {"func_count": 33, "result": "recovered"}},
+        "synthesis": {"unified_names": {"foo": ["1"]}, "conflict_count": 0},
+        "function_results": [],
+    }), encoding="utf-8")
+
+    md = (
+        "- Recovered (source: deep_dive_agentic, query_or_table: function_recovery.json, "
+        "row_or_rule: $.deobfuscation.angr_fallback.func_coun)\n"
+        "- Conflicts (source: deep_dive_agentic, query_or_table: function_recovery.json, "
+        "row_or_rule: $.conflicts)\n"
+        "- Unified (source: deep_dive_agentic, query_or_table: function_recovery.json, "
+        "row_or_rule: $.unified_names)\n"
+        "- Bogus (source: deep_dive_agentic, query_or_table: function_recovery.json, "
+        "row_or_rule: $.does_not_exist)\n"
+    )
+    fixed, repaired, invalid = rm.repair_and_find_invalid_fr_jsonpaths(md, tmp_path)
+    assert "$.deobfuscation.angr_fallback.func_count" in fixed
+    assert "$.synthesis.conflict_count" in fixed
+    assert "$.synthesis.unified_names" in fixed
+    assert len(repaired) == 3
+    assert invalid == ["$.does_not_exist"]

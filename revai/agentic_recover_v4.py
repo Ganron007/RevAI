@@ -52,6 +52,7 @@ from recovery import (  # noqa: E402
     Normalizer,
     SignatureDB,
     Synthesizer,
+    addr_key as _shared_addr_key,
 )
 
 
@@ -128,23 +129,7 @@ def _render_value(val: Any) -> str:
 
 
 def _addr_key(addr: Any) -> str:
-    if addr is None:
-        return ""
-    if isinstance(addr, str):
-        s = addr.strip()
-        if not s:
-            return ""
-        try:
-            return str(int(s, 0))
-        except ValueError:
-            try:
-                return str(int(s, 16))
-            except ValueError:
-                return s
-    try:
-        return str(int(addr))
-    except (TypeError, ValueError):
-        return str(addr)
+    return _shared_addr_key(addr)
 
 
 # High-value import APIs: breakpoints on high-value Windows API calls that
