@@ -76,7 +76,7 @@ def test_run_depth_never_gates_the_pipeline():
     src = source("revai/stage_orchestrator.py")
     i = src.find("def run_depth")
     assert i > 0
-    body = src[i:i + 2600]
+    body = src[i:i + 3200]
     # every failure path returns a dict; none raises
     assert "return {\"ok\": True, \"skipped\": True" in body, (
         "a depth failure must degrade to a recorded skip, not an exception")

@@ -57,7 +57,7 @@ def _settings_public(cfg: dict) -> dict:
     """
     out = {k: cfg.get(k, DEFAULT_CONFIG.get(k, "")) for k in LLM_SETTINGS_KEYS}
     out["product_mode"] = cfg.get("product_mode") or DEFAULT_CONFIG["product_mode"]
-    out["run_config"] = cfg.get("run_config") or {}
+    out["run_config"] = {**DEFAULT_RUN_CONFIG, **(cfg.get("run_config") or {})}
     key = out.get("llm_api_key") or ""
     out["llm_api_key"] = ""
     out["llm_api_key_set"] = bool(key and key != "***")
@@ -105,7 +105,7 @@ _RUN_CONFIG_KEYS = (
     # Both were CLI-only: read by the pipeline but absent from every persisted
     # key list, so an operator could only set them by exporting a variable by
     # hand. CLI/UI parity is a must, so they join run_config with the rest.
-    "ti_enrich", "depth_ceiling_seconds",
+    "ti_enrich", "depth", "depth_ceiling_seconds",
     # #26: the depth PROFILE. "d0" is the vocabulary loop over the pipeline's
     # own evidence; "full" is the domain-node substrate with the raised
     # ceiling and the forced emulation/unpack/solver. A string, not a boolean,
@@ -157,7 +157,7 @@ def api_settings_post():
         if key in data:
             cfg[key] = data[key]
     if isinstance(data.get("run_config"), dict):
-        rc = {}
+        rc = dict(DEFAULT_RUN_CONFIG)
         for key in _RUN_CONFIG_KEYS:
             if key in data["run_config"]:
                 rc[key] = data["run_config"][key]

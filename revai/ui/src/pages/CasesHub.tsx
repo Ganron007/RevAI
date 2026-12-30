@@ -29,6 +29,7 @@ import {
 const col = createColumnHelper<Sample & { orch_running?: boolean }>()
 
 type VerdictFilter = '' | 'malicious' | 'suspicious' | 'benign' | 'unknown'
+type StatusFilter = '' | 'running' | 'complete' | 'failed' | 'staged'
 
 function ageOf(iso?: string | null): string {
   if (!iso) return '—'
@@ -48,6 +49,7 @@ export default function CasesHub() {
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState('')
   const [verdict, setVerdict] = useState<VerdictFilter>('')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('')
   const [sorting, setSorting] = useState<SortingState>([{ id: 'staged_at', desc: true }])
   const [selIdx, setSelIdx] = useState(-1)
 
@@ -76,12 +78,18 @@ export default function CasesHub() {
     if (verdict) {
       list = list.filter((r) => (r.verdict || 'unknown').toLowerCase().includes(verdict))
     }
+    if (statusFilter) {
+      list = list.filter((r) => {
+        const st = r.orch_running ? 'running' : (r.run_status || 'staged')
+        return st === statusFilter
+      })
+    }
     return list
-  }, [rows, verdict])
+  }, [rows, verdict, statusFilter])
 
   const runningCount = rows.filter((r) => r.orch_running).length
   const maliciousCount = rows.filter((r) => (r.verdict || '').toLowerCase().includes('malicious')).length
-  const hitlCount = 0 // HITL badge per case; hub keeps scope to queue health
+  const hitlCount = rows.reduce((acc, r) => acc + Number(r.hitl_pending || 0), 0)
 
   const columns = useMemo(
     () => [
@@ -192,6 +200,17 @@ export default function CasesHub() {
             ['suspicious', 'Suspicious'],
             ['benign', 'Benign'],
             ['unknown', 'Unknown'],
+          ]}
+        />
+        <Seg<StatusFilter>
+          value={statusFilter}
+          onChange={setStatusFilter}
+          options={[
+            ['', 'Any status'],
+            ['running', 'Running'],
+            ['complete', 'Complete'],
+            ['failed', 'Failed'],
+            ['staged', 'Staged'],
           ]}
         />
         <Input

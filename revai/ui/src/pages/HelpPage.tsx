@@ -32,7 +32,10 @@ export default function HelpPage() {
   return (
     <div className="app-main" style={{ overflowY: 'auto' }}>
       <div style={{ maxWidth: 860, margin: '0 auto' }}>
-        <PageHeader title="Help & pipeline guide" subtitle="how the console and the analysis pipeline work" />
+        <PageHeader
+          title="Help & pipeline guide"
+          subtitle={`how the console and the analysis pipeline work${pmap?.version ? ` · v${pmap.version}` : ''}`}
+        />
 
         <Section id="start" title="Getting started">
           <p>

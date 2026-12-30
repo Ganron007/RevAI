@@ -166,7 +166,7 @@ export default function HitlReview() {
                               {f.disposition}
                             </Badge>
                           </td>
-                          <td>{f.summary}</td>
+                          <td style={{ maxWidth: 420, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{f.summary}</td>
                         </tr>
                       ))}
                     </tbody>

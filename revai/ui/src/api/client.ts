@@ -109,10 +109,12 @@ export async function getTask(taskId: string) {
   }>
 }
 
-export async function orchStart(sha: string) {
+export async function orchStart(sha: string, runConfig?: Record<string, unknown>) {
+  const payload: Record<string, unknown> = { sha }
+  if (runConfig && Object.keys(runConfig).length) payload.run_config = runConfig
   const data = await raw('/api/orch/start', {
     method: 'POST',
-    body: JSON.stringify({ sha }),
+    body: JSON.stringify(payload),
   })
   return data as { ok: boolean; task_id?: string; error?: string }
 }

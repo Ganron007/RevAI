@@ -205,7 +205,7 @@ def test_behavioural_attach_is_a_noop_when_disabled_and_no_artifact(
         monkeypatch, tmp_path):
     import behavioural_model as BM
     import v2_lib
-    monkeypatch.delenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", raising=False)
+    monkeypatch.setenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", "0")
     monkeypatch.delenv("REVAI_DISABLE_BEHAVIOURAL_MODEL", raising=False)
     monkeypatch.setenv("REVAI_RUN_MODE", "scripted")
     monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path / "logs")
@@ -226,7 +226,7 @@ def test_behavioural_attach_appends_when_the_stage_artifact_exists(
         monkeypatch, tmp_path):
     import behavioural_model as BM
     import v2_lib
-    monkeypatch.delenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", raising=False)
+    monkeypatch.setenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", "0")
     monkeypatch.delenv("REVAI_DISABLE_BEHAVIOURAL_MODEL", raising=False)
     monkeypatch.setenv("REVAI_RUN_MODE", "scripted")
     monkeypatch.setattr(v2_lib, "LOGS_DIR", tmp_path / "logs")

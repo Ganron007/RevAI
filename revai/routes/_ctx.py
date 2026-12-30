@@ -77,6 +77,41 @@ if not (UI_DIST / "index.html").is_file():
 STAGE_TIMEOUT_S = int(os.environ.get("STAGE_TIMEOUT_S", "14400"))
 
 
+DEFAULT_RUN_CONFIG: dict[str, object] = {
+    "profile": "standard",
+    "stage_retries": 1,
+    "tool_retries": 1,
+    "timeout_scale": 1,
+    "recursion_limit": 40,
+    "deep_max_steps": 32,
+    "retry_transient_only": True,
+    "budget_warnings": True,
+    "redundant_nudge": True,
+    "hallucination_check": True,
+    "failure_taxonomy": True,
+    # Fast / zero-LLM / core defaults: ON
+    "behavioural_model": True,
+    "decoder_verify": True,
+    "domain_graph": True,
+    "deep_dive_graph": True,
+    "deep_dive_graph_max_steps": 16,
+    "emulation_oracle": True,
+    "unpack_pass": True,
+    "deobfuscation_pass": True,
+    "ti_enrich": True,
+    "winre_dynamic": True,
+    # Heavy optional defaults: OFF (opt-in via Settings or Run Options)
+    "agentic_recovery": False,
+    "artifact_gen": False,
+    "depth": False,
+    "depth_profile": "d0",
+    "depth_full_max_steps": 16,
+    "winre_run": False,
+    "hitl_verdict": False,
+    "recovery_max_funcs": 200,
+    "recovery_tier_cap": 20,
+}
+
 DEFAULT_CONFIG = {
     # LLM backend is configured by the user at runtime (env or UI settings).
     # No hardcoded model, API key, endpoint, or reasoning level in code.
@@ -89,6 +124,7 @@ DEFAULT_CONFIG = {
     "reviewer_api_url": "",
     "reviewer_api_key": "",
     "product_mode": "LLM-only · static RE · LangGraph orch",
+    "run_config": dict(DEFAULT_RUN_CONFIG),
     # Optional dynamic companion (WinRE on a FlareVM). Non-secret only: the SSH
     # key is stored as a PATH; key material never enters the Console.
     "winre_enabled": False,
@@ -340,13 +376,22 @@ tasks: dict[str, dict] = {}
 tasks_lock = threading.Lock()
 
 
-def get_status_path(sha: str, mode: str | None = None) -> Path:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    return case_dir(sha, mode) / "pipeline-status.json"
+def _case_dir_ro(fn, sha: str, mode: str | None = None) -> Path:
+    """Read-only case_dir call supporting both `create=False` and 2-arg test stubs."""
+    try:
+        return fn(sha, mode, create=False)
+    except TypeError:
+        return fn(sha, mode)
+
+
+def get_status_path(sha: str, mode: str | None = None, *, create: bool = True) -> Path:
+    if create:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    return case_dir(sha, mode, create=create) / "pipeline-status.json"
 
 
 def load_pipeline_state(sha: str, mode: str | None = None) -> dict:
-    p = get_status_path(sha, mode)
+    p = get_status_path(sha, mode, create=False)
     if p.exists():
         try:
             return json.loads(p.read_text())
@@ -381,12 +426,12 @@ def infer_pipeline_state(sha: str, mode: str | None = None) -> dict:
         all_present = True
         for art in artifacts:
             if dir_name:
-                p = case_dir(sha, mode) / dir_name / art
+                p = case_dir(sha, mode, create=False) / dir_name / art
             else:
                 if art == "session.json":
                     p = SESSIONS_DIR / f"{sha}.json"
                 else:
-                    p = case_dir(sha, mode) / art
+                    p = case_dir(sha, mode, create=False) / art
             if not p.exists():
                 all_present = False
                 break
@@ -524,9 +569,15 @@ def load_config() -> dict:
     scrubbed, and the key is read from the environment / LLM env file.
     """
     cfg = dict(DEFAULT_CONFIG)
+    cfg["run_config"] = dict(DEFAULT_RUN_CONFIG)
     if CONFIG_PATH.exists():
         try:
-            cfg.update(json.loads(CONFIG_PATH.read_text()))
+            loaded = json.loads(CONFIG_PATH.read_text())
+            if isinstance(loaded, dict):
+                saved_rc = loaded.pop("run_config", None)
+                cfg.update(loaded)
+                if isinstance(saved_rc, dict):
+                    cfg["run_config"] = {**DEFAULT_RUN_CONFIG, **saved_rc}
         except Exception:
             pass
     legacy_key = (cfg.get("llm_api_key") or "").strip()
@@ -644,9 +695,9 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
     if rev_key:
         env["REVAI_LLM_REVIEWER_API_KEY"] = rev_key
     # Run configuration (budget / retries / timeout scale) — per-run snapshot
-    # (default = persisted run_config) becomes env vars so every spawned stage
-    # (orchestrator, quick_scan, deep dive) picks them up via v2_lib.run_profile().
-    rc = rc if rc is not None else (cfg.get("run_config") or {})
+    # merged over canonical DEFAULT_RUN_CONFIG so UI & subprocess env agree 1:1
+    # even when /opt/samples/pipeline-config.json does not exist yet.
+    rc = {**DEFAULT_RUN_CONFIG, **(rc if rc is not None else (cfg.get("run_config") or {}))}
     if rc.get("profile"):
         env["REVAI_RUN_PROFILE"] = str(rc["profile"])
     if rc.get("stage_retries") is not None:
@@ -721,12 +772,15 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
                 int(rc["depth_ceiling_seconds"]))
         except (TypeError, ValueError):
             pass
-    # The depth profile (#26): "d0" or "full". Absent leaves the exported
-    # env (or the default) in place, so a CLI-exported REVAI_DEPTH=full is
-    # never silently downgraded by a Console run that did not choose one.
+    # Depth toggle + profile (#26): respect explicit depth=False so fresh browser
+    # runs stay fast; opt-in via Run Options / Settings or REVAI_DEPTH env.
     _dp = str(rc.get("depth_profile") or "").strip().lower()
-    if _dp in ("d0", "full"):
-        env["REVAI_DEPTH"] = _dp
+    if rc.get("depth"):
+        env["REVAI_DEPTH"] = _dp if _dp in ("d0", "full") else "1"
+    elif _dp == "full":
+        env["REVAI_DEPTH"] = "full"
+    else:
+        env["REVAI_DEPTH"] = ""
     # The full profile's step budget. A bad value must not kill a run -- it
     # falls back to depth_agent's own default, which is what it does.
     try:

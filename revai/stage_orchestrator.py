@@ -652,7 +652,13 @@ class StageRunner:
         enabled = os.environ.get("REVAI_ENABLE_AGENTIC_RECOVERY", "0").strip().lower() in ("1", "true", "yes")
         if not enabled:
             print("[orchestrator] run_function_recovery skipped (env not set)", flush=True)
-            return {"ok": True, "rc": 0, "skipped": True, "sha256": self.sha, "tool": "run_function_recovery"}
+            out = {
+                "ok": True, "rc": 0, "skipped": True, "sha256": self.sha,
+                "tool": "run_function_recovery", "stage": "function_recovery",
+                "reason": "optional_disabled",
+            }
+            self.events.append({"type": "tool_result", **out, "ts": _utc()})
+            return out
         out = self._run(
             "run_function_recovery",
             [sys.executable, str(SCRIPTS / "agentic_recover_v4.py"), self.sha],
@@ -672,8 +678,13 @@ class StageRunner:
             "1", "true", "yes", "on",
         ):
             print("[orchestrator] run_artifact_gen skipped (env not set)", flush=True)
-            return {"ok": True, "rc": 0, "skipped": True, "sha256": self.sha,
-                    "tool": "run_artifact_gen", "reason": "REVAI_ENABLE_ARTIFACT_GEN not set"}
+            out = {
+                "ok": True, "rc": 0, "skipped": True, "sha256": self.sha,
+                "tool": "run_artifact_gen", "stage": "artifact_gen",
+                "reason": "optional_disabled",
+            }
+            self.events.append({"type": "tool_result", **out, "ts": _utc()})
+            return out
         return self._run(
             "run_artifact_gen",
             [sys.executable, str(SCRIPTS / "artifact_gen.py"), self.sha],
@@ -1014,13 +1025,12 @@ class StageRunner:
             return {"ok": True, "skipped": True,
                     "reason": f"behavioural_model unavailable: {exc}"}
         if not behavioural_model_enabled():
-            out = {"ok": True, "skipped": True,
-                   "reason": "REVAI_ENABLE_BEHAVIOURAL_MODEL is not set",
-                   "note": "the behavioural model is opt-in; set "
-                           "REVAI_ENABLE_BEHAVIOURAL_MODEL=1 to enable"}
-            self.events.append({"type": "observe",
-                                "tool": "behavioural_model", "data": out,
-                                "ts": _utc()})
+            out = {"ok": True, "rc": 0, "skipped": True,
+                   "tool": "behavioural_model", "stage": "behavioural_model",
+                   "reason": "optional_disabled",
+                   "note": "the behavioural model is opt-out; set "
+                           "REVAI_ENABLE_BEHAVIOURAL_MODEL=0 to disable"}
+            self.events.append({"type": "tool_result", **out, "ts": _utc()})
             return out
         case = case_dir(self.sha)
         try:
@@ -1062,14 +1072,16 @@ class StageRunner:
                 pass
 
         if not depth_requested():
-            out = {"ok": True, "skipped": True,
+            out = {"ok": True, "rc": 0, "skipped": True,
+                   "tool": "run_depth", "stage": "depth",
                    "status": "skipped",
-                   "reason": "REVAI_DEPTH is not set",
+                   "reason": "REVAI_DEPTH is not set (optional_disabled)",
                    "note": "depth mode is opt-in; set REVAI_DEPTH=1 (or "
                            "REVAI_DEPTH=full for the #26 profile) to enable"}
             _write_depth_status(out)
             self.events.append({"type": "observe", "tool": "depth_understanding",
                                 "data": out, "ts": _utc()})
+            self.events.append({"type": "tool_result", **out, "ts": _utc()})
             return out
         case = case_dir(self.sha)
         env = dict(os.environ)
@@ -1532,10 +1544,11 @@ def run_langgraph_orchestrator(sample: Path | None, sha: str | None) -> dict:
     artifact_gen_on = (os.environ.get("REVAI_ENABLE_ARTIFACT_GEN") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
-    behavioural_model_on = (
-        (os.environ.get("REVAI_ENABLE_BEHAVIOURAL_MODEL") or "").strip().lower()
-        in ("1", "true", "yes", "on")
-    )
+    try:
+        from behavioural_model import behavioural_model_enabled
+        behavioural_model_on = bool(behavioural_model_enabled())
+    except Exception:
+        behavioural_model_on = True
     winre_on = (os.environ.get("REVAI_WINRE_RUN") or "").strip().lower() in (
         "1", "true", "yes",
     )

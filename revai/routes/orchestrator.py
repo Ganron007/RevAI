@@ -24,6 +24,7 @@ if __package__ and __package__.startswith("revai"):
     from revai.routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -40,6 +41,7 @@ else:
     from routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -79,7 +81,10 @@ def api_steer(sha):
     #
     # get_stage_env already computes the mode a stage would run with; reuse that
     # instead of re-deriving it here, so the two cannot drift again.
-    case = case_dir(sha, mode=run_mode_for(sha))
+    if request.method == "POST":
+        case = case_dir(sha, mode=run_mode_for(sha))
+    else:
+        case = _case_dir_ro(case_dir, sha, run_mode_for(sha))
     allowed_levels = ("L2-mid-run", "L3-post-hoc")
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
@@ -114,14 +119,16 @@ ORCH_TOOL_TO_STAGE = {
     "run_quick_scan": "quick_scan",
     "run_winre_dynamic": "winre_dynamic",
     "run_deep_dive_agentic": "deep_dive",
+    "run_decoder_verify": "decoder_verify",
     "run_function_recovery": "function_recovery",
     "run_artifact_gen": "artifact_gen",
     "run_behavioural_model": "behavioural_model",
     "behavioural_model": "behavioural_model",
     "run_yara_gen": "yara_gen",
-    "run_publish": "publish",
+    "run_publish": "correlate",
     "run_section_publish": "correlate",
     "run_audit": "audit",
+    "run_depth": "depth",
     "check_quality": "check_quality",
 }
 
@@ -323,7 +330,7 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
         return {"error": "invalid sha", "running": False}
     sha = sha_ok
     try:
-        root = case_dir(sha, mode)
+        root = _case_dir_ro(case_dir, sha, mode)
     except ValueError:
         base = LOGS_DIR / sha
         archived = sorted(
@@ -377,25 +384,35 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
             or (trace.get("quality") if isinstance(trace.get("quality"), dict) else {})
             or {}
         )
-    if not progress.get("tools") and isinstance(trace.get("events"), list):
-        rebuilt: list[dict] = []
+    if isinstance(trace.get("events"), list):
+        rebuilt_by_tool: dict[str, dict] = {}
         for ev in trace["events"]:
             if not isinstance(ev, dict):
                 continue
             name = ev.get("tool")
             if not name:
                 continue
+            is_skipped = bool(ev.get("skipped"))
             ok_ev = ev.get("ok")
             rc_ev = ev.get("rc")
-            rebuilt.append({
+            status_val = "skipped" if is_skipped else ("done" if (ok_ev is True or rc_ev == 0) else "error")
+            rebuilt_by_tool[name] = {
                 "tool": name,
-                "stage": ORCH_TOOL_TO_STAGE.get(name),
-                "status": "done" if (ok_ev is True or rc_ev == 0) else "error",
+                "stage": ev.get("stage") or ORCH_TOOL_TO_STAGE.get(name),
+                "status": status_val,
+                "skipped": is_skipped,
+                "reason": ev.get("reason") or "",
                 "rc": rc_ev,
                 "duration_s": ev.get("elapsed_s"),
-            })
-        if rebuilt:
-            progress["tools"] = rebuilt
+            }
+        if not progress.get("tools") and rebuilt_by_tool:
+            progress["tools"] = list(rebuilt_by_tool.values())
+        elif rebuilt_by_tool:
+            # Merge explicit skipped optional-stage records from trace into live tools list.
+            existing_names = {t.get("tool") for t in progress.get("tools") or []}
+            for name, entry in rebuilt_by_tool.items():
+                if entry.get("skipped") and name not in existing_names:
+                    progress["tools"].append(entry)
     deep = _load_json_safe(root / "deep_dive" / "agentic_deep_dive.json")
     def _pid_run_mode(pid: int | None) -> str:
         if not pid or os.name != "posix":
@@ -551,7 +568,7 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
         } if deep else {},
         "stages_run": trace.get("stages_run") or [],
         "elapsed_s": trace.get("elapsed_s"),
-        "audit_meta": _build_audit_meta(root),
+        "audit_meta": _build_audit_meta(root, audit=audit),
         "artifacts": {
             "orchestrator_log": log_path.is_file(),
             "orchestrator_trace": (root / "orchestrator_trace.json").is_file(),
@@ -561,11 +578,19 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
     }
 
 
-def _build_audit_meta(root: Path) -> dict:
-    """Compact non-secret summary of claim review, relocated cites, and depth status."""
+def _build_audit_meta(root: Path, audit: dict | None = None) -> dict:
+    """Compact non-secret summary of verdict, claim review, relocated cites, depth, & key artifacts."""
     ent = _load_json_safe(root / "publish" / "claim-entailment.json")
     depth = _load_json_safe(root / "depth-status.json")
+    verdict = _load_json_safe(root / "verdict.json")
     meta: dict = {}
+    if isinstance(verdict, dict) and verdict:
+        if verdict.get("verdict"):
+            meta["verdict"] = str(verdict.get("verdict"))
+        if verdict.get("score") is not None:
+            meta["score"] = verdict.get("score")
+    if isinstance(audit, dict) and audit and "all_green" in audit:
+        meta["all_green"] = bool(audit.get("all_green"))
     if isinstance(ent, dict) and ent:
         if "reviewer_is_independent" in ent:
             meta["reviewer_is_independent"] = bool(ent.get("reviewer_is_independent"))
@@ -573,12 +598,34 @@ def _build_audit_meta(root: Path) -> dict:
             meta["reviewer_model"] = str(ent.get("reviewer_model"))
         if ent.get("relocated_total") is not None:
             meta["relocated_total"] = int(ent.get("relocated_total") or 0)
+        by_st = ent.get("by_status") or {}
+        if isinstance(by_st, dict) and by_st:
+            meta["supported_total"] = int(by_st.get("semantically-supported") or 0)
+            meta["violations_total"] = int(ent.get("violations_total") or 0)
+            meta["insufficient_total"] = int(ent.get("insufficient_total") or 0)
+            meta["claims_total"] = int(ent.get("claims_total") or 0)
     if isinstance(depth, dict) and depth:
         meta["depth_status"] = str(depth.get("status") or depth.get("state") or "")
+    key_candidates = (
+        "deep_dive/domain-findings.md",
+        "agentic_recovery/recovered-symbols.json",
+        "behavioural_model.json",
+        "rule.yar",
+        "rule.yml",
+        "iocs.json",
+        "depth-status.json",
+        "AUDIT-REPORT.md",
+    )
+    if root.is_dir():
+        meta["key_artifacts"] = [rel for rel in key_candidates if (root / rel).is_file()]
     return meta
 
 
-def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:
+def start_orchestrator(
+    sha: str | None,
+    sample_path: str | None,
+    run_config_override: dict | None = None,
+) -> dict:
     """Start stage_orchestrator as a tracked Flask task."""
     if sample_path:
         sample_path = str(Path(sample_path).resolve())
@@ -608,8 +655,17 @@ def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:
 
     task_id = uuid.uuid4().hex[:12]
     now = datetime.now(timezone.utc).isoformat()
-    # Per-run semantics: one run-config snapshot for the whole orchestrated run
+    # Per-run semantics: one run-config snapshot merged with any explicit per-run UI overrides
     rc_snapshot = snapshot_run_config()
+    if isinstance(run_config_override, dict):
+        for _k in (
+            "behavioural_model", "agentic_recovery", "artifact_gen",
+            "decoder_verify", "depth", "depth_profile", "winre_run",
+            "emulation_oracle", "unpack_pass", "deobfuscation_pass",
+            "domain_graph", "deep_dive_graph", "ti_enrich", "hitl_verdict",
+        ):
+            if _k in run_config_override:
+                rc_snapshot[_k] = run_config_override[_k]
     env = {**os.environ, **get_stage_env(rc_snapshot)}
     env["REVAI_AGENTIC_ENGINE"] = "langgraph"
 
@@ -708,9 +764,10 @@ def api_orch_start():
     data = request.get_json(force=True, silent=True) or {}
     sha = (data.get("sha") or "").strip() or None
     sample_path = (data.get("sample_path") or "").strip() or None
+    rc_override = data.get("run_config") if isinstance(data.get("run_config"), dict) else None
     if sha and (SESSIONS_DIR / f"{sha}.json").exists() and not data.get("force_intake"):
         # Resume existing session via --sha
-        result = start_orchestrator(sha, None)
+        result = start_orchestrator(sha, None, run_config_override=rc_override)
     else:
         if not sample_path and sha:
             samples = list_samples()
@@ -721,7 +778,7 @@ def api_orch_start():
             allowed = ", ".join(str(r) for r in STAGE_ALLOWED_ROOTS)
             return jsonify({"ok": False,
                             "error": f"sample_path outside allowed staging roots ({allowed})"}), 400
-        result = start_orchestrator(sha, sample_path)
+        result = start_orchestrator(sha, sample_path, run_config_override=rc_override)
     return jsonify(result) if result.get("ok") else (jsonify(result), 400)
 
 
@@ -769,7 +826,7 @@ def api_orch_trace(sha):
         return jsonify({"error": "invalid sha"}), 400
     raw_mode = (request.args.get("mode") or "").strip()
     mode = _mode_from_request()
-    p = case_dir(sha, mode) / "orchestrator_trace.json"
+    p = case_dir(sha, mode, create=False) / "orchestrator_trace.json"
     if not p.is_file() and not raw_mode:
         # When ?mode= is omitted and multiple mode directories exist (e.g. both
         # agentic and ui), case_dir(sha, None) refuses to guess. Pick the newest
@@ -798,7 +855,7 @@ def api_orch_progress_stream(sha):
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
     mode = _mode_from_request()
-    progress_path = case_dir(sha, mode) / "deep_dive" / "deep-dive-progress.jsonl"
+    progress_path = case_dir(sha, mode, create=False) / "deep_dive" / "deep-dive-progress.jsonl"
     try:
         stream_seconds = int(os.environ.get("REVAI_PROGRESS_STREAM_SECONDS") or 300)
     except ValueError:
@@ -851,13 +908,13 @@ def _quality_payload(sha: str, mode: str, *, cached_only: bool) -> dict:
             q = evaluate_sha_publish_quality(LOGS_DIR, sha)
     except Exception as e:
         q = {"ok": False, "error": str(e)}
-    deep = _load_json_safe(case_dir(sha, mode) / "deep_dive" / "agentic_deep_dive.json")
+    deep = _load_json_safe(case_dir(sha, mode, create=False) / "deep_dive" / "agentic_deep_dive.json")
     q["deep_checklist_ok"] = deep.get("checklist_ok")
     q["deep_sql_deep_ok"] = deep.get("sql_deep_ok")
     q["deep_tool_calls"] = deep.get("successful_tool_calls")
     try:
         from closure_review import build_closure_review
-        q["closure_review"] = build_closure_review(case_dir(sha, mode))
+        q["closure_review"] = build_closure_review(case_dir(sha, mode, create=False))
     except Exception as e:
         q["closure_review"] = {"schema": "revai-closure-review/v1", "error": str(e)}
     return q

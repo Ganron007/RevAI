@@ -110,7 +110,7 @@ def _verdict_fields(sha: str) -> dict:
         "score": None,
     }
     candidates = [
-        case_dir(sha, m) / "verdict.json" for m in ("ui", "agentic", "scripted")
+        case_dir(sha, m, create=False) / "verdict.json" for m in ("ui", "agentic", "scripted")
     ]
     candidates.append(LOGS_DIR / sha / "verdict.json")
     existing = [p for p in candidates if p.is_file()]
@@ -128,6 +128,56 @@ def _verdict_fields(sha: str) -> dict:
     return out
 
 
+def _sample_runtime_fields(sha: str) -> dict:
+    """Read-only run_status + real pending HITL annotation count (zero mkdir)."""
+    run_status = "staged"
+    hitl_pending = 0
+    populated: list[tuple[float, Path]] = []
+    base = LOGS_DIR / sha
+    if base.is_dir():
+        for m in ("ui", "agentic", "scripted"):
+            d = base / m
+            if not d.is_dir():
+                continue
+            try:
+                children = [c for c in d.iterdir() if not c.name.startswith(".")]
+            except OSError:
+                continue
+            if children:
+                newest = max((c.stat().st_mtime for c in children), default=0.0)
+                populated.append((newest, d))
+    if populated:
+        mode_dir = max(populated, key=lambda x: x[0])[1]
+        pa = mode_dir / "pipeline-audit.json"
+        ot = mode_dir / "orchestrator_trace.json"
+        if pa.is_file():
+            try:
+                audit_d = json.loads(pa.read_text(encoding="utf-8", errors="replace"))
+                run_status = "complete" if audit_d.get("all_green") else "failed"
+            except Exception:
+                run_status = "failed"
+        elif ot.is_file():
+            try:
+                tr = json.loads(ot.read_text(encoding="utf-8", errors="replace"))
+                run_status = "complete" if tr.get("truly_green") else "failed"
+            except Exception:
+                run_status = "complete"
+        for dd_rel in (mode_dir / "deep-dive.json", mode_dir / "deep_dive" / "05-deep-dive.json"):
+            if dd_rel.is_file():
+                try:
+                    dd = json.loads(dd_rel.read_text(encoding="utf-8", errors="replace"))
+                    anns = dd.get("function_annotations") or []
+                    hitl_pending = sum(
+                        1 for a in anns
+                        if isinstance(a, dict)
+                        and a.get("hitl_status") == "pending"
+                    )
+                except Exception:
+                    pass
+                break
+    return {"run_status": run_status, "hitl_pending": hitl_pending}
+
+
 def list_samples() -> list:
     out = []
     if not SESSIONS_DIR.exists():
@@ -141,6 +191,7 @@ def list_samples() -> list:
             project_name = data.get("project_name", "")
             staged_at = data.get("staged_at", "")
             vf = _verdict_fields(sha)
+            rf = _sample_runtime_fields(sha)
             out.append({
                 "sha256": sha,
                 "sha_short": sha[:12],
@@ -161,6 +212,8 @@ def list_samples() -> list:
                 "verdict": vf["verdict"],
                 "family_guess": vf["family_guess"],
                 "score": vf["score"],
+                "run_status": rf["run_status"],
+                "hitl_pending": rf["hitl_pending"],
             })
         except Exception as e:
             out.append({"sha256": sf.stem, "sha_short": sf.stem[:12], "display_name": sf.stem[:12],
@@ -236,7 +289,7 @@ def _json_path_get(data, expr: str):
 
 def list_json_artifacts(sha: str, mode: str | None = None) -> list:
     """JSON files under logs/<sha>/<mode> suitable for Raw Audit."""
-    base = case_dir(sha, mode or "ui")
+    base = case_dir(sha, mode or "ui", create=False)
     out = []
     if not base.exists():
         return out
@@ -376,7 +429,7 @@ def api_intake_progress(sha):
     sha = require_sha(sha)
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
-    p = case_dir(sha, _mode_from_request() or "ui") / "intake-progress.json"
+    p = case_dir(sha, _mode_from_request() or "ui", create=False) / "intake-progress.json"
     if not p.exists():
         return jsonify({"stage": "none", "pct": 0, "msg": "no intake started"})
     try:
@@ -446,11 +499,29 @@ def api_json_query(sha):
     })
 
 
+def _revai_version() -> str:
+    try:
+        from revai import __version__
+        return str(__version__)
+    except Exception:
+        try:
+            import re as _re
+            pp = Path(__file__).resolve().parent.parent.parent / "pyproject.toml"
+            if pp.is_file():
+                m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', pp.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    return m.group(1)
+        except Exception:
+            pass
+    return "4.0.0"
+
+
 @bp.route("/api/pipeline-map")
 def api_pipeline_map():
     """Describe the pipeline for the Console help/landing screens (SSoT: STAGES)."""
     cfg = load_config()
     return jsonify({
+        "version": _revai_version(),
         "stages": [
             {
                 "id": sid,

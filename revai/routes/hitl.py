@@ -23,6 +23,7 @@ if __package__ and __package__.startswith("revai"):
     from revai.routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -36,6 +37,7 @@ else:
     from routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -91,7 +93,7 @@ def api_hitl_pending(sha):
     _candidates = [mode] if mode else ["ui", "agentic", "scripted", None]
     for _m in _candidates:
         try:
-            _base = case_dir(sha, _m)
+            _base = _case_dir_ro(case_dir, sha, _m)
         except ValueError:
             continue
         for _rel in (_base / "deep-dive.json", _base / "deep_dive" / "05-deep-dive.json"):

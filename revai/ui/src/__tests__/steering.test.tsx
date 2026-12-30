@@ -28,6 +28,8 @@ function renderPanel(running = false) {
         setMode: () => {},
         refreshLive: async () => {},
         refreshHitl: async () => {},
+        runOptions: {},
+        setRunOptions: () => {},
       }}
     >
       <MemoryRouter initialEntries={[`/cases/${SHA}/steering`]}>

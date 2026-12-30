@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { OrchLive, Sample } from '../api/types'
+import type { OrchLive, RunConfig, Sample } from '../api/types'
 
 export type CaseCtx = {
   sha: string
@@ -7,6 +7,8 @@ export type CaseCtx = {
   live: OrchLive | null
   refreshLive: () => Promise<void>
   refreshHitl?: () => Promise<void>
+  runOptions: Partial<RunConfig>
+  setRunOptions: (rc: Partial<RunConfig>) => void
   mode: string | null
   modes: string[]
   setMode: (m: string | null) => void

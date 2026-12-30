@@ -23,6 +23,8 @@ export const SampleSchema = z
     verdict: optStr,
     family_guess: optStr,
     score: optNum,
+    run_status: optStr,
+    hitl_pending: optNum,
     error: optStr,
   })
   .passthrough()
@@ -48,6 +50,8 @@ export const OrchToolSchema = z
     tool: optStr,
     stage: optStr,
     status: optStr,
+    skipped: optBool,
+    reason: optStr,
     rc: optNum,
     duration_s: optNum,
     started_at: optStr,
@@ -168,10 +172,18 @@ export const OrchLiveSchema = z
       .nullish(),
     audit_meta: z
       .object({
+        verdict: optStr,
+        score: optNum,
+        all_green: optBool,
         reviewer_is_independent: optBool,
         reviewer_model: optStr,
         relocated_total: optNum,
+        supported_total: optNum,
+        violations_total: optNum,
+        insufficient_total: optNum,
+        claims_total: optNum,
         depth_status: optStr,
+        key_artifacts: z.array(z.string()).optional(),
       })
       .passthrough()
       .nullish(),
@@ -281,6 +293,7 @@ export const LlmSettingsSchema = z
         unpack_pass: optBool,
         deobfuscation_pass: optBool,
         artifact_gen: optBool,
+        decoder_verify: optBool,
         // Plan #8/#20 (2026-11-07): the behavioural model, the domain-graph
         // capability substrate and the domain-graph deep-dive phase.
         behavioural_model: optBool,
@@ -293,6 +306,7 @@ export const LlmSettingsSchema = z
         winre_logs: optStr,
         winre_run: optBool,
         ti_enrich: optBool,
+        depth: optBool,
         hitl_verdict: optBool,
       })
       .optional(),
@@ -338,6 +352,7 @@ export const PipelineStageSchema = z
 
 export const PipelineMapSchema = z
   .object({
+    version: optStr,
     stages: z.array(PipelineStageSchema).nullish().transform((v) => v ?? []),
     gates: z.record(z.string(), z.string()).nullish().transform((v) => v ?? {}),
     product_mode: optStr,
@@ -354,12 +369,14 @@ export const STAGE_ORDER = [
   'quick_scan',
   'winre_dynamic',
   'deep_dive',
+  'decoder_verify',
   'function_recovery',
+  'artifact_gen',
   'yara_gen',
   'behavioural_model',
-  'publish',
   'correlate',
   'audit',
+  'depth',
 ] as const
 
 export const STAGE_LABELS: Record<string, string> = {
@@ -367,12 +384,13 @@ export const STAGE_LABELS: Record<string, string> = {
   quick_scan: 'Quick Scan',
   winre_dynamic: 'WinRE',
   deep_dive: 'Deep Dive',
+  decoder_verify: 'Decoder Verify',
   function_recovery: 'Function Recovery',
   artifact_gen: 'Artifact Gen',
   yara_gen: 'YARA',
   behavioural_model: 'Behavioural Model',
-  publish: 'Publish',
   correlate: 'Section',
   audit: 'Audit',
+  depth: 'Depth',
   check_quality: 'Quality',
 }

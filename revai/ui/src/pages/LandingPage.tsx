@@ -116,7 +116,7 @@ export default function LandingPage() {
 
           {/* ── Right: live status board ── */}
           <div>
-            <div className="board reveal d2">
+            <div className="board">
               <div className="board-head">
                 <Dot state={running.size ? 'live' : 'ok'} />
                 <h3>Lab status</h3>

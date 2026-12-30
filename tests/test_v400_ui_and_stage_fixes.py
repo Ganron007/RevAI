@@ -170,3 +170,159 @@ def test_hitl_pending_returns_200_ready_false_for_staged_case(tmp_path: Path, mo
     assert body["ready"] is False
     assert body["pending_count"] == 0
     assert body["pending"] == []
+
+
+def test_default_run_config_matches_get_stage_env_without_pipeline_config(tmp_path: Path, monkeypatch) -> None:
+    import routes._ctx as ctx_mod
+    import routes.settings as settings_mod
+    from flask import Flask
+
+    missing_cfg = tmp_path / "does-not-exist-pipeline-config.json"
+    monkeypatch.setattr(ctx_mod, "CONFIG_PATH", missing_cfg)
+    monkeypatch.setattr(settings_mod, "CONFIG_PATH", missing_cfg)
+    monkeypatch.delenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", raising=False)
+    monkeypatch.delenv("REVAI_ENABLE_AGENTIC_RECOVERY", raising=False)
+    monkeypatch.delenv("REVAI_ENABLE_ARTIFACT_GEN", raising=False)
+    monkeypatch.delenv("REVAI_ENABLE_DECODER_VERIFY", raising=False)
+    monkeypatch.delenv("REVAI_DEPTH", raising=False)
+
+    app = Flask(__name__)
+    app.register_blueprint(settings_mod.bp)
+    resp = app.test_client().get("/api/settings")
+    assert resp.status_code == 200
+    rc = resp.get_json()["run_config"]
+    assert rc["behavioural_model"] is True
+    assert rc["decoder_verify"] is True
+    assert rc["agentic_recovery"] is False
+    assert rc["artifact_gen"] is False
+    assert rc["depth"] is False
+
+    env = ctx_mod.get_stage_env()
+    assert env["REVAI_ENABLE_BEHAVIOURAL_MODEL"] == "1"
+    assert env["REVAI_ENABLE_DECODER_VERIFY"] == "1"
+    assert env["REVAI_ENABLE_AGENTIC_RECOVERY"] == "0"
+    assert env["REVAI_ENABLE_ARTIFACT_GEN"] == "0"
+    assert env["REVAI_DEPTH"] == ""
+
+
+def test_settings_post_ignores_redacted_placeholder_and_preserves_key(tmp_path: Path, monkeypatch) -> None:
+    import routes._ctx as ctx_mod
+    import routes.settings as settings_mod
+    from flask import Flask
+
+    cfg_path = tmp_path / "pipeline-config.json"
+    monkeypatch.setattr(ctx_mod, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(settings_mod, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(ctx_mod, "_read_llm_key", lambda: "sk-real-secret")
+    monkeypatch.setattr(settings_mod, "_read_llm_key", lambda: "sk-real-secret")
+
+    app = Flask(__name__)
+    app.register_blueprint(settings_mod.bp)
+    resp = app.test_client().post(
+        "/api/settings",
+        json={"llm_api_key": "[REDACTED]", "reviewer_api_key": "[REDACTED]", "run_config": {"agentic_recovery": True}},
+    )
+    assert resp.status_code == 200
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["llm_api_key"] == ""
+    assert saved["reviewer_api_key"] == ""
+    assert saved["run_config"]["agentic_recovery"] is True
+    assert ctx_mod._read_llm_key() == "sk-real-secret"
+
+
+def test_read_only_routes_create_zero_dirs_and_status_handles_empty_modes(tmp_path: Path, monkeypatch) -> None:
+    import core.evidence_pack as ep
+    import routes._ctx as ctx_mod
+    import routes.hitl as hitl_mod
+    import routes.orchestrator as orch_mod
+    import routes.stages as stages_mod
+    from flask import Flask
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setattr(ep, "LOGS_DIR", logs)
+    monkeypatch.setattr(ctx_mod, "LOGS_DIR", logs)
+    monkeypatch.setattr(ctx_mod, "SESSIONS_DIR", sessions)
+    monkeypatch.setattr(stages_mod, "LOGS_DIR", logs)
+    monkeypatch.setattr(stages_mod, "SESSIONS_DIR", sessions)
+    monkeypatch.setattr(orch_mod, "LOGS_DIR", logs)
+    monkeypatch.setattr(hitl_mod, "LOGS_DIR", logs)
+    monkeypatch.setattr(hitl_mod, "SESSIONS_DIR", sessions)
+    monkeypatch.delenv("REVAI_RUN_MODE", raising=False)
+
+    # Read-only case_dir(create=False) never creates directories.
+    ghost = "0" * 64
+    ep.case_dir(ghost, "ui", create=False)
+    assert not (logs / ghost).exists()
+
+    app = Flask(__name__)
+    app.register_blueprint(stages_mod.bp)
+    app.register_blueprint(orch_mod.bp)
+    app.register_blueprint(hitl_mod.bp)
+    client = app.test_client()
+
+    assert client.get(f"/api/status/{ghost}").status_code == 404
+    assert client.get(f"/api/modes/{ghost}").status_code == 200
+    assert client.get(f"/api/orch/{ghost}/live").status_code == 200
+    assert client.get(f"/api/hitl/{ghost}/pending").status_code == 404
+    assert not (logs / ghost).exists()
+
+    # Empty sibling mode dirs on a staged sample must return 200 (never 500!).
+    sha = "d" * 64
+    (sessions / f"{sha}.json").write_text("{}", encoding="utf-8")
+    for m in ("agentic", "scripted", "ui"):
+        (logs / sha / m).mkdir(parents=True)
+    resp = client.get(f"/api/status/{sha}")
+    assert resp.status_code == 200
+    assert resp.get_json()["stages"]["intake"]["status"] == "pending"
+
+
+def test_orch_start_merges_run_config_overrides(monkeypatch) -> None:
+    import routes.orchestrator as orch_mod
+
+    sha = "e" * 64
+    captured_env: dict = {}
+
+    class _FakeProc:
+        pid = 9999
+        stdout = None
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    def _fake_popen(*a, **kw):
+        captured_env.update(kw.get("env") or {})
+        import io
+        _FakeProc.stdout = io.BytesIO(b"")
+        return _FakeProc()
+
+    monkeypatch.setattr(orch_mod, "case_dir", lambda s, m=None, create=True: Path("."))
+    monkeypatch.setattr(orch_mod, "persist_run_config_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(orch_mod, "snapshot_run_config", lambda: {"behavioural_model": True, "agentic_recovery": False})
+    monkeypatch.setattr(orch_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(orch_mod.Path, "mkdir", lambda *a, **k: None)
+
+    res = orch_mod.start_orchestrator(sha, None, run_config_override={"agentic_recovery": True, "behavioural_model": False})
+    assert res["ok"] is True
+    assert captured_env["REVAI_ENABLE_AGENTIC_RECOVERY"] == "1"
+    assert captured_env["REVAI_ENABLE_BEHAVIOURAL_MODEL"] == "0"
+
+
+def test_enforce_locked_triage_score_corrects_writer_typo() -> None:
+    import section_publisher as sp
+
+    md = (
+        "# Master Report\n\n"
+        "| Field | Value |\n"
+        "| --- | --- |\n"
+        "| Verdict | malicious |\n"
+        "| Triage score | 120 |\n"
+    )
+    fixed = sp._enforce_locked_triage_score(md, 88)
+    assert "| Triage score | 88 |" in fixed
+    assert "| Triage score | 120 |" not in fixed

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, Outlet, useParams } from 'react-router-dom'
-import { getHitlPending, getModesInfo, getSamples, orchLive, orchStart, orchStop } from '../api/client'
-import type { OrchLive, Sample } from '../api/types'
+import { getHitlPending, getModesInfo, getSamples, getSettings, orchLive, orchStart, orchStop } from '../api/client'
+import type { OrchLive, RunConfig, Sample } from '../api/types'
 import { ErrorBanner, Icon } from '../ds'
 import CaseChrome from '../layout/CaseChrome'
 import { CaseContext } from './caseContext'
@@ -29,6 +29,7 @@ export default function CaseWorkspace() {
   const [collapsed, setCollapsed] = useState(false)
   const [modes, setModes] = useState<string[]>([])
   const [mode, setMode] = useState<string | null>(null)
+  const [runOptions, setRunOptions] = useState<Partial<RunConfig>>({})
   const runningRef = useRef(false)
   const failCount = useRef(0)
 
@@ -48,6 +49,12 @@ export default function CaseWorkspace() {
       /* ignore */
     }
   }, [sha, mode])
+
+  useEffect(() => {
+    void getSettings()
+      .then((s) => setRunOptions(s.run_config || {}))
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     if (!sha) return
@@ -109,6 +116,12 @@ export default function CaseWorkspace() {
   }, [sha])
 
   useEffect(() => {
+    void getSettings()
+      .then((s) => setRunOptions(s.run_config || {}))
+      .catch(() => undefined)
+  }, [])
+
+  useEffect(() => {
     if (!sha) return
     let timer: number | undefined
     let stopped = false
@@ -143,7 +156,7 @@ export default function CaseWorkspace() {
     setBusy(true)
     setErr(null)
     try {
-      const r = await orchStart(sha)
+      const r = await orchStart(sha, runOptions as Record<string, unknown>)
       if (!r.ok) throw new Error(r.error || 'start failed')
       runningRef.current = true
       setMode('ui')
@@ -169,8 +182,8 @@ export default function CaseWorkspace() {
   }
 
   const ctx = useMemo(
-    () => ({ sha, sample, live, refreshLive, refreshHitl, mode, modes, setMode }),
-    [sha, sample, live, refreshLive, refreshHitl, mode, modes],
+    () => ({ sha, sample, live, refreshLive, refreshHitl, runOptions, setRunOptions, mode, modes, setMode }),
+    [sha, sample, live, refreshLive, refreshHitl, runOptions, mode, modes],
   )
 
   return (

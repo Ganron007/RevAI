@@ -46,12 +46,8 @@ else:
 
 bp = Blueprint("stages", __name__)
 
-@bp.route("/api/modes/<sha>")
-def api_modes(sha):
-    """List populated run modes (subdirectories with artifacts) for a sample."""
-    sha = require_sha(sha)
-    if not sha:
-        return jsonify({"error": "invalid sha"}), 400
+def _populated_modes(sha: str) -> tuple[list[str], str | None]:
+    """Return `(modes, newest_default)` for non-empty mode dirs (zero mkdir)."""
     base = LOGS_DIR / sha
     modes: list[str] = []
     populated: list[tuple[float, str]] = []
@@ -75,6 +71,16 @@ def api_modes(sha):
                 newest = 0.0
             populated.append((newest, d.name))
     default_mode = max(populated)[1] if populated else (modes[0] if modes else None)
+    return modes, default_mode
+
+
+@bp.route("/api/modes/<sha>")
+def api_modes(sha):
+    """List populated run modes (subdirectories with artifacts) for a sample."""
+    sha = require_sha(sha)
+    if not sha:
+        return jsonify({"error": "invalid sha"}), 400
+    modes, default_mode = _populated_modes(sha)
     return jsonify({"sha": sha, "modes": modes, "default": default_mode})
 
 
@@ -84,6 +90,16 @@ def api_status(sha):
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
     mode = _mode_from_request()
+    if not mode:
+        _, mode = _populated_modes(sha)
+    if not mode:
+        if not (SESSIONS_DIR / f"{sha}.json").is_file() and not (LOGS_DIR / sha).is_dir():
+            return jsonify({"error": "sample not found"}), 404
+        return jsonify({
+            "sha": sha,
+            "mode": None,
+            "stages": {s: {"status": "pending", "source": "none"} for s in STAGE_ORDER},
+        })
     return jsonify(infer_pipeline_state(sha, mode))
 
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getSettings, saveSettings, testReviewer, testWinre } from '../api/client'
+import { getPipelineMap, getSettings, saveSettings, testReviewer, testWinre } from '../api/client'
 import type { LlmSettings, RunConfig } from '../api/types'
 import { Button, ErrorBanner, Field, Icon, Input, Muted, NoteBanner, PageHeader, Panel, Select } from '../ds'
 
@@ -9,8 +9,10 @@ const PROFILES: Array<{ value: string; label: string; hint: string }> = [
   { value: 'unlimited', label: 'Unlimited (lab)', hint: '200 recursion · 64 steps · 5 retries' },
 ]
 
+// Mirrors revai/routes/_ctx.py DEFAULT_RUN_CONFIG (server is authoritative).
 const DEFAULT_RUN_CONFIG: RunConfig = {
   profile: 'standard',
+  depth: false,
   depth_profile: 'd0',
   depth_full_max_steps: 16,
   stage_retries: 1,
@@ -23,18 +25,22 @@ const DEFAULT_RUN_CONFIG: RunConfig = {
   redundant_nudge: true,
   hallucination_check: true,
   failure_taxonomy: true,
-  agentic_recovery: true,
-  emulation_oracle: true,
-  unpack_pass: true,
-  deobfuscation_pass: true,
-  artifact_gen: true,
+  // Fast / deterministic / core defaults: ON
   behavioural_model: true,
+  decoder_verify: true,
   domain_graph: true,
   deep_dive_graph: true,
   deep_dive_graph_max_steps: 16,
+  emulation_oracle: true,
+  unpack_pass: true,
+  deobfuscation_pass: true,
   ti_enrich: true,
-  hitl_verdict: false,
   winre_dynamic: true,
+  // Heavy optional defaults: OFF (opt-in)
+  agentic_recovery: false,
+  artifact_gen: false,
+  hitl_verdict: false,
+  winre_run: false,
   recovery_max_funcs: 200,
   recovery_tier_cap: 20,
 }
@@ -49,6 +55,7 @@ export default function SettingsPage() {
   const [winreTestMsg, setWinreTestMsg] = useState<string | null>(null)
   const [revTesting, setRevTesting] = useState(false)
   const [revTestMsg, setRevTestMsg] = useState<string | null>(null)
+  const [version, setVersion] = useState<string | null>(null)
 
   const handleTestReviewer = async () => {
     setRevTesting(true)
@@ -87,9 +94,13 @@ export default function SettingsPage() {
   useEffect(() => {
     void (async () => {
       try {
-        const s = await getSettings()
+        const [s, pm] = await Promise.all([
+          getSettings(),
+          getPipelineMap().catch(() => null),
+        ])
         setCfg(s)
         setRc({ ...DEFAULT_RUN_CONFIG, ...(s.run_config || {}) })
+        if (pm?.version) setVersion(String(pm.version))
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e))
       }
@@ -140,6 +151,8 @@ export default function SettingsPage() {
           unpack_pass: Boolean(rc.unpack_pass),
           deobfuscation_pass: Boolean(rc.deobfuscation_pass),
           artifact_gen: Boolean(rc.artifact_gen),
+          decoder_verify: rc.decoder_verify !== false,
+          depth: Boolean(rc.depth),
           // Plan #8/#20 (2026-11-07): the behavioural model, the domain-graph
           // substrate and the domain-graph deep-dive phase; plus the CLI-parity
           // gates the SPA never sent (ti_enrich) and the HITL verdict stop.
@@ -166,8 +179,11 @@ export default function SettingsPage() {
 
   return (
     <div className="app-main" style={{ overflowY: 'auto' }}>
-      <div style={{ maxWidth: 560, margin: '0 auto' }}>
-        <PageHeader title="Settings" subtitle="LLM-only · static RE · LangGraph orch" />
+      <div style={{ maxWidth: 680, margin: '0 auto' }}>
+        <PageHeader
+          title="Settings"
+          subtitle={`LLM-only · static RE · LangGraph orch${version ? ` · v${version}` : ''}`}
+        />
         {err && <ErrorBanner>{err}</ErrorBanner>}
         {msg && <NoteBanner>{msg}</NoteBanner>}
 
@@ -611,6 +627,42 @@ export default function SettingsPage() {
               >
                 <option value="1">On — domain-node deep dive</option>
                 <option value="0">Off (default)</option>
+              </Select>
+            </Field>
+            <Field
+              label="Decoder verify (Stage 4.8)"
+              hint="sandboxed pure-Python decoder check -> verified_decodings.json (default ON)"
+            >
+              <Select
+                value={rc.decoder_verify === false ? '0' : '1'}
+                onChange={(e) => setRc({ ...rc, decoder_verify: e.target.value === '1' })}
+              >
+                <option value="1">On (default) — verify candidate decoders</option>
+                <option value="0">Off</option>
+              </Select>
+            </Field>
+            <Field
+              label="Depth mode (post-pipeline)"
+              hint="opt-in deeper post-audit understanding pass (REVAI_DEPTH=1|full); off by default for faster runs"
+            >
+              <Select
+                value={rc.depth ? '1' : '0'}
+                onChange={(e) => setRc({ ...rc, depth: e.target.value === '1' })}
+              >
+                <option value="0">Off (default)</option>
+                <option value="1">On — run depth pass after audit</option>
+              </Select>
+            </Field>
+            <Field
+              label="TI enrichment"
+              hint="hash-only threat-intelligence enrichment when keys are configured (REVAI_TI_ENRICH)"
+            >
+              <Select
+                value={rc.ti_enrich === false ? '0' : '1'}
+                onChange={(e) => setRc({ ...rc, ti_enrich: e.target.value === '1' })}
+              >
+                <option value="1">On (default)</option>
+                <option value="0">Off</option>
               </Select>
             </Field>
             <Field

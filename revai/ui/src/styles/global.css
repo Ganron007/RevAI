@@ -451,6 +451,8 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 .tl-seg.run .name { color: var(--info); animation: pulse 1.4s ease-in-out infinite; }
 .tl-seg.err { border-top-color: var(--danger); }
 .tl-seg.err .name { color: var(--danger); }
+.tl-seg.skipped { border-top-color: var(--line-hi); opacity: 0.68; }
+.tl-seg.skipped .name { color: var(--tx-2); }
 .tl-seg.idle { border-top-color: var(--line-hi); }
 
 /* ── Trace tree ─────────────────────────────────────────────────────── */
@@ -563,7 +565,10 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
   margin: 0.8em 0;
 }
 .reader-doc pre code { background: none; padding: 0; }
-.reader-doc table { border-collapse: collapse; margin: 0.8em 0; font-size: var(--tx-sm); width: 100%; }
+.reader-doc table {
+  border-collapse: collapse; margin: 0.8em 0; font-size: var(--tx-sm);
+  display: block; max-width: 100%; overflow-x: auto;
+}
 .reader-doc th, .reader-doc td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
 .reader-doc th { background: var(--bg-2); color: var(--tx-0); font-weight: 600; }
 .reader-doc td { color: var(--tx-1); }

@@ -61,12 +61,12 @@ export default function ManualStages() {
         Script-path single-stage runner. Prefer the Orchestrator for the full LangGraph spine.
       </Muted>
       {err && <ErrorBanner>{err}</ErrorBanner>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 'var(--sp-3)', marginTop: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))', gap: 'var(--sp-3)', marginTop: 'var(--sp-4)', alignItems: 'stretch' }}>
         {STAGE_ORDER.map((s) => {
           const st = stages[s]?.status || 'idle'
           const done = st === 'done' || st === 'done-inferred'
           return (
-            <div key={s} className="panel" style={{ padding: 'var(--sp-3)' }}>
+            <div key={s} className="panel" style={{ padding: 'var(--sp-3)', margin: 0, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                 <h4 style={{ fontSize: 'var(--tx-sm)', fontWeight: 600 }}>{STAGE_LABELS[s]}</h4>
                 <Badge tone={done ? 'ok' : st === 'running' ? 'run' : 'default'} pulse={st === 'running'}>

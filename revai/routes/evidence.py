@@ -23,6 +23,7 @@ if __package__ and __package__.startswith("revai"):
     from revai.routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -36,6 +37,7 @@ else:
     from routes._ctx import (
         _FILE_READ_MAX,
         _SHA_RE,
+        _case_dir_ro,
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
@@ -48,7 +50,7 @@ bp = Blueprint("evidence", __name__)
 
 def _evidence_tree(sha: str, mode: str | None = None) -> list[dict]:
     """Full evidence file tree for a sample (logs + session.json)."""
-    base = case_dir(sha, mode)
+    base = _case_dir_ro(case_dir, sha, mode)
     tree = []
     sess = SESSIONS_DIR / f"{sha}.json"
     if sess.exists():

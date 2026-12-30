@@ -6,22 +6,34 @@ import { LogoMark } from '../ds/Logo'
 
 export default function AppShell() {
   const [online, setOnline] = useState(true)
+  const [version, setVersion] = useState<string | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
 
   useEffect(() => {
     let cancelled = false
+    let activeCtrl: AbortController | null = null
     const ping = async () => {
+      activeCtrl?.abort()
+      const ctrl = new AbortController()
+      activeCtrl = ctrl
       try {
-        const r = await fetch('/api/samples', { method: 'HEAD' }).catch(() => fetch('/api/samples'))
-        if (!cancelled) setOnline(r.ok || r.status === 405 || r.status === 200)
-      } catch {
-        if (!cancelled) setOnline(false)
+        const r = await fetch('/api/pipeline-map', { signal: ctrl.signal })
+        if (cancelled || ctrl.signal.aborted) return
+        setOnline(r.ok)
+        if (r.ok) {
+          const data = (await r.json().catch(() => null)) as { version?: string } | null
+          if (!cancelled && data?.version) setVersion(String(data.version))
+        }
+      } catch (e) {
+        if (cancelled || (e instanceof DOMException && e.name === 'AbortError')) return
+        setOnline(false)
       }
     }
     void ping()
-    const id = window.setInterval(ping, 30000)
+    const id = window.setInterval(() => void ping(), 30000)
     return () => {
       cancelled = true
+      activeCtrl?.abort()
       window.clearInterval(id)
     }
   }, [])
@@ -43,7 +55,7 @@ export default function AppShell() {
         <NavLink to="/" className="topbar-brand">
           <LogoMark size={22} />
           RevAI
-          <span className="sub">Console</span>
+          <span className="sub">Console{version ? ` · v${version}` : ''}</span>
         </NavLink>
         <nav className="topbar-nav">
           <NavLink to="/" end>

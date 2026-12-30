@@ -134,7 +134,7 @@ REPORT_SOURCE_EVIDENCE_MAX_CHARS = int(
 RUN_MODES = ("agentic", "scripted", "ui")
 
 
-def case_dir(sha: str, mode: str | None = None) -> Path:
+def case_dir(sha: str, mode: str | None = None, *, create: bool = True) -> Path:
     """Return the mode-keyed case directory for a sample.
 
     Resolution order, and this order is the fix (RC-91):
@@ -214,7 +214,8 @@ def case_dir(sha: str, mode: str | None = None) -> Path:
             )
     if resolved:
         d = base / resolved
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
     return base
 

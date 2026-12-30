@@ -179,6 +179,8 @@ def test_attach_appends_and_opt_out_is_honoured(tmp_path, monkeypatch):
 
 def test_the_feature_gate_is_off_by_default(monkeypatch):
     monkeypatch.delenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", raising=False)
+    assert B.behavioural_model_enabled() is True
+    monkeypatch.setenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", "0")
     assert B.behavioural_model_enabled() is False
     monkeypatch.setenv("REVAI_ENABLE_BEHAVIOURAL_MODEL", "1")
     assert B.behavioural_model_enabled() is True

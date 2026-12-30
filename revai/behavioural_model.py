@@ -43,8 +43,11 @@ _OBJECT_KINDS = (
 
 
 def behavioural_model_enabled() -> bool:
-    return os.environ.get(MODEL_ENV, "").strip().lower() in (
-        "1", "true", "yes", "on")
+    """Enabled by default (0.1s deterministic zero-LLM grounding); set 0 to opt out."""
+    raw = os.environ.get(MODEL_ENV)
+    if raw is None or raw.strip() == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _load_json(p: Path) -> dict:

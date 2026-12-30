@@ -14,16 +14,17 @@ function lightState(
   running: boolean,
   currentTool?: string | null,
   currentStage?: string | null,
-): 'idle' | 'done' | 'run' | 'err' {
+): 'idle' | 'done' | 'run' | 'err' | 'skipped' {
   if (running && (currentStage === stageName || (currentTool && toolStageKey(currentTool) === stageName))) {
     return 'run'
   }
   const hits = tools.filter((t) => {
     const st = (t.stage || toolStageKey(t.tool)).toLowerCase()
-    return st === stageName || (t.tool || '').includes(stageName)
+    return st === stageName
   })
   const last = hits[hits.length - 1]
   if (!last) return 'idle'
+  if (last.skipped || last.status === 'skipped') return 'skipped'
   if (last.status === 'running') return 'run'
   if (last.status === 'error' || last.status === 'failed') return 'err'
   if (last.rc === 0 || last.status === 'ok' || last.status === 'done') return 'done'
@@ -33,7 +34,7 @@ function lightState(
 
 function toolStageKey(tool?: string | null) {
   const t = (tool || '').replace(/^run_/, '').replace(/_agentic$/, '')
-  if (t === 'section_publish' || t === 'section') return 'correlate'
+  if (t === 'section_publish' || t === 'section' || t === 'publish') return 'correlate'
   if (t === 'winre') return 'winre_dynamic'
   if (t === 'quick') return 'quick_scan'
   if (t === 'yara') return 'yara_gen'
@@ -79,7 +80,9 @@ function StageTimeline({
             data-tip={`${STAGE_LABELS[s] || s}${dur ? ` · ${fmtDur(dur)}` : ''}`}
           >
             <div className="name">{STAGE_LABELS[s] || s}</div>
-            <div className="meta">{dur ? fmtDur(dur) : st === 'run' ? '…' : '—'}</div>
+            <div className="meta">
+              {st === 'skipped' ? 'SKIPPED (opt-in)' : dur ? fmtDur(dur) : st === 'run' ? '…' : '—'}
+            </div>
           </div>
         )
       })}
@@ -107,6 +110,7 @@ function TraceTree({ tools, highlightStage }: { tools: Tool[]; highlightStage?: 
   const nested = tools.filter((t) => !outer.includes(t))
 
   const rowCls = (t: Tool) => {
+    if (t.skipped || t.status === 'skipped') return 'skipped'
     if (t.status === 'running') return 'run'
     if (t.status === 'error' || t.status === 'failed' || (t.rc != null && t.rc !== 0)) return 'err'
     return 'ok'
@@ -121,7 +125,7 @@ function TraceTree({ tools, highlightStage }: { tools: Tool[]; highlightStage?: 
         <div
           className={`trace-row ${rowCls(t)}`}
           onClick={() => expandable && setOpen((o) => ({ ...o, [name]: !isOpen }))}
-          style={child ? { paddingLeft: 8 } : undefined}
+          style={{ ...(child ? { paddingLeft: 8 } : {}), cursor: expandable ? 'pointer' : 'default' }}
         >
           {expandable ? (
             <span className={`trace-chev${isOpen ? ' open' : ''}`}>
@@ -256,11 +260,12 @@ function QualityBar({ live }: { live: OrchLive | null }) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 export default function OrchCommandCenter() {
-  const { sha, sample, live, refreshLive, mode: runMode } = useCase()
+  const { sha, sample, live, refreshLive, runOptions, setRunOptions, mode: runMode } = useCase()
   const [, setTrace] = useState<Record<string, unknown> | null>(null)
   const [jumpStage, setJumpStage] = useState<string | null>(null)
   const [winreBusy, setWinreBusy] = useState(false)
   const [winreMsg, setWinreMsg] = useState<string | null>(null)
+  const [showOpts, setShowOpts] = useState(false)
 
   const runWinreDetonation = async () => {
     if (!sha) return
@@ -428,6 +433,14 @@ export default function OrchCommandCenter() {
           <Button
             size="sm"
             tone="ghost"
+            onClick={() => setShowOpts((v) => !v)}
+            title="Toggle optional stages for the next Run orch invocation"
+          >
+            {showOpts ? 'Hide options' : 'Run options'}
+          </Button>
+          <Button
+            size="sm"
+            tone="ghost"
             disabled={!sha || !sample || winreBusy}
             onClick={() => void runWinreDetonation()}
             title="Run the optional WinRE detonation on the configured FlareVM (Settings → Dynamic analysis)"
@@ -451,6 +464,29 @@ export default function OrchCommandCenter() {
       </div>
 
       <Panel title="Stage timeline" style={{ marginBottom: 'var(--sp-4)' }}>
+        {showOpts && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center', marginBottom: 'var(--sp-3)', padding: '8px 10px', background: 'var(--bg-2)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', fontSize: 'var(--tx-xs)' }}>
+            {(
+              [
+                ['behavioural_model', 'Behavioural model'],
+                ['decoder_verify', 'Decoder verify'],
+                ['agentic_recovery', 'Function recovery'],
+                ['artifact_gen', 'Artifact gen'],
+                ['depth', 'Depth'],
+                ['winre_run', 'WinRE'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <label key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(runOptions?.[k])}
+                  onChange={(e) => setRunOptions({ ...runOptions, [k]: e.target.checked })}
+                />
+                <span>{lbl}</span>
+              </label>
+            ))}
+          </div>
+        )}
         <StageTimeline
           tools={tools}
           running={!!live?.running}
@@ -470,6 +506,48 @@ export default function OrchCommandCenter() {
       </div>
 
       <QualityBar live={live} />
+
+      {live?.audit_meta && (live.audit_meta.verdict || (live.audit_meta.key_artifacts?.length ?? 0) > 0) && (
+        <Panel title="Audit & key artifacts" style={{ marginTop: 'var(--sp-4)' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 8, fontSize: 'var(--tx-xs)' }}>
+            {live.audit_meta.verdict && (
+              <Badge tone={live.audit_meta.verdict === 'malicious' ? 'danger' : live.audit_meta.verdict === 'benign' ? 'ok' : 'warn'}>
+                {live.audit_meta.verdict}{live.audit_meta.score != null ? ` ${live.audit_meta.score}` : ''}
+              </Badge>
+            )}
+            {live.audit_meta.all_green != null && (
+              <Badge tone={live.audit_meta.all_green ? 'ok' : 'danger'}>
+                all_green: {String(live.audit_meta.all_green)}
+              </Badge>
+            )}
+            {live.audit_meta.claims_total != null && (
+              <span className="mono muted">
+                supported {live.audit_meta.supported_total ?? 0}/{live.audit_meta.claims_total} · relocated {live.audit_meta.relocated_total ?? 0} · violations {live.audit_meta.violations_total ?? 0}
+              </span>
+            )}
+            <Link to={`/cases/${sha}/reports`} style={{ marginLeft: 'auto', fontSize: 'var(--tx-xs)' }}>
+              Reports →
+            </Link>
+            <Link to={`/cases/${sha}/evidence`} style={{ fontSize: 'var(--tx-xs)' }}>
+              Evidence →
+            </Link>
+          </div>
+          {(live.audit_meta.key_artifacts?.length ?? 0) > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {live.audit_meta.key_artifacts!.map((rel) => (
+                <Link
+                  key={rel}
+                  to={rel.endsWith('.md') && rel.includes('AUDIT-REPORT') ? `/cases/${sha}/reports` : `/cases/${sha}/evidence`}
+                  className="mono"
+                  style={{ fontSize: '0.7rem', padding: '2px 7px', border: '1px solid var(--line)', borderRadius: 3, background: 'var(--bg-2)', color: 'var(--tx-1)' }}
+                >
+                  {rel}
+                </Link>
+              ))}
+            </div>
+          )}
+        </Panel>
+      )}
     </div>
   )
 }

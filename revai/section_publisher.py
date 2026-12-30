@@ -148,6 +148,22 @@ else:
 import types as _types
 
 
+def _enforce_locked_triage_score(md: str, score: int | float | None) -> str:
+    """Force `| Triage score | <n> |` table rows to match `verdict.json`'s score."""
+    if score is None or not md:
+        return md
+    try:
+        s_val = int(round(float(score)))
+    except (TypeError, ValueError):
+        return md
+    return re.sub(
+        r"(^\|\s*Triage\s+score\s*\|\s*)(\d+(?:\.\d+)?)\s*(\|)",
+        lambda m: f"{m.group(1)}{s_val} {m.group(3)}",
+        md,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+
+
 def _enforce_locked_verdict(md: str, locked_verdict: str | None) -> str:
     """Force the report verdict banner and summary table row to match `locked_verdict`.
 
@@ -1762,9 +1778,13 @@ def run_section_based_publish(sha: str, tools_results: dict,
             )
 
     # Backward compatibility: also write at logs root.
-    # Final structural verdict lock AFTER all repairs & llm-empty fallbacks.
+    # Final structural verdict & triage-score lock AFTER all repairs & llm-empty fallbacks.
+    _v_score = (tools_results.get("verdict") or {}).get("score")
     if expected_master_verdict:
         report_markdown = _enforce_locked_verdict(report_markdown, expected_master_verdict)
+    if _v_score is not None:
+        report_markdown = _enforce_locked_triage_score(report_markdown, _v_score)
+    if expected_master_verdict or _v_score is not None:
         (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
         master_verdict_lock = cross_stage_verdict_lock(
             infer_publish_verdict_from_markdown(report_markdown),
@@ -2294,8 +2314,12 @@ def _finalize_technical(sha: str, technical_report: dict,
     technical_report["quality"] = q
 
     tech_path = case_dir(sha) / "REPORT-TECHNICAL-v3.md"
+    _tv_score = (tools_results.get("verdict") or {}).get("score")
     if _expected_verdict:
         tech_md = _enforce_locked_verdict(tech_md, _expected_verdict)
+    if _tv_score is not None:
+        tech_md = _enforce_locked_triage_score(tech_md, _tv_score)
+    if _expected_verdict or _tv_score is not None:
         technical_report["markdown"] = tech_md
         technical_verdict_lock = cross_stage_verdict_lock(
             infer_publish_verdict_from_markdown(tech_md),

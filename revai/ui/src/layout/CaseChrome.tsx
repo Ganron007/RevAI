@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { STAGE_ORDER } from '../api/schema'
 import { Badge, Button, verdictTone } from '../ds'
 import type { OrchLive, Sample } from '../api/types'
 import { useCase } from '../pages/caseContext'
@@ -86,7 +87,7 @@ export default function CaseChrome({
       </div>
       <div className="row2">
         <span>
-          stages <b>{stagesDone > 0 ? `${stagesDone}/7` : '—'}</b>
+          stages <b>{stagesDone > 0 ? `${stagesDone}/${STAGE_ORDER.length}` : '—'}</b>
         </span>
         {elapsed && (
           <span>
