@@ -199,13 +199,14 @@ input, select, textarea { font: inherit; }
 /* ── KPI strip ──────────────────────────────────────────────────────── */
 .kpi-strip {
   display: flex;
-  gap: var(--sp-5);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4) var(--sp-5);
   padding: var(--sp-3) var(--sp-4);
   background: var(--bg-1);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   margin-bottom: var(--sp-4);
-  overflow-x: auto;
 }
 .kpi { display: flex; flex-direction: column; gap: 2px; min-width: max-content; }
 .kpi .v {
@@ -421,10 +422,13 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 .case-head .actions { margin-left: auto; display: flex; gap: var(--sp-2); }
 
 /* ── Stage timeline ─────────────────────────────────────────────────── */
-.timeline { display: flex; flex-wrap: wrap; gap: 4px; }
+.timeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(162px, 1fr));
+  gap: 6px;
+}
 .tl-seg {
-  flex: 1 1 112px;
-  min-width: 108px;
+  min-width: 0;
   padding: 8px 10px 7px;
   background: var(--bg-2);
   border: 1px solid var(--line);
@@ -515,7 +519,10 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 }
 .reader-item:hover { background: var(--bg-2); }
 .reader-item.active { background: var(--accent-wash); border-left-color: var(--accent); }
-.reader-item .nm { font-weight: 500; font-size: var(--tx-base); color: var(--tx-0); }
+.reader-item .nm {
+  font-weight: 500; font-size: var(--tx-base); color: var(--tx-0);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .reader-item .mt { display: flex; gap: var(--sp-2); font-size: var(--tx-xs); color: var(--tx-2); font-family: var(--font-mono); }
 .reader-doc {
   background: var(--bg-1);
@@ -544,6 +551,8 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
   padding: 1px 5px;
   border-radius: 3px;
   color: var(--tx-mono);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .reader-doc pre {
   background: var(--bg-0);

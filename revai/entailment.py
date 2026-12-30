@@ -767,11 +767,23 @@ def _walk_json_strings(value: Any, path: str = "$", depth: int = 0):
 
 _REPORT_PROSE_NAMES = frozenset({
     "audit-report.md",
+    "claim-entailment.json",
     "claim-review.json",
+    "evidence-bundle.md",
     "pipeline-audit.json",
     "quality-gate.json",
     "prompt.txt",
 })
+
+_REPORT_PROSE_SUBSTRINGS = (
+    "report-master",
+    "report-technical",
+    "evidence-bundle",
+    "audit-report",
+    "section-results",
+    "claim-entailment",
+    "claim-review",
+)
 
 
 def _is_non_prose_evidence_file(rel: str) -> bool:
@@ -781,10 +793,14 @@ def _is_non_prose_evidence_file(rel: str) -> bool:
     name = Path(low).name
     if name.startswith("report-") or name in _REPORT_PROSE_NAMES:
         return False
-    parts = Path(low).parts
-    if any(p.startswith(".") or p in ("llm-calls", "ui", "__pycache__", "node_modules") for p in parts):
+    if any(sub in name for sub in _REPORT_PROSE_SUBSTRINGS):
         return False
-    if "section-results" in name:
+    parts = Path(low).parts
+    if any(
+        p.startswith(".")
+        or p in ("correlate", "publish", "llm-calls", "ui", "__pycache__", "node_modules")
+        for p in parts
+    ):
         return False
     return True
 

@@ -44,9 +44,13 @@ export async function getSamples(): Promise<Sample[]> {
   return SampleSchema.array().parse(data)
 }
 
+export async function getModesInfo(sha: string): Promise<{ modes: string[]; default: string | null }> {
+  const data = (await raw(`/api/modes/${sha}`)) as { modes?: string[]; default?: string | null }
+  return { modes: data.modes ?? [], default: data.default ?? null }
+}
+
 export async function getModes(sha: string): Promise<string[]> {
-  const data = (await raw(`/api/modes/${sha}`)) as { modes?: string[] }
-  return data.modes ?? []
+  return (await getModesInfo(sha)).modes
 }
 
 export async function getStatus(sha: string, mode?: string | null) {

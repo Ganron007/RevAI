@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, Outlet, useParams } from 'react-router-dom'
-import { getHitlPending, getModes, getSamples, orchLive, orchStart, orchStop } from '../api/client'
+import { getHitlPending, getModesInfo, getSamples, orchLive, orchStart, orchStop } from '../api/client'
 import type { OrchLive, Sample } from '../api/types'
 import { ErrorBanner, Icon } from '../ds'
 import CaseChrome from '../layout/CaseChrome'
@@ -64,7 +64,10 @@ export default function CaseWorkspace() {
     let cancelled = false
     ;(async () => {
       try {
-        const [samples, m] = await Promise.all([getSamples(), getModes(sha).catch(() => [] as string[])])
+        const [samples, modeInfo] = await Promise.all([
+          getSamples(),
+          getModesInfo(sha).catch(() => ({ modes: [] as string[], default: null as string | null })),
+        ])
         if (cancelled) return
         const found = samples.find((s) => s.sha256 === sha) || null
         setSample(found)
@@ -76,12 +79,16 @@ export default function CaseWorkspace() {
           setHitlCount(0)
           return
         }
+        const m = modeInfo.modes
         setModes(m)
-        // prefer agentic > scripted > ui > legacy (null)
+        // Prefer backend-reported newest populated mode, else agentic > scripted > ui.
         let pick: string | null = null
         if (m.length) {
           const pref = ['agentic', 'scripted', 'ui']
-          pick = pref.find((p) => m.includes(p)) ?? m[0]
+          pick =
+            (modeInfo.default && m.includes(modeInfo.default) ? modeInfo.default : null) ??
+            pref.find((p) => m.includes(p)) ??
+            m[0]
           setMode(pick)
         } else {
           setMode(null)

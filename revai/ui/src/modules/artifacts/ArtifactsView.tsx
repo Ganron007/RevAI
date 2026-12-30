@@ -163,7 +163,7 @@ export default function ArtifactsView({ initialMode = 'reports' }: { initialMode
                 className={`reader-item${sel === f.path ? ' active' : ''}`}
                 onClick={() => void loadFile(f.path)}
               >
-                <span className="nm mono">{basename(f.path)}</span>
+                <span className="nm mono" title={f.path}>{basename(f.path)}</span>
                 <span className="mt">
                   {f.kind && <Badge tone="info">{f.kind}</Badge>}
                   <span>{fmtSize(f.size)}</span>

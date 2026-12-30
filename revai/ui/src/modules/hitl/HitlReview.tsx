@@ -91,7 +91,14 @@ export default function HitlReview() {
 
       {!pending.length ? (
         <Panel>
-          <EmptyState title={data?.error || 'Nothing pending'} detail="Complete a deep dive to populate the HITL queue" />
+          <EmptyState
+            title={data?.error || 'Nothing pending'}
+            detail={
+              data?.overall_confidence
+                ? `Deep dive completed (overall confidence ${data.overall_confidence}) — all annotations cleared auto-apply threshold`
+                : 'Complete a deep dive to populate the HITL queue'
+            }
+          />
         </Panel>
       ) : (
         <div className="table-wrap">

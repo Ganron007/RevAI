@@ -897,10 +897,12 @@ def api_quality_refresh(sha):
 def api_orch_active():
     """List running orchestrators (Flask-managed or CLI)."""
     active = []
+    seen_pids: set[int] = set()
     with _orch_procs_lock:
         for sha, proc in list(_orch_procs.items()):
             if proc.poll() is None and require_sha(sha):
                 active.append({"sha": sha, "pid": proc.pid, "source": "flask"})
+                seen_pids.add(int(proc.pid))
     try:
         ps = run_process_group(["pgrep", "-af", "stage_orchestrator"], capture_output=True, text=True, timeout=5)
         for line in (ps.stdout or "").splitlines():
@@ -911,8 +913,9 @@ def api_orch_active():
                 continue
             sha = m.group(1).lower()
             pid = line.strip().split()[0]
-            if pid.isdigit():
+            if pid.isdigit() and int(pid) not in seen_pids:
                 active.append({"sha": sha, "pid": int(pid), "source": "cli", "cmd": line[:200]})
+                seen_pids.add(int(pid))
     except Exception:
         pass
     return jsonify({"active": active})

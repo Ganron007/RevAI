@@ -27,9 +27,23 @@ def test_entailment_discovers_dynamic_artifacts_and_relocates_sibling_only(tmp_p
     (dd_dir / "05-deep-dive.json").write_text(
         json.dumps({"verdict": "suspicious"}), encoding="utf-8"
     )
-    # Prose reports must never be treated as ground-truth evidence artifacts.
+    # Prose reports (including numbered copies under correlate/ and publish/)
+    # must never be treated as ground-truth evidence artifacts.
     (tmp_path / "REPORT-MASTER-v3.md").write_text(
         "Hallucinated symbol totally_fake_evil_func\n", encoding="utf-8"
+    )
+    corr_dir = tmp_path / "correlate"
+    corr_dir.mkdir()
+    (corr_dir / "02-REPORT-MASTER-v3.md").write_text(
+        "Hallucinated symbol totally_fake_evil_func\n", encoding="utf-8"
+    )
+    (corr_dir / "03-REPORT-TECHNICAL-v3.md").write_text(
+        "Hallucinated symbol totally_fake_evil_func\n", encoding="utf-8"
+    )
+    pub_dir = tmp_path / "publish"
+    pub_dir.mkdir()
+    (pub_dir / "claim-entailment.json").write_text(
+        json.dumps({"leak": "totally_fake_evil_func"}), encoding="utf-8"
     )
 
     discovered = {
@@ -38,6 +52,9 @@ def test_entailment_discovers_dynamic_artifacts_and_relocates_sibling_only(tmp_p
     }
     assert "agentic_recovery/recovered-symbols.json" in discovered
     assert "REPORT-MASTER-v3.md" not in discovered
+    assert "correlate/02-REPORT-MASTER-v3.md" not in discovered
+    assert "correlate/03-REPORT-TECHNICAL-v3.md" not in discovered
+    assert "publish/claim-entailment.json" not in discovered
 
     # Real fact cited under the wrong sibling file -> relocated-citation (non-blocking).
     located, chk = entailment._cross_artifact_relocate(

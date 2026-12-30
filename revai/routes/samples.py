@@ -323,8 +323,9 @@ def stage_sample(src_path: str, family: str = "unknown") -> dict:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     sha = h.hexdigest()
-    # Initialize progress file (explicit ui mode — legacy flat dir retired in v2.0.0)
-    prog_dir = case_dir(sha, "ui")
+    # Initialize progress file via single source of truth run_mode_for()
+    _mode = run_mode_for(sha)
+    prog_dir = case_dir(sha, mode=_mode)
     prog_dir.mkdir(parents=True, exist_ok=True)
     prog_path = prog_dir / "intake-progress.json"
     prog_path.write_text(json.dumps({
@@ -333,7 +334,7 @@ def stage_sample(src_path: str, family: str = "unknown") -> dict:
         "msg": "launching intake_v2.py",
     }))
     # Delegate to intake_v2.py so Ghidra + IDA bootstrap actually runs.
-    intake_env = {**os.environ, "REVAI_RUN_MODE": "ui"}
+    intake_env = {**os.environ, "REVAI_RUN_MODE": run_mode_for(sha)}
     try:
         proc = run_process_group(
             ["python3", str(SCRIPTS_DIR / "intake_v2.py"),

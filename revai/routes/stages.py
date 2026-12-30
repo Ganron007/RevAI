@@ -48,17 +48,34 @@ bp = Blueprint("stages", __name__)
 
 @bp.route("/api/modes/<sha>")
 def api_modes(sha):
-    """List available run modes (subdirectories) for a sample."""
+    """List populated run modes (subdirectories with artifacts) for a sample."""
     sha = require_sha(sha)
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
     base = LOGS_DIR / sha
-    modes = []
+    modes: list[str] = []
+    populated: list[tuple[float, str]] = []
     if base.is_dir():
         for d in sorted(base.iterdir()):
-            if d.is_dir() and d.name not in ("deep_dive", "quick_scan", "publish", "correlate", "agentic_recovery", "ghidra-snapshots", "ida-snapshots"):
-                modes.append(d.name)
-    return jsonify({"sha": sha, "modes": modes})
+            if not d.is_dir() or d.name in (
+                "deep_dive", "quick_scan", "publish", "correlate",
+                "agentic_recovery", "ghidra-snapshots", "ida-snapshots",
+            ):
+                continue
+            try:
+                children = [c for c in d.iterdir() if not c.name.startswith(".")]
+            except OSError:
+                continue
+            if not children:
+                continue
+            modes.append(d.name)
+            try:
+                newest = max(c.stat().st_mtime for c in children)
+            except OSError:
+                newest = 0.0
+            populated.append((newest, d.name))
+    default_mode = max(populated)[1] if populated else (modes[0] if modes else None)
+    return jsonify({"sha": sha, "modes": modes, "default": default_mode})
 
 
 @bp.route("/api/status/<sha>")

@@ -117,6 +117,17 @@ def api_hitl_pending(sha):
                 "pending_count": 0,
                 "pending": [],
             })
+        if (SESSIONS_DIR / f"{sha}.json").is_file() or base.is_dir():
+            return jsonify({
+                "sha": sha,
+                "ready": False,
+                "note": "deep-dive.json not yet produced",
+                "overall_confidence": 0,
+                "hitl_threshold": HITL_2_CONFIDENCE_THRESHOLD,
+                "annotation_count": 0,
+                "pending_count": 0,
+                "pending": [],
+            })
         return jsonify({"error": "deep-dive.json not found", "pending": []}), 404
     try:
         dd = json.loads(dd_path.read_text())

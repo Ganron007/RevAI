@@ -101,3 +101,72 @@ def test_reviewer_test_inherits_main_llm_key_when_reviewer_blank(monkeypatch) ->
     assert data["reviewer_is_independent"] is False
     assert captured["api_key_override"] == "sk-main"
     assert captured["api_url_override"] == "https://example.test/v1"
+
+
+def test_api_modes_skips_empty_dirs_and_picks_newest_default(tmp_path: Path, monkeypatch) -> None:
+    import routes.stages as stages_mod
+    from flask import Flask
+
+    sha = "a" * 64
+    base = tmp_path / sha
+    (base / "agentic").mkdir(parents=True)  # empty placeholder — must be skipped!
+    ui_dir = base / "ui"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "orchestrator.log").write_text("ok", encoding="utf-8")
+
+    monkeypatch.setattr(stages_mod, "LOGS_DIR", tmp_path)
+    app = Flask(__name__)
+    app.register_blueprint(stages_mod.bp)
+    resp = app.test_client().get(f"/api/modes/{sha}")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["modes"] == ["ui"]
+    assert body["default"] == "ui"
+
+
+def test_api_orch_active_dedupes_flask_and_cli_pids(monkeypatch) -> None:
+    import routes.orchestrator as orch_mod
+    from flask import Flask
+
+    sha = "b" * 64
+    fake_proc = SimpleNamespace(pid=4800, poll=lambda: None)
+    monkeypatch.setattr(orch_mod, "_orch_procs", {sha: fake_proc})
+    monkeypatch.setattr(
+        orch_mod,
+        "run_process_group",
+        lambda *a, **k: SimpleNamespace(
+            stdout=f"4800 python3 /opt/scripts/stage_orchestrator.py --sha {sha}\n"
+        ),
+    )
+    app = Flask(__name__)
+    app.register_blueprint(orch_mod.bp)
+    resp = app.test_client().get("/api/orch/active")
+    assert resp.status_code == 200
+    active = resp.get_json()["active"]
+    assert len(active) == 1
+    assert active[0]["pid"] == 4800
+    assert active[0]["source"] == "flask"
+
+
+def test_hitl_pending_returns_200_ready_false_for_staged_case(tmp_path: Path, monkeypatch) -> None:
+    import routes.hitl as hitl_mod
+    from flask import Flask
+
+    sha = "c" * 64
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / f"{sha}.json").write_text("{}", encoding="utf-8")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(hitl_mod, "SESSIONS_DIR", sessions)
+    monkeypatch.setattr(hitl_mod, "LOGS_DIR", logs)
+    monkeypatch.setattr(hitl_mod, "case_dir", lambda s, m=None: logs / s / (m or "ui"))
+
+    app = Flask(__name__)
+    app.register_blueprint(hitl_mod.bp)
+    resp = app.test_client().get(f"/api/hitl/{sha}/pending?mode=ui")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ready"] is False
+    assert body["pending_count"] == 0
+    assert body["pending"] == []

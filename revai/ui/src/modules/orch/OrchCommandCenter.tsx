@@ -187,48 +187,68 @@ function LiveConsole({ live }: { live: OrchLive | null }) {
 
 /* ── Quality gate bar ───────────────────────────────────────────────── */
 function QualityBar({ live }: { live: OrchLive | null }) {
+  const [showIssues, setShowIssues] = useState(false)
   const issues = live?.quality_issues || []
   const checks = live?.quality_checks || {}
   const green = live?.quality_green
   const am = live?.audit_meta
   return (
-    <div className={`qgate ${green ? 'green' : green === false ? 'red' : ''}`}>
-      <Badge tone={green ? 'ok' : green === false ? 'danger' : 'default'}>
-        {green ? 'QUALITY GATE GREEN' : green === false ? 'QUALITY GATE FAIL' : 'NO GATE DATA'}
-      </Badge>
-      {am?.reviewer_is_independent != null && (
-        <span className="qgate-item" title={am.reviewer_model ? `Reviewer: ${am.reviewer_model}` : undefined}>
-          <Badge tone={am.reviewer_is_independent ? 'ok' : 'default'}>
-            {am.reviewer_is_independent ? 'reviewer: independent' : 'reviewer: shared'}
-          </Badge>
-        </span>
-      )}
-      {am?.relocated_total != null && am.relocated_total > 0 && (
-        <span className="qgate-item" title="Real facts verified in a sibling case artifact (non-blocking)">
-          <Badge tone="info">relocated: {am.relocated_total}</Badge>
-        </span>
-      )}
-      {am?.depth_status && (
-        <span className="qgate-item">
-          <Badge tone={am.depth_status === 'ok' || am.depth_status === 'done' ? 'ok' : 'default'}>
-            depth: {am.depth_status}
-          </Badge>
-        </span>
-      )}
-      {checks &&
-        Object.entries(checks)
-          .filter(([, v]) => v && typeof v === 'object' && 'source' in v)
-          .map(([k, v]) => (
-            <span key={k} className="qgate-item">
-              <span className="muted">{k}</span>
-              <SourceBadge source={v.source} />
-              {v.chars != null && <span className="mono" style={{ fontSize: 'var(--tx-xs)' }}>{Math.round(v.chars / 1000)}k</span>}
-            </span>
-          ))}
-      {issues.length > 0 && (
-        <span className="qgate-item" style={{ color: 'var(--danger)' }}>
-          <Icon.alert size={13} /> {issues.length} issue{issues.length === 1 ? '' : 's'}
-        </span>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' }}>
+      <div className={`qgate ${green ? 'green' : green === false ? 'red' : ''}`}>
+        <Badge tone={green ? 'ok' : green === false ? 'danger' : 'default'}>
+          {green ? 'QUALITY GATE GREEN' : green === false ? 'QUALITY GATE FAIL' : 'NO GATE DATA'}
+        </Badge>
+        {am?.reviewer_is_independent != null && (
+          <span className="qgate-item" title={am.reviewer_model ? `Reviewer: ${am.reviewer_model}` : undefined}>
+            <Badge tone={am.reviewer_is_independent ? 'ok' : 'default'}>
+              {am.reviewer_is_independent ? 'reviewer: independent' : 'reviewer: shared'}
+            </Badge>
+          </span>
+        )}
+        {am?.relocated_total != null && am.relocated_total > 0 && (
+          <span className="qgate-item" title="Real facts verified in a sibling case artifact (non-blocking)">
+            <Badge tone="info">relocated: {am.relocated_total}</Badge>
+          </span>
+        )}
+        {am?.depth_status && (
+          <span className="qgate-item">
+            <Badge tone={am.depth_status === 'ok' || am.depth_status === 'done' ? 'ok' : 'default'}>
+              depth: {am.depth_status}
+            </Badge>
+          </span>
+        )}
+        {checks &&
+          Object.entries(checks)
+            .filter(([, v]) => v && typeof v === 'object' && 'source' in v)
+            .map(([k, v]) => (
+              <span key={k} className="qgate-item">
+                <span className="muted">{k}</span>
+                <SourceBadge source={v.source} />
+                {v.chars != null && <span className="mono" style={{ fontSize: 'var(--tx-xs)' }}>{Math.round(v.chars / 1000)}k</span>}
+              </span>
+            ))}
+        {issues.length > 0 && (
+          <button
+            type="button"
+            className="qgate-item"
+            onClick={() => setShowIssues((v) => !v)}
+            style={{ color: 'var(--danger)', background: 'none', border: 0, cursor: 'pointer', padding: 0, font: 'inherit' }}
+            title="Show or hide quality gate issues"
+          >
+            <Icon.alert size={13} /> {`${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}`}
+          </button>
+        )}
+      </div>
+      {showIssues && issues.length > 0 && (
+        <div className="panel" style={{ padding: 'var(--sp-3)', fontSize: 'var(--tx-xs)' }}>
+          <ul style={{ margin: 0, paddingLeft: '1.2em', display: 'grid', gap: 4 }}>
+            {issues.map((it, idx) => (
+              <li key={idx} className="mono" style={{ color: 'var(--danger)', overflowWrap: 'anywhere' }}>
+                {String(it)}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   )
