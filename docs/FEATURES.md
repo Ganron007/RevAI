@@ -6,9 +6,9 @@ presence describes the implementation; it does not certify the current source
 revision or every sample path. The case studies retain run-specific evidence
 and historical results.
 
-## Current validation state — 2026-12-26 (v3.0.x)
+## Current validation state — 2026-12-30 (v4.0.0)
 
-RevAI `v3.0.0` (`40dccde`, paired with WinRE `0b43c00`) is live-verified across all 4 benchmark lanes (`da5807bb0997` benign `notepad.exe`, `70b500bbfe9f` trojanized Whale, `2a02b50282ab` UPX uploader, `8263fcdd1fd7` `s03.exe`). `verify_pipeline.py` passes **12/12 checks, 0 failures, 0 warnings**. First-time onboarding wizards (`setup-remnux.sh --mode|--link-winre`, dynamic `setup-winre-capture.sh`, and WinRE `install\setup-winre.ps1`) land in `v3.0.1`.
+RevAI `v4.0.0` closes the Track 1 + Track 2 empirical tool & stage audit overhaul on top of `v3.x`: dynamic case-artifact discovery with non-blocking `relocated-citation` cross-artifact resolution (keeping fabricated/contradictory claims strictly failing), post-repair unified v3 verdict locking, Go/runtime stdlib skipping in function recovery (`REVAI_RECOVERY_SKIP_STDLIB=1`), and an optional independent claim-reviewer model (`REVAI_LLM_REVIEWER_*`) wired through both the backend and the `:5000` Console UI. Prior `v3.0.0` (`40dccde`, paired with WinRE `0b43c00`) live benchmarks remain verified below. `verify_pipeline.py` passes **12/12 checks, 0 failures, 0 warnings**.
 
 Validated live across:
 - **S1 (`331bcdf17104`) 8-sample campaign & 4-mode matrix:** Mode (a) RevAI Agentic + WinRE, Mode (b) RevAI Scripted + WinRE (**0.47% violation rate**, 7 / 1,491 claims), Mode (c) Standalone WinRE Dynamic (**0%**, `all_green: true`), and Mode (d) Standalone WinRE Agentic-DBG (**0%**, `all_green: true`).

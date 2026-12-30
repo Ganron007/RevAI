@@ -148,6 +148,25 @@ else:
 import types as _types
 
 
+def _enforce_locked_verdict(md: str, locked_verdict: str | None) -> str:
+    """Force the report verdict banner and summary table row to match `locked_verdict`.
+
+    Runs unconditionally AFTER all LLM generation, `llm-empty` fallbacks, and
+    repair passes so `master_v3` and `technical_v3` can never diverge.
+    """
+    lv = str(locked_verdict or "").strip()
+    if not lv or not md:
+        return md
+    out = ensure_verdict_panel(md, lv)
+    out = re.sub(
+        r"(^\|\s*(?:Final\s+)?Verdict(?:\s+label\s+of\s+record)?\s*\|\s*)([^|\n]+)(\|)",
+        lambda m: f"{m.group(1)}{lv} {m.group(3)}",
+        out,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    return out
+
+
 def _resolve_shared_v3_verdict(sha: str, tools_results: dict | None) -> str | None:
     """Resolve one authoritative verdict label shared by BOTH master_v3 and
     technical_v3 so the two v3 reports can never diverge on the same run.
@@ -1742,7 +1761,17 @@ def run_section_based_publish(sha: str, tools_results: dict,
                 verdict_lock=master_verdict_lock,
             )
 
-    # Backward compatibility: also write at logs root
+    # Backward compatibility: also write at logs root.
+    # Final structural verdict lock AFTER all repairs & llm-empty fallbacks.
+    if expected_master_verdict:
+        report_markdown = _enforce_locked_verdict(report_markdown, expected_master_verdict)
+        (out_dir / "02-REPORT-MASTER-v3.md").write_text(report_markdown)
+        master_verdict_lock = cross_stage_verdict_lock(
+            infer_publish_verdict_from_markdown(report_markdown),
+            quick_verdict=expected_master_verdict,
+            deep_verdict=None if (_control_label or _cal_verdict) else deep_verdict,
+            published_verdict=infer_publish_verdict_from_markdown(report_markdown),
+        )
     root_dir = case_dir(sha)
     (root_dir / "REPORT-MASTER-v3.md").write_text(report_markdown)
     master_schema_used = _schema_used_for_results(section_results)
@@ -2265,6 +2294,17 @@ def _finalize_technical(sha: str, technical_report: dict,
     technical_report["quality"] = q
 
     tech_path = case_dir(sha) / "REPORT-TECHNICAL-v3.md"
+    if _expected_verdict:
+        tech_md = _enforce_locked_verdict(tech_md, _expected_verdict)
+        technical_report["markdown"] = tech_md
+        technical_verdict_lock = cross_stage_verdict_lock(
+            infer_publish_verdict_from_markdown(tech_md),
+            quick_verdict=_expected_verdict,
+            deep_verdict=(tools_results.get("deep") or {}).get("verdict")
+            if not (_control_label or _cal_verdict) else None,
+            published_verdict=infer_publish_verdict_from_markdown(tech_md),
+        )
+        technical_report["verdict_lock"] = technical_verdict_lock
     tech_md = sanitize_report_markdown(tech_md)
     tech_path.write_text(tech_md)
     (case_dir(sha) / "correlate" / "03-REPORT-TECHNICAL-v3.md").write_text(tech_md)

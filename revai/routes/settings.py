@@ -26,6 +26,7 @@ if __package__ and __package__.startswith("revai"):
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
+        _read_reviewer_key,
         _session_pipeline_mode,
         _validate_sha_url_vars,
     )
@@ -39,6 +40,7 @@ else:
         _llm_key_source,
         _mode_from_request,
         _read_llm_key,
+        _read_reviewer_key,
         _session_pipeline_mode,
         _validate_sha_url_vars,
     )
@@ -60,6 +62,25 @@ def _settings_public(cfg: dict) -> dict:
     out["llm_api_key"] = ""
     out["llm_api_key_set"] = bool(key and key != "***")
     out["llm_key_source"] = _llm_key_source()
+    rkey = out.get("reviewer_api_key") or ""
+    out["reviewer_api_key"] = ""
+    out["reviewer_api_key_set"] = bool(rkey and rkey != "***")
+    rev_model = (out.get("reviewer_model") or os.environ.get("REVAI_LLM_REVIEWER_MODEL") or "").strip()
+    rev_url = (out.get("reviewer_api_url") or os.environ.get("REVAI_LLM_REVIEWER_API_URL") or "").strip()
+    main_model = (out.get("llm_model") or os.environ.get("REVAI_LLM_MODEL") or "").strip()
+    main_url = (out.get("llm_api_url") or os.environ.get("REVAI_LLM_API_URL") or "").strip()
+    out["reviewer_model"] = rev_model
+    out["reviewer_api_url"] = rev_url
+    def _norm_url(u: str) -> str:
+        s = (u or "").strip().rstrip("/")
+        if not s:
+            return ""
+        return s if s.endswith("/chat/completions") else f"{s}/chat/completions"
+
+    out["reviewer_is_independent"] = bool(
+        (rev_model and main_model and rev_model != main_model)
+        or (rev_url and main_url and _norm_url(rev_url) != _norm_url(main_url))
+    )
     # Optional WinRE integration (non-secret settings + availability state).
     out.update({k: cfg.get(k, DEFAULT_CONFIG.get(k)) for k in WINRE_SETTINGS_KEYS})
     try:
@@ -118,9 +139,9 @@ def api_settings_post():
     for key in LLM_SETTINGS_KEYS:
         if key not in data:
             continue
-        if key == "llm_api_key":
+        if key in ("llm_api_key", "reviewer_api_key"):
             # The UI never stores secrets: key submissions are ignored here.
-            # Configure the key in /opt/revai/config/llm.env (read by the
+            # Configure keys in /opt/revai/config/llm.env (read by the
             # service via systemd EnvironmentFile).
             continue
         cfg[key] = data[key]
@@ -144,4 +165,35 @@ def api_settings_post():
     cfg["product_mode"] = DEFAULT_CONFIG["product_mode"]
     save_config(cfg)
     return jsonify({"ok": True, "config": _settings_public(load_config())})
+
+
+@bp.route("/api/settings/reviewer/test", methods=["POST"])
+def api_settings_reviewer_test():
+    """Run a 1-token connectivity probe against the resolved reviewer endpoint."""
+    cfg = load_config()
+    model = (cfg.get("reviewer_model") or os.environ.get("REVAI_LLM_REVIEWER_MODEL") or cfg.get("llm_model") or os.environ.get("REVAI_LLM_MODEL") or "").strip()
+    url = (cfg.get("reviewer_api_url") or os.environ.get("REVAI_LLM_REVIEWER_API_URL") or cfg.get("llm_api_url") or os.environ.get("REVAI_LLM_API_URL") or "").strip()
+    key = (_read_reviewer_key() or cfg.get("reviewer_api_key") or "").strip()
+    if not model or not url or not key:
+        return jsonify({"ok": False, "error": "reviewer model, API URL, or API key not configured"}), 400
+    try:
+        from v2_lib import llm_judge
+        resp = llm_judge(
+            "Reply with OK",
+            model=model,
+            max_retries=1,
+            timeout_s=30,
+            max_tokens_override=8,
+            api_url_override=url,
+            api_key_override=key,
+        )
+        ok = bool(resp and resp.get("choices"))
+        pub = _settings_public(cfg)
+        return jsonify({
+            "ok": ok,
+            "model": model,
+            "reviewer_is_independent": pub.get("reviewer_is_independent", False),
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "model": model, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}), 502
 

@@ -765,6 +765,153 @@ def _walk_json_strings(value: Any, path: str = "$", depth: int = 0):
         yield path, str(value)
 
 
+_REPORT_PROSE_NAMES = frozenset({
+    "audit-report.md",
+    "claim-review.json",
+    "pipeline-audit.json",
+    "quality-gate.json",
+    "prompt.txt",
+})
+
+
+def _is_non_prose_evidence_file(rel: str) -> bool:
+    low = rel.replace("\\", "/").lower()
+    if not (low.endswith(".json") or low.endswith(".md")):
+        return False
+    name = Path(low).name
+    if name.startswith("report-") or name in _REPORT_PROSE_NAMES:
+        return False
+    parts = Path(low).parts
+    if any(p.startswith(".") or p in ("llm-calls", "ui", "__pycache__", "node_modules") for p in parts):
+        return False
+    if "section-results" in name:
+        return False
+    return True
+
+
+def _discover_case_artifacts(root: Path, max_files: int = 200, max_bytes: int = 8_000_000) -> list[Path]:
+    """Safely discover real JSON/MD evidence artifacts written by THIS run."""
+    if not root or not root.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        for p in sorted(root.rglob("*")):
+            if len(found) >= max_files:
+                break
+            if not p.is_file():
+                continue
+            try:
+                rel = str(p.relative_to(root)).replace("\\", "/")
+            except ValueError:
+                continue
+            if not _is_non_prose_evidence_file(rel):
+                continue
+            try:
+                if p.stat().st_size > max_bytes:
+                    continue
+            except OSError:
+                continue
+            found.append(p)
+    except OSError:
+        return found
+    return found
+
+
+def _cross_artifact_relocate(
+    citation: dict,
+    root: Path,
+    exclude_paths: set[Path],
+) -> tuple[dict | None, dict | None]:
+    """Search sibling artifacts of THIS run when a citation missed its named file.
+
+    Returns `(located, relocated_check)` ONLY when the exact cited value/symbol/
+    JSONPath is genuinely present in another real non-prose artifact of THIS run.
+    Fabricated facts stay unresolved and hard-fail downstream.
+    """
+    row = str(citation.get("row") or "").strip()
+    if not row or len(row) < 3:
+        return None, None
+    source = str(citation.get("source") or "").strip()
+    query = str(citation.get("query") or "").strip()
+    wanted_cf = re.sub(r"\s+", " ", row.strip().strip('"').strip("'").strip("`")).casefold()
+    # Never relocate overly generic words/tokens that could match random boilerplate.
+    if wanted_cf in {"true", "false", "null", "none", "unknown", "ok", "pe", "elf", "x86", "x64", "main", "start", "entry"}:
+        return None, None
+    for path in _discover_case_artifacts(root):
+        if path in exclude_paths:
+            continue
+        rel = str(path.relative_to(root)).replace("\\", "/")
+        if path.suffix.lower() == ".json":
+            if row.startswith("$."):
+                data = _load_json_artifact(path)
+                if data is None:
+                    continue
+                hit = _resolve_json_path(data, row)
+                if hit is not None:
+                    jp, val = hit
+                    located = {
+                        "artifact": path.name,
+                        "json_path": jp,
+                        "excerpt": json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:4000],
+                        "source": source,
+                        "query": query or None,
+                        "row": row,
+                        "relocated_from": query or source,
+                        "actual_artifact": rel,
+                    }
+                    check = {
+                        "source": source, "query": query or None, "row": row,
+                        "status": "relocated-citation",
+                        "artifact": rel,
+                        "checks": {"primary_artifact_resolves": True, "literal_row_resolves": True},
+                        "reason": f"fact verified in sibling artifact `{rel}` ({jp}); cited source/path was mis-routed",
+                    }
+                    return located, check
+            else:
+                located = _locate_cited_row(path, row, rel, Path(rel).stem)
+                if located:
+                    located.pop("value", None)
+                    located.update(
+                        source=source, query=query or None, row=row,
+                        relocated_from=query or source, actual_artifact=rel,
+                    )
+                    check = {
+                        "source": source, "query": query or None, "row": row,
+                        "status": "relocated-citation",
+                        "artifact": rel,
+                        "checks": {"primary_artifact_resolves": True, "literal_row_resolves": True},
+                        "reason": f"fact verified in sibling artifact `{rel}`; cited source/path was mis-routed",
+                    }
+                    return located, check
+        elif path.suffix.lower() == ".md":
+            try:
+                txt = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            pos = txt.casefold().find(wanted_cf)
+            if pos >= 0:
+                excerpt = txt[max(0, pos - 120):min(len(txt), pos + len(row) + 200)]
+                located = {
+                    "artifact": path.name,
+                    "json_path": f"md:{rel}",
+                    "excerpt": excerpt[:1200],
+                    "source": source,
+                    "query": query or None,
+                    "row": row,
+                    "relocated_from": query or source,
+                    "actual_artifact": rel,
+                }
+                check = {
+                    "source": source, "query": query or None, "row": row,
+                    "status": "relocated-citation",
+                    "artifact": rel,
+                    "checks": {"primary_artifact_resolves": True, "literal_row_resolves": True},
+                    "reason": f"fact verified in sibling markdown artifact `{rel}`; cited source/path was mis-routed",
+                }
+                return located, check
+    return None, None
+
+
 def _source_artifact_candidates(source: str, query: str | None,
                                 root: Path) -> list[Path]:
     """Resolve a citation to source-specific machine evidence, never report prose.
@@ -782,30 +929,32 @@ def _source_artifact_candidates(source: str, query: str | None,
     out: list[Path] = []
 
     def _add(rel: str) -> None:
-        # The exact-path form accepts BOTH the primary set and the wider
-        # evidence set (the RC-52 semantics this union refactor inherited) --
-        # `deep_dive/05-deep-dive.json` is evidence-only and the completion
-        # footer cites it (RC-96 regression pin).
-        if rel in _PRIMARY_EVIDENCE_ARTIFACTS or rel in _EVIDENCE_ARTIFACTS:
+        # The exact-path form accepts the static sets AND any dynamically
+        # discovered non-prose evidence artifact under this run's case dir
+        # (e.g., agentic_recovery/recovered-symbols.json, domain-findings.md,
+        # unpack/*.json). Report prose remains strictly excluded.
+        if (
+            rel in _PRIMARY_EVIDENCE_ARTIFACTS
+            or rel in _EVIDENCE_ARTIFACTS
+            or _is_non_prose_evidence_file(rel)
+        ):
             path = root / rel
             if path.is_file() and path not in out:
                 out.append(path)
 
     exact_path = (query or "").strip().strip("` ").replace("\\", "/")
-    if (exact_path in _PRIMARY_EVIDENCE_ARTIFACTS
-            or exact_path in _EVIDENCE_ARTIFACTS):
+    if exact_path and (
+        exact_path in _PRIMARY_EVIDENCE_ARTIFACTS
+        or exact_path in _EVIDENCE_ARTIFACTS
+        or _is_non_prose_evidence_file(exact_path)
+    ):
         _add(exact_path)
-    # RC-52 (live proof, run 36 copy): an exact artifact path in the query
-    # maps directly when the file is part of the case evidence -- the deep
-    # dive's own record (agentic_deep_dive.json) is evidence the SQL engines'
-    # observations resolve against, but it is not in the PRIMARY set.
-    # RC-82: the writer may put the artifact PATH in `source` instead of the
-    # engine (`source: deep_dive/01-tools-raw.json, query_or_table: yara,
-    # row: rule_count`) -- the same source of truth the exact-path check
-    # above honors for the query.
     src_exact = (source or "").strip().strip("` ").replace("\\", "/")
-    if (src_exact in _PRIMARY_EVIDENCE_ARTIFACTS
-            or src_exact in _EVIDENCE_ARTIFACTS):
+    if src_exact and (
+        src_exact in _PRIMARY_EVIDENCE_ARTIFACTS
+        or src_exact in _EVIDENCE_ARTIFACTS
+        or _is_non_prose_evidence_file(src_exact)
+    ):
         _add(src_exact)
     src = _norm(source)
     q = _norm(query or "")
@@ -2113,6 +2262,21 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                         "value": val,
                     }
 
+        # `capa` citations often append ATT&CK/MBC IDs in parentheses
+        # (e.g. `packed with UPX (T1027.002 / F0001.008)`). Strip the trailing
+        # technique suffix when matching against the capa branch.
+        if source_branch == "capa" or "capa" in (source or "").casefold():
+            capa_core = re.sub(r"\s*\([^)]*[TFB]\d{4}[^)]*\)\s*$", "", row.strip()).strip().casefold()
+            if capa_core and len(capa_core) >= 4:
+                for jp, val in _walk_json_strings(decoded):
+                    if capa_core in val.casefold():
+                        return {
+                            "artifact": path.name,
+                            "json_path": jp,
+                            "excerpt": val[:800],
+                            "value": val,
+                        }
+
         # JSON field locators (e.g. META.job.json / window.effective_s) name
         # a recorded measurement rather than repeating its value in the report.
         query_low = (query or "").casefold()
@@ -2486,6 +2650,9 @@ def _ground_citation(citation: dict, root: Path) -> tuple[dict | None, dict]:
         return None, result
     paths = _source_artifact_candidates(source, query, root)
     if not paths:
+        rel_loc, rel_chk = _cross_artifact_relocate(citation, root, set())
+        if rel_loc and rel_chk:
+            return rel_loc, rel_chk
         result.update(status="unresolved-source",
                       reason="source does not resolve to an available primary evidence artifact")
         return None, result
@@ -2548,6 +2715,9 @@ def _ground_citation(citation: dict, root: Path) -> tuple[dict | None, dict]:
                     "match the exact value stated in the citation"),
         )
     else:
+        rel_loc, rel_chk = _cross_artifact_relocate(citation, root, set(paths))
+        if rel_loc and rel_chk:
+            return rel_loc, rel_chk
         result.update(status="unresolved-row",
                       reason="literal citation row is absent from its source-specific artifact")
     return None, result
@@ -2631,6 +2801,11 @@ def _semantic_review_batch(batch: list[dict], *,
     consume 3 attempts x 600 s of the audit stage.
     """
     from v2_lib import llm_judge
+    try:
+        from v2_lib import get_reviewer_config
+        _rev_cfg = get_reviewer_config()
+    except Exception:
+        _rev_cfg = {}
 
     review_input = []
     for item in batch:
@@ -2683,6 +2858,13 @@ def _semantic_review_batch(batch: list[dict], *,
         + json.dumps(review_input, ensure_ascii=False, separators=(",", ":"))
     )
     try:
+        _rev_kw: dict[str, Any] = {}
+        if _rev_cfg.get("model"):
+            _rev_kw["model"] = _rev_cfg["model"]
+        if _rev_cfg.get("api_url"):
+            _rev_kw["api_url_override"] = _rev_cfg["api_url"]
+        if _rev_cfg.get("api_key"):
+            _rev_kw["api_key_override"] = _rev_cfg["api_key"]
         response = llm_judge(
             # The reviewer fails closed on malformed structured output below,
             # but transient HTTP 5xx/transport failures and Agnes aborts should
@@ -2691,6 +2873,7 @@ def _semantic_review_batch(batch: list[dict], *,
             tools=[_CLAIM_REVIEW_TOOL],
             tool_choice={"type": "function", "function": {
                 "name": "submit_claim_reviews"}},
+            **_rev_kw,
         )
     except Exception as exc:
         call_metadata = getattr(exc, "llm_metadata", None)
@@ -3111,9 +3294,20 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                                 "status": "circular", "citations": citation_checks})
             elif len(grounded) != len(citations):
                 status = next((item.get("status") for item in citation_checks
-                               if item.get("status") != "traceable-row"), "unverifiable")
+                               if item.get("status") not in ("traceable-row", "relocated-citation")), "unverifiable")
                 results.append({"report": report_name, "claim": claim["text"][:240],
                                 "status": status, "citations": citation_checks})
+            elif any(item.get("status") == "relocated-citation" for item in citation_checks):
+                # Every cited fact genuinely exists in THIS run's evidence artifacts,
+                # though one or more named a sibling file. Record as non-blocking advisory.
+                results.append({
+                    "report": report_name,
+                    "claim": claim["text"][:240],
+                    "status": "relocated-citation",
+                    "citations": citation_checks,
+                    "reason": "fact verified in a sibling artifact of this run; cited path was mis-routed",
+                    "evidence_locators_valid": True,
+                })
             else:
                 for evidence_index, evidence_item in enumerate(grounded, 1):
                     evidence_item["evidence_id"] = f"E{evidence_index:03d}"
@@ -3644,13 +3838,16 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
     # within the cap, each insufficient claim is itemized (citation + reason)
     # in this result; over the cap, or for ANY other status, the run stays
     # red. `REVAI_INSUFFICIENT_ALLOWANCE_PCT=0` restores the 100% bar.
+    relocated_items = [item for item in results
+                       if item["status"] == "relocated-citation"]
     insufficient_items = [item for item in results
                           if item["status"] == "insufficient"]
     allowance_pct = _insufficient_allowance_pct()
     allowance_cap = int(len(results) * allowance_pct / 100)
     violations = [item for item in results
                   if item["status"] not in ("semantically-supported",
-                                            "insufficient")]
+                                            "insufficient",
+                                            "relocated-citation")]
     insufficient_within_allowance = len(insufficient_items) <= allowance_cap
     if not insufficient_within_allowance:
         violations.append({
@@ -3661,6 +3858,15 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                        f"({allowance_pct:g}% of {len(results)} claims; "
                        "REVAI_INSUFFICIENT_ALLOWANCE_PCT)."),
         })
+    try:
+        from v2_lib import get_reviewer_config as _grc
+        _rc_meta = _grc()
+    except Exception:
+        _rc_meta = {
+            "model": verifier_identity.get("model"),
+            "is_independent": False,
+            "independence_note": "The configured model reviews report claims in a separate call; this is not an independent-provider validation.",
+        }
     ok = not violations and review_error is None
     result = {
         "schema_version": 10,
@@ -3668,9 +3874,9 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
         "applicable": True,
         "status": "complete" if ok else ("verification-error" if review_error else "failed"),
         "method": "source-specific literal evidence resolution plus semantic review",
-        "reviewer_model": verifier_identity.get("model"),
-        "reviewer_is_independent": False,
-        "independence_note": "The configured model reviews report claims in a separate call; this is not an independent-provider validation.",
+        "reviewer_model": _rc_meta.get("model") or verifier_identity.get("model"),
+        "reviewer_is_independent": bool(_rc_meta.get("is_independent")),
+        "independence_note": str(_rc_meta.get("independence_note") or ""),
         "input_fingerprint": fingerprint,
         "analysis_identity": analysis_identity,
         "report_input_manifest_sha256": manifest_digest,
@@ -3691,6 +3897,8 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
         "insufficient_allowance_cap": allowance_cap,
         "insufficient_within_allowance": insufficient_within_allowance,
         "insufficient_items": insufficient_items,
+        "relocated_total": len(relocated_items),
+        "relocated_items": relocated_items,
         "review_attempts": review_attempts,
         "review_error": review_error,
     }

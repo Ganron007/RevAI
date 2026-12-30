@@ -190,11 +190,31 @@ function QualityBar({ live }: { live: OrchLive | null }) {
   const issues = live?.quality_issues || []
   const checks = live?.quality_checks || {}
   const green = live?.quality_green
+  const am = live?.audit_meta
   return (
     <div className={`qgate ${green ? 'green' : green === false ? 'red' : ''}`}>
       <Badge tone={green ? 'ok' : green === false ? 'danger' : 'default'}>
         {green ? 'QUALITY GATE GREEN' : green === false ? 'QUALITY GATE FAIL' : 'NO GATE DATA'}
       </Badge>
+      {am?.reviewer_is_independent != null && (
+        <span className="qgate-item" title={am.reviewer_model ? `Reviewer: ${am.reviewer_model}` : undefined}>
+          <Badge tone={am.reviewer_is_independent ? 'ok' : 'default'}>
+            {am.reviewer_is_independent ? 'reviewer: independent' : 'reviewer: shared'}
+          </Badge>
+        </span>
+      )}
+      {am?.relocated_total != null && am.relocated_total > 0 && (
+        <span className="qgate-item" title="Real facts verified in a sibling case artifact (non-blocking)">
+          <Badge tone="info">relocated: {am.relocated_total}</Badge>
+        </span>
+      )}
+      {am?.depth_status && (
+        <span className="qgate-item">
+          <Badge tone={am.depth_status === 'ok' || am.depth_status === 'done' ? 'ok' : 'default'}>
+            depth: {am.depth_status}
+          </Badge>
+        </span>
+      )}
       {checks &&
         Object.entries(checks)
           .filter(([, v]) => v && typeof v === 'object' && 'source' in v)

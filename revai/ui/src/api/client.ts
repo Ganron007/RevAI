@@ -210,6 +210,15 @@ export async function saveSettings(body: Partial<LlmSettings>) {
   return data as { ok: boolean; config: LlmSettings }
 }
 
+export async function testReviewer() {
+  return raw('/api/settings/reviewer/test', { method: 'POST' }) as Promise<{
+    ok: boolean
+    model?: string
+    reviewer_is_independent?: boolean
+    error?: string
+  }>
+}
+
 // ---- Optional dynamic companion (WinRE on a FlareVM) ----------------------
 
 export async function testWinre() {

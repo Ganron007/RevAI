@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getSettings, saveSettings, testWinre } from '../api/client'
+import { getSettings, saveSettings, testReviewer, testWinre } from '../api/client'
 import type { LlmSettings, RunConfig } from '../api/types'
 import { Button, ErrorBanner, Field, Icon, Input, Muted, NoteBanner, PageHeader, Panel, Select } from '../ds'
 
@@ -47,6 +47,25 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false)
   const [winreTesting, setWinreTesting] = useState(false)
   const [winreTestMsg, setWinreTestMsg] = useState<string | null>(null)
+  const [revTesting, setRevTesting] = useState(false)
+  const [revTestMsg, setRevTestMsg] = useState<string | null>(null)
+
+  const handleTestReviewer = async () => {
+    setRevTesting(true)
+    setRevTestMsg(null)
+    try {
+      const r = await testReviewer()
+      setRevTestMsg(
+        r.ok
+          ? `OK · ${r.model} (${r.reviewer_is_independent ? 'independent' : 'shared with writer'})`
+          : `failed: ${r.error || 'unknown error'}`,
+      )
+    } catch (e) {
+      setRevTestMsg(`failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setRevTesting(false)
+    }
+  }
 
   const testConnection = async () => {
     setWinreTesting(true)
@@ -86,6 +105,8 @@ export default function SettingsPage() {
         llm_model: cfg.llm_model || '',
         llm_api_url: cfg.llm_api_url || '',
         llm_reasoning: cfg.llm_reasoning || '',
+        reviewer_model: cfg.reviewer_model || '',
+        reviewer_api_url: cfg.reviewer_api_url || '',
         // Optional dynamic companion (WinRE) — non-secret; key is a path only.
         winre_enabled: Boolean(cfg.winre_enabled),
         flare_host: cfg.flare_host || '',
@@ -189,6 +210,48 @@ export default function SettingsPage() {
             <Muted>
               Product mode: {cfg.product_mode || 'LLM-only · static RE · LangGraph orch'}
             </Muted>
+          </div>
+        </Panel>
+
+        <Panel title="Independent Reviewer Model (Optional)" style={{ marginTop: 'var(--sp-4)' }}>
+          <Muted>
+            Leave blank to inherit the main LLM backend (reviewer_is_independent=false). Set a
+            distinct model or API URL to verify report claims independently in entailment checks.
+          </Muted>
+          <div style={{ display: 'grid', gap: 'var(--sp-3)', marginTop: 'var(--sp-3)' }}>
+            <Field label="Reviewer model" hint="REVAI_LLM_REVIEWER_MODEL (blank = inherits main model)">
+              <Input
+                value={cfg.reviewer_model || ''}
+                onChange={(e) => setCfg({ ...cfg, reviewer_model: e.target.value })}
+                placeholder="(inherits main model)"
+              />
+            </Field>
+            <Field label="Reviewer API URL" hint="REVAI_LLM_REVIEWER_API_URL (blank = inherits main URL)">
+              <Input
+                value={cfg.reviewer_api_url || ''}
+                onChange={(e) => setCfg({ ...cfg, reviewer_api_url: e.target.value })}
+                placeholder="(inherits main API URL)"
+              />
+            </Field>
+            <Field
+              label="Reviewer API key"
+              hint="optional REVAI_LLM_REVIEWER_API_KEY in /opt/revai/config/llm.env (blank = inherits main key)"
+            >
+              <div style={{ padding: '6px 0', color: 'var(--fg-dim)' }}>
+                {cfg.reviewer_api_key_set
+                  ? 'configured separately in /opt/revai/config/llm.env'
+                  : 'inherits main REVAI_LLM_API_KEY'}
+              </div>
+            </Field>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-3)' }}>
+              <Button type="button" onClick={handleTestReviewer} disabled={revTesting}>
+                {revTesting ? 'Testing…' : 'Test reviewer'}
+              </Button>
+              <Muted>
+                Status: {cfg.reviewer_is_independent ? 'independent' : 'shared with main model'}
+                {revTestMsg ? ` · ${revTestMsg}` : ''}
+              </Muted>
+            </div>
           </div>
         </Panel>
 

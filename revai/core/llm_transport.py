@@ -303,6 +303,69 @@ def get_llm_model() -> str:
     return get_default_model()
 
 
+def _normalize_chat_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    return u if u.endswith("/chat/completions") else f"{u}/chat/completions"
+
+
+def get_reviewer_model() -> str:
+    """Optional independent claim-reviewer model; falls back to main model."""
+    return (os.environ.get("REVAI_LLM_REVIEWER_MODEL") or "").strip() or get_llm_model()
+
+
+def get_reviewer_api_url() -> str:
+    """Optional independent claim-reviewer API URL; falls back to main URL."""
+    explicit = (os.environ.get("REVAI_LLM_REVIEWER_API_URL") or "").strip()
+    if explicit:
+        return _normalize_chat_url(explicit)
+    return get_llm_api_url()
+
+
+def get_reviewer_api_key() -> str:
+    """Optional independent claim-reviewer API key; falls back to main key."""
+    explicit = (os.environ.get("REVAI_LLM_REVIEWER_API_KEY") or "").strip()
+    if explicit:
+        return explicit
+    return load_api_key()
+
+
+def reviewer_is_independent() -> bool:
+    """True when the reviewer uses a distinct model or distinct API endpoint."""
+    rev_model = (os.environ.get("REVAI_LLM_REVIEWER_MODEL") or "").strip()
+    rev_url_raw = (os.environ.get("REVAI_LLM_REVIEWER_API_URL") or "").strip()
+    main_model = (get_llm_model() or "").strip()
+    main_url = ""
+    try:
+        main_url = get_llm_api_url()
+    except Exception:
+        main_url = (os.environ.get("REVAI_LLM_API_URL") or "").strip()
+    rev_url = _normalize_chat_url(rev_url_raw) if rev_url_raw else main_url
+    model_diff = bool(rev_model and main_model and rev_model != main_model)
+    url_diff = bool(rev_url_raw and rev_url.rstrip("/") != main_url.rstrip("/"))
+    return model_diff or url_diff
+
+
+def get_reviewer_config() -> dict:
+    """Resolved reviewer endpoint configuration (never logs secret values)."""
+    rev_model = get_reviewer_model()
+    rev_url = get_reviewer_api_url()
+    rev_key = get_reviewer_api_key()
+    indep = reviewer_is_independent()
+    return {
+        "model": rev_model,
+        "api_url": rev_url,
+        "api_key": rev_key,
+        "is_independent": indep,
+        "independence_note": (
+            "Independent reviewer model/endpoint configured for claim review."
+            if indep
+            else "The configured model reviews report claims in a separate call; this is not an independent-provider validation."
+        ),
+    }
+
+
 def get_llm_api_url() -> str:
     """Return the LLM API base URL from env, and ensure it points to the
     chat-completions endpoint. No hardcoded default.
@@ -1200,7 +1263,9 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
               max_tokens_override: int | None = None,
               temperature_override: float | None = None,
               tools: list[dict] | None = None,
-              tool_choice: str | dict | None = None) -> dict:
+              tool_choice: str | dict | None = None,
+              api_url_override: str | None = None,
+              api_key_override: str | None = None) -> dict:
     """Call the configured LLM chat API with retries. Returns the FULL response dict.
 
     Configuration is read from environment at runtime (no hardcoded defaults):
@@ -1219,9 +1284,9 @@ def llm_judge(prompt: str, model: str | None = None, max_retries: int = 3,
     import urllib.request
     import urllib.error
 
-    api_key = load_api_key()
+    api_key = (api_key_override or "").strip() or load_api_key()
     effective_model = (model or get_llm_model()).strip()
-    api_url = get_llm_api_url()
+    api_url = _normalize_chat_url(api_url_override) if (api_url_override or "").strip() else get_llm_api_url()
     # Agnes documents Thinking mode through chat_template_kwargs. Honor the
     # configured level as an on/off request there; its API does not document a
     # per-request effort value. StepFun documents a per-model reasoning_effort

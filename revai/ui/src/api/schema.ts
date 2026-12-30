@@ -166,6 +166,15 @@ export const OrchLiveSchema = z
       })
       .passthrough()
       .nullish(),
+    audit_meta: z
+      .object({
+        reviewer_is_independent: optBool,
+        reviewer_model: optStr,
+        relocated_total: optNum,
+        depth_status: optStr,
+      })
+      .passthrough()
+      .nullish(),
   })
   .passthrough()
 
@@ -245,6 +254,11 @@ export const LlmSettingsSchema = z
     llm_api_key: optStr,
     llm_api_key_set: z.boolean().optional(),
     llm_reasoning: optStr,
+    reviewer_model: optStr,
+    reviewer_api_url: optStr,
+    reviewer_api_key: optStr,
+    reviewer_api_key_set: z.boolean().optional(),
+    reviewer_is_independent: z.boolean().optional(),
     product_mode: optStr,
     run_config: z
       .object({

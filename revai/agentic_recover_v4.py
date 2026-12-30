@@ -505,12 +505,19 @@ _BOILERPLATE_FUNC_PREFIXES = (
     "curl_", "llist_", "mbedtls_", "openssl_", "ssl_", "evp_", "crypto_",
     "zlib_", "inflate", "deflate", "adler32", "crc32_",
     # Go / runtime stdlib boilerplate (keep main.* user functions untouched)
-    "runtime.", "runtime/", "internal/", "syscall.", "sync.", "sync/",
-    "reflect.", "unicode.", "unicode/", "fmt.", "strconv.", "crypto/internal/",
+    "runtime.", "runtime/", "internal/", "syscall.", "syscall/", "sync.", "sync/",
+    "reflect.", "unicode.", "unicode/", "fmt.", "strconv.", "crypto/", "net.", "net/",
     "type:.eq.", "type:.hash.", "type:.", "go.", "math.", "math/", "sort.",
-    "io.", "os.", "time.", "bytes.", "strings.", "errors.", "encoding/",
-    "net/http.", "path/", "bufio.", "context.", "flag.", "log.", "regexp.",
+    "io.", "io/", "os.", "os/", "time.", "bytes.", "strings.", "errors.", "encoding/",
+    "path.", "path/", "bufio.", "context.", "flag.", "log.", "regexp.", "compress/",
+    "archive/", "database/", "html/", "text/", "hash/", "embed.", "debug/", "plugin.",
 )
+
+
+def _skip_stdlib_enabled() -> bool:
+    return os.environ.get("REVAI_RECOVERY_SKIP_STDLIB", "1").strip().lower() not in (
+        "0", "false", "no", "off"
+    )
 
 
 def is_boilerplate_function(name: str) -> bool:
@@ -520,6 +527,8 @@ def is_boilerplate_function(name: str) -> bool:
     if not low:
         return False
     if low.startswith("main."):
+        return False
+    if not _skip_stdlib_enabled():
         return False
     return low.startswith(_BOILERPLATE_FUNC_PREFIXES)
 
@@ -841,7 +850,9 @@ def triage_functions(
                 "name": fname,
                 "score": 0.9,
                 "matched_rules": ["boilerplate_filter"],
-                "notes": "skipped CRT/static-library boilerplate",
+                "notes": "skipped CRT/static-library/stdlib boilerplate (symbol preserved)",
+                "source": "symbol_table",
+                "skipped_reason": "stdlib_skipped",
             }
             continue
 
@@ -864,13 +875,15 @@ def build_base_resolved(funcs: list[dict], signatures: dict[str, dict]) -> dict[
         name = f.get("name", "")
         sig = signatures.get(addr)
         if sig:
+            is_stdlib = sig.get("skipped_reason") == "stdlib_skipped"
             resolved[addr] = {
                 "function_name": sig["name"],
                 "confidence": sig["score"],
                 "parameters": [],
                 "return_type": "void",
                 "notes": f"signature match: {sig['matched_rules']}; {sig['notes']}",
-                "source": "signature_db",
+                "source": "symbol_table" if is_stdlib else "signature_db",
+                **({"skipped_reason": "stdlib_skipped"} if is_stdlib else {}),
             }
         elif name and not name.startswith("FUN_") and name != "entry":
             resolved[addr] = {

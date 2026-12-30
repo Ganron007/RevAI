@@ -551,6 +551,7 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
         } if deep else {},
         "stages_run": trace.get("stages_run") or [],
         "elapsed_s": trace.get("elapsed_s"),
+        "audit_meta": _build_audit_meta(root),
         "artifacts": {
             "orchestrator_log": log_path.is_file(),
             "orchestrator_trace": (root / "orchestrator_trace.json").is_file(),
@@ -558,6 +559,23 @@ def orch_live_payload(sha: str, mode: str | None = None) -> dict:
             "pipeline_audit": (root / "pipeline-audit.json").is_file(),
         },
     }
+
+
+def _build_audit_meta(root: Path) -> dict:
+    """Compact non-secret summary of claim review, relocated cites, and depth status."""
+    ent = _load_json_safe(root / "publish" / "claim-entailment.json")
+    depth = _load_json_safe(root / "depth-status.json")
+    meta: dict = {}
+    if isinstance(ent, dict) and ent:
+        if "reviewer_is_independent" in ent:
+            meta["reviewer_is_independent"] = bool(ent.get("reviewer_is_independent"))
+        if ent.get("reviewer_model"):
+            meta["reviewer_model"] = str(ent.get("reviewer_model"))
+        if ent.get("relocated_total") is not None:
+            meta["relocated_total"] = int(ent.get("relocated_total") or 0)
+    if isinstance(depth, dict) and depth:
+        meta["depth_status"] = str(depth.get("status") or depth.get("state") or "")
+    return meta
 
 
 def start_orchestrator(sha: str | None, sample_path: str | None) -> dict:

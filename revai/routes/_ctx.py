@@ -84,6 +84,10 @@ DEFAULT_CONFIG = {
     "llm_api_url": "",
     "llm_api_key": "",
     "llm_reasoning": "",
+    # Optional independent claim-reviewer role (never stores secret key in JSON).
+    "reviewer_model": "",
+    "reviewer_api_url": "",
+    "reviewer_api_key": "",
     "product_mode": "LLM-only · static RE · LangGraph orch",
     # Optional dynamic companion (WinRE on a FlareVM). Non-secret only: the SSH
     # key is stored as a PATH; key material never enters the Console.
@@ -106,7 +110,10 @@ DEFAULT_CONFIG = {
 }
 
 
-LLM_SETTINGS_KEYS = ("llm_model", "llm_api_url", "llm_api_key", "llm_reasoning", "product_mode")
+LLM_SETTINGS_KEYS = (
+    "llm_model", "llm_api_url", "llm_api_key", "llm_reasoning", "product_mode",
+    "reviewer_model", "reviewer_api_url", "reviewer_api_key",
+)
 
 
 WINRE_SETTINGS_KEYS = (
@@ -486,6 +493,21 @@ def _read_llm_key() -> str:
     return ""
 
 
+def _read_reviewer_key() -> str:
+    """Optional independent reviewer API key from env or llm.env (never echoed)."""
+    key = (os.environ.get("REVAI_LLM_REVIEWER_API_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        for line in LLM_ENV_PATH.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("REVAI_LLM_REVIEWER_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return ""
+
+
 def _llm_key_source() -> str:
     """Where the configured key comes from (for the Settings page hint)."""
     if (os.environ.get("REVAI_LLM_API_KEY") or "").strip():
@@ -516,14 +538,16 @@ def load_config() -> dict:
         except Exception:
             pass
     cfg["llm_api_key"] = _read_llm_key()
+    cfg["reviewer_api_key"] = _read_reviewer_key()
     return cfg
 
 
 def save_config(cfg: dict) -> None:
-    """Persist pipeline UI settings — never persists the LLM API key (P0.3)."""
+    """Persist pipeline UI settings — never persists the LLM API keys (P0.3)."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     safe = dict(cfg)
     safe["llm_api_key"] = ""
+    safe["reviewer_api_key"] = ""
     CONFIG_PATH.write_text(json.dumps(safe, indent=2))
 
 
@@ -610,6 +634,15 @@ def get_stage_env(rc: dict | None = None) -> dict[str, str]:
     llm_api_key = _read_llm_key()
     if llm_api_key:
         env["REVAI_LLM_API_KEY"] = llm_api_key
+    rev_model = (cfg.get("reviewer_model") or os.environ.get("REVAI_LLM_REVIEWER_MODEL") or "").strip()
+    rev_url = (cfg.get("reviewer_api_url") or os.environ.get("REVAI_LLM_REVIEWER_API_URL") or "").strip()
+    rev_key = _read_reviewer_key()
+    if rev_model:
+        env["REVAI_LLM_REVIEWER_MODEL"] = rev_model
+    if rev_url:
+        env["REVAI_LLM_REVIEWER_API_URL"] = rev_url
+    if rev_key:
+        env["REVAI_LLM_REVIEWER_API_KEY"] = rev_key
     # Run configuration (budget / retries / timeout scale) — per-run snapshot
     # (default = persisted run_config) becomes env vars so every spawned stage
     # (orchestrator, quick_scan, deep dive) picks them up via v2_lib.run_profile().

@@ -872,6 +872,17 @@ Precision and final audit-blocker release notes for RevAI `v3.0.0`:
 - **IoC & Sigma precision:** `iocs.json` always populates scalar `confidence` (falling back to verdict score), excludes source/header extensions (`.inl`, `.cpp`, `.h`, `.hpp`, `.c`, `.cs`, `.pdb`, `.obj`, `.lib`, `.rc`) and XML schema namespaces (`schemas.microsoft.com`, `www.w3.org`) from `domains`, and drops format-placeholder URLs (`ftp://%s:%s@%s`) and MFC/CRT boilerplate from both YARA and Sigma rules.
 - **Malcat personal-use stderr detection:** `malcat_analyze()` detects `"PERSONAL use only"` on MCP `stderr` as well as stdout/exceptions, sets `license_limited=True`, stops the `fn_decompile` loop early, and lets `payload_decompilation` fall back cleanly to Ghidra or radare2.
 
+## Migration Guide (v3.x -> v4.0.0)
+
+Architectural closeout and Track 1/2 empirical audit overhaul release notes for RevAI `v4.0.0`:
+
+- **Dynamic case-artifact discovery & cross-artifact citation resolution (`entailment.py`):** Non-prose JSON/Markdown artifacts produced under a case directory (e.g., `agentic_recovery/recovered-symbols.json`, `deep_dive/domain-findings.md`, `unpack/*.json`) are discovered automatically instead of relying only on a static allowlist. Real facts genuinely present in a sibling case artifact are classified as non-blocking `relocated-citation` advisories (`relocated_total`/`relocated_items`); fabricated addresses, invented APIs, unverified IOCs, and real contradictions still fail `run_audit` (`rc=1`).
+- **Post-repair unified v3 verdict locking (`section_publisher.py`):** `_enforce_locked_verdict()` runs unconditionally after all repairs, deterministic attachments, and `llm-empty` fallbacks so `REPORT-MASTER-v3.md` and `REPORT-TECHNICAL-v3.md` always carry the identical locked verdict row.
+- **Function recovery stdlib skipping (`agentic_recover_v4.py`):** `REVAI_RECOVERY_SKIP_STDLIB=1` (default) skips already-named Go/runtime boilerplate functions (`source="symbol_table"`, `skipped_reason="stdlib_skipped"`) so recovery focuses compute on user/malware functions. Safe hex/decimal address parsing is unified via `revai/recovery/addr.py`.
+- **Optional independent claim-reviewer model:** Configure `REVAI_LLM_REVIEWER_MODEL`, `REVAI_LLM_REVIEWER_API_URL`, and `REVAI_LLM_REVIEWER_API_KEY` in `/opt/revai/config/llm.env` (and test via Settings -> Independent Reviewer Model or `POST /api/settings/reviewer/test`). Leaving them blank inherits the main LLM (`reviewer_is_independent=false`); configuring a distinct model/endpoint sets `reviewer_is_independent=true`.
+- **Quality & tool wiring overhaul (Track 1/2):** Fixed `file_type.py` false binder detection, dual SQL server teardown, `lief` signature checks, `findcrypt` regex, `speakeasy` 3.x dict-typed fields, `SignatureDB` normalization, `yara_x` rule quarantine during setup, Track 1 card wiring in `quick_scan_v2`/`deep_dive_agentic`, `quick_scan` cache reuse, and `deploy-manifest.json` sync for `extensions/deobfuscation/`.
+- **Known v4.x tuning note:** `SignatureDB` `signature_matches` may remain `0` on Go/Borland binaries where symbol/string conventions differ from the default WinAPI/crypto signature table.
+
 ## More
 
 - Prerequisites: [`PREREQUISITES.md`](PREREQUISITES.md)  

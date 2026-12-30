@@ -15,7 +15,7 @@ Tools/v4-deploy/v4-agentic-recovery-addendum.md:
 
 from __future__ import annotations
 
-__version__ = "3.1.2"
+__version__ = "4.0.0"
 
 from .addr import addr_key, parse_addr
 from .call_graph import CallGraph, build_bottom_up_order
