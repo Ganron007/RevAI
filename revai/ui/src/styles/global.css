@@ -421,10 +421,10 @@ table.dt { width: 100%; border-collapse: collapse; font-size: var(--tx-base); }
 .case-head .actions { margin-left: auto; display: flex; gap: var(--sp-2); }
 
 /* ── Stage timeline ─────────────────────────────────────────────────── */
-.timeline { display: flex; gap: 3px; }
+.timeline { display: flex; flex-wrap: wrap; gap: 4px; }
 .tl-seg {
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 112px;
+  min-width: 108px;
   padding: 8px 10px 7px;
   background: var(--bg-2);
   border: 1px solid var(--line);

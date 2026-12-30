@@ -128,7 +128,7 @@
       <tspan fill="#ffffff" font-weight="800"> | AGENTIC MALWARE RE PIPELINE</tspan>
     </text>
     <text x="0" y="36" text-anchor="middle" font-family="'Segoe UI', -apple-system, sans-serif" font-size="14" font-weight="600" fill="#86efac">
-      v2.0.0 · Modular core/routes/quality · 28 Reverse Engineering Tools · 9-Domain + Decoder Verify · Optional WinRE Companion
+      v4.0.0 · Modular core/routes/quality · 28 Reverse Engineering Tools · 9-Domain + Decoder Verify · Optional Reviewer &amp; WinRE
     </text>
   </g>
 

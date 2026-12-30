@@ -32,8 +32,8 @@ different, and the install/deploy scripts translate between them.
 | `assets/api_index/` | → | `/opt/revai/api_index/` (an existing VM index is preserved unless `REVAI_FORCE_API_INDEX=1`) | `scripts/deploy.sh` |
 | `config/llm.env.template` | → | `/opt/revai/config/llm.env` (user fills) | manual copy |
 | `extensions/cadre-pe-loader/` | → | `/opt/ghidra/Ghidra/Extensions/CADRE/` | `install/setup-remnux.sh` |
-| `extensions/deobfuscation/` | → | `/opt/revai/deobfuscation/` | `install/setup-remnux.sh` |
-| `extensions/cff-deflatten/` | → | `/opt/revai/cff-deflatten/` | `install/setup-remnux.sh` |
+| `extensions/deobfuscation/` | → | `/opt/revai/deobfuscation/` | `scripts/deploy.sh` |
+| `extensions/cff-deflatten/` | → | `/opt/revai/cff-deflatten/` | `scripts/deploy.sh` |
 | upstream downloads (GoReSym, RIFT, FindCrypt) | → | `/opt/goresym/`, `/opt/rift/`, Ghidra `ghidra_scripts/` | `install/setup-remnux.sh` |
 | pipx `angr` | → | `/home/remnux/.local/share/pipx/venvs/angr` | `install/setup-remnux.sh` |
 | idasql (when IDA Pro present) | → | `/usr/local/bin/idasql` + `/opt/ida/plugins/` | `install/setup-remnux.sh` |
@@ -61,7 +61,7 @@ RevAI supports three modes of execution, all using the same tool stack and LLM b
 
 | Mode | Script | Stages | Deep Dive |
 |------|--------|--------|-----------|
-| **Scripted** | `pipeline_single.py` | Fixed order: intake -> quick_scan -> [winre_dynamic] -> deep_dive -> [function_recovery] -> [artifact_gen] -> [behavioural_model] -> yara_gen -> publish v2 -> section v3 -> audit -> [depth_understanding] | LangGraph agentic (always) |
+| **Scripted** | `pipeline_single.py` | Fixed order: intake -> quick_scan -> [winre_dynamic] -> deep_dive -> [function_recovery] -> [artifact_gen] -> [behavioural_model] -> yara_gen -> section_publisher (v3 only) -> audit -> [depth_understanding] | LangGraph agentic (always) |
 | **Agentic** | `stage_orchestrator.py` | Fixed deterministic stage spine by default (`REVAI_AGENTIC_PLANNER=off`, RC-84), or opt-in LLM ReAct planner (`=1`); bounded transient retries; a failed report publisher freezes evidence mutation; HITL before publish if verdicts disagree | LangGraph agentic |
 | **Web Console** | `http://<host>:5000` | User clicks individual stage buttons, or **Run orch** for full agentic | LangGraph agentic |
 

@@ -5,8 +5,11 @@ the benchmark evaluation methodology — the same ideas about agentic tool use,
 applied to our own pipeline so the analysis converges, stays evidence-grounded, and
 never wastes budget.
 
-All four run in both agentic engines (`langgraph`, the default, and `custom`) and
-appear in the deep-dive JSON (`redundant_calls`, `failure_taxonomy`).
+All four run in the sole agentic engine (`langgraph`, since `v2.0.0`) and
+appear in the deep-dive JSON (`redundant_calls`, `failure_taxonomy`). The
+9-domain capability graph writes `deep_dive/domain-findings.md`, and
+`load_skill` calls are deduplicated and excluded from the exploration step
+budget so loading procedures never starves analysis.
 
 ## The four behaviors
 
@@ -26,8 +29,7 @@ budget on exploratory queries, the loop injects convergence warnings:
 - At **≤2 calls remaining**: "prepare your final_answer NOW using the evidence collected."
 
 In the `langgraph` engine these warnings are delivered through the **tool-output channel**
-(a note appended to each tool result, which the model reads on its next turn); in the
-`custom` engine they are injected into the planner prompt at the matching step.
+(a note appended to each tool result, which the model reads on its next turn).
 
 ## 2. Redundant-call detection
 

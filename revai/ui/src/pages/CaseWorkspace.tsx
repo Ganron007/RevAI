@@ -20,6 +20,7 @@ const RAIL = [
 export default function CaseWorkspace() {
   const { sha = '' } = useParams()
   const [sample, setSample] = useState<Sample | null>(null)
+  const [sampleLoaded, setSampleLoaded] = useState(false)
   const [live, setLive] = useState<OrchLive | null>(null)
   const [hitlCount, setHitlCount] = useState(0)
   const [err, setErr] = useState<string | null>(null)
@@ -51,6 +52,7 @@ export default function CaseWorkspace() {
   useEffect(() => {
     if (!sha) return
     setSample(null)
+    setSampleLoaded(false)
     setLive(null)
     setHitlCount(0)
     setErr(null)
@@ -64,7 +66,16 @@ export default function CaseWorkspace() {
       try {
         const [samples, m] = await Promise.all([getSamples(), getModes(sha).catch(() => [] as string[])])
         if (cancelled) return
-        setSample(samples.find((s) => s.sha256 === sha) || null)
+        const found = samples.find((s) => s.sha256 === sha) || null
+        setSample(found)
+        setSampleLoaded(true)
+        if (!found) {
+          setErr(`Case not found: ${sha.slice(0, 12)}`)
+          setModes([])
+          setMode(null)
+          setHitlCount(0)
+          return
+        }
         setModes(m)
         // prefer agentic > scripted > ui > legacy (null)
         let pick: string | null = null
@@ -177,7 +188,7 @@ export default function CaseWorkspace() {
           ))}
         </div>
         <div className="rail-section" style={{ marginTop: 'auto' }}>
-          <NavLink to="/" className="rail-item" data-tip={collapsed ? 'All cases' : undefined}>
+          <NavLink to="/cases" className="rail-item" data-tip={collapsed ? 'All cases' : undefined}>
             <Icon.cases />
             <span className="txt">All cases</span>
           </NavLink>
@@ -191,6 +202,7 @@ export default function CaseWorkspace() {
           live={live}
           hitlCount={hitlCount}
           busy={busy}
+          disabled={sampleLoaded && !sample}
           onRun={() => void onRun()}
           onStop={() => void onStop()}
         />

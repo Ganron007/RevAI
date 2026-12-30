@@ -33,7 +33,7 @@ Confirm all 7 items in [`PREREQUISITES.md`](PREREQUISITES.md) before running set
 
 - System RE packages (radare2, yara, ghidra, python3-*, build tools, common utilities).
 - Python deps from `requirements.txt` (Flask UI, triage wrappers, LangGraph + `langchain-openai` for large mode).
-- **ghidrasql** via `install/install-ghidrasql.sh` (builds [0xeb/libghidra](https://github.com/0xeb/libghidra) + [0xeb/ghidrasql](https://github.com/0xeb/ghidrasql) when Ghidra is present; prefers Ghidra's bundled Gradle wrapper and falls back to a system `gradle` when the wrapper is unavailable — setup installs one via apt regardless).
+- **ghidrasql** via `install/install-ghidrasql.sh` (downloads the matching prebuilt Linux release of [0xeb/ghidrasql](https://github.com/0xeb/ghidrasql) when available, with source-build fallback via [0xeb/libghidra](https://github.com/0xeb/libghidra) using Ghidra's bundled Gradle wrapper).
 - **angr** via `pipx` (deobfuscation / symbolic execution; the wrapper runs it from its pipx venv).
 - Extended static stack: **GoReSym**, **RIFT**, **FindCrypt** — downloaded and installed to their expected paths when absent.
 - Deobfuscation extensions: **z3 MBA verification** and **CFF-deflatten** to `/opt/revai/deobfuscation/` and `/opt/revai/cff-deflatten/` (the latter with its own venv).
@@ -42,7 +42,7 @@ Confirm all 7 items in [`PREREQUISITES.md`](PREREQUISITES.md) before running set
 - **capa-signatures** at `/opt/capa-signatures` (empty by design, so standalone capa does not error on missing signatures).
 - **idasql** CLI + IDA plugin — only when IDA Pro is installed (version-matched 9.2/9.3/9.4 build of v0.0.18.1).
 - **WinRE (optional dynamic companion)** — off by default: `REVAI_WITH_WINRE=1 sudo -E ./install/setup-remnux.sh` clones the public [WinRE](https://github.com/Ganron007/WinRE) repo to `/opt/winre`, creates its venv, scaffolds `.env`, and configures passive `tcpdump` capture on the REMnux VMnet2 interface when WinRE is present. Capture is filtered to the Flare guest IP and requests promiscuous mode; Flare keeps its own route, DNS, FakeNet, and VMnet2 peer access. REMnux forwarding remains disabled. Without WinRE, RevAI stays static-only; reports state that WinRE runtime evidence is unavailable, and the optional setup step warns. See [WinRE Remote](WINRE-REMOTE.md) for the topology and packet-visibility validation.
-- capa-rules + flattened YARA under `/opt/samples/rules/flat/`.
+- capa-rules + flattened YARA under `/opt/samples/rules/flat/` (with `yara_x` compile-time quarantine moving incompatible rules into `/opt/samples/rules/quarantine/`).
 - Lab dirs: `/opt/samples/`, `/opt/scripts/`, `/opt/revai/`.
 
 Every optional step soft-fails with a warning: the pipeline reports honestly and

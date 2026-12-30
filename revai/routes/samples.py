@@ -234,9 +234,9 @@ def _json_path_get(data, expr: str):
     return cur
 
 
-def list_json_artifacts(sha: str) -> list:
-    """JSON files under logs/<sha> suitable for Raw Audit."""
-    base = case_dir(sha)
+def list_json_artifacts(sha: str, mode: str | None = None) -> list:
+    """JSON files under logs/<sha>/<mode> suitable for Raw Audit."""
+    base = case_dir(sha, mode or "ui")
     out = []
     if not base.exists():
         return out
@@ -289,9 +289,9 @@ def get_upload_instructions() -> dict:
     return {
         "dropbox": "/opt/samples/incoming/user-drop",
         "commands": {
-            "windows_powershell": "scp -i $env:USERPROFILE\\.ssh\\remnux-lab-key C:\\path\\to\\sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
-            "windows_cmd": "scp -i %USERPROFILE%\\.ssh\\remnux-lab-key C:\\path\\to\\sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
-            "linux_mac": "scp -i ~/.ssh/remnux-lab-key /path/to/sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
+            "windows_powershell": "scp -i $env:USERPROFILE\\.ssh\\<your-ssh-key> C:\\path\\to\\sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
+            "windows_cmd": "scp -i %USERPROFILE%\\.ssh\\<your-ssh-key> C:\\path\\to\\sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
+            "linux_mac": "scp -i ~/.ssh/<your-ssh-key> /path/to/sample.exe remnux@<remnux-ip>:/opt/samples/incoming/user-drop/",
         },
         "note": "Upload malware via SCP to the dropbox, then click Stage in this UI. No browser upload is supported for safety.",
     }
@@ -323,8 +323,8 @@ def stage_sample(src_path: str, family: str = "unknown") -> dict:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     sha = h.hexdigest()
-    # Initialize progress file
-    prog_dir = case_dir(sha)
+    # Initialize progress file (explicit ui mode — legacy flat dir retired in v2.0.0)
+    prog_dir = case_dir(sha, "ui")
     prog_dir.mkdir(parents=True, exist_ok=True)
     prog_path = prog_dir / "intake-progress.json"
     prog_path.write_text(json.dumps({
@@ -333,12 +333,13 @@ def stage_sample(src_path: str, family: str = "unknown") -> dict:
         "msg": "launching intake_v2.py",
     }))
     # Delegate to intake_v2.py so Ghidra + IDA bootstrap actually runs.
+    intake_env = {**os.environ, "REVAI_RUN_MODE": "ui"}
     try:
         proc = run_process_group(
             ["python3", str(SCRIPTS_DIR / "intake_v2.py"),
              str(src), "--project-name", family_clean],
             timeout=1800, capture_output=True, text=True,
-            cwd="/opt/scripts",
+            cwd="/opt/scripts", env=intake_env,
         )
     except subprocess.TimeoutExpired:
         prog_path.write_text(json.dumps({
@@ -374,7 +375,7 @@ def api_intake_progress(sha):
     sha = require_sha(sha)
     if not sha:
         return jsonify({"error": "invalid sha"}), 400
-    p = case_dir(sha, _mode_from_request()) / "intake-progress.json"
+    p = case_dir(sha, _mode_from_request() or "ui") / "intake-progress.json"
     if not p.exists():
         return jsonify({"stage": "none", "pct": 0, "msg": "no intake started"})
     try:

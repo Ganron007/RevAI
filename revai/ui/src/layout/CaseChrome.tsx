@@ -16,6 +16,7 @@ export default function CaseChrome({
   live,
   hitlCount,
   busy,
+  disabled = false,
   onRun,
   onStop,
 }: {
@@ -24,6 +25,7 @@ export default function CaseChrome({
   live: OrchLive | null
   hitlCount: number
   busy: boolean
+  disabled?: boolean
   onRun: () => void
   onStop: () => void
 }) {
@@ -74,10 +76,10 @@ export default function CaseChrome({
         </Badge>
         {hitlCount > 0 && <Badge tone="warn">HITL {hitlCount}</Badge>}
         <div className="actions">
-          <Button tone="primary" disabled={busy || !!live?.running} onClick={onRun}>
+          <Button tone="primary" disabled={disabled || busy || !!live?.running} onClick={onRun}>
             Run orch
           </Button>
-          <Button tone="danger" disabled={busy || !live?.running} onClick={onStop}>
+          <Button tone="danger" disabled={disabled || busy || !live?.running} onClick={onStop}>
             Stop
           </Button>
         </div>

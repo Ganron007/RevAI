@@ -83,7 +83,7 @@ override rather than a default change.
 - `run-angr-smoke.sh`, `run-cff-solver.sh` — wrapper scripts
 - Tool catalog rows `cff-deflatten` and `z3`
 
-## Setup notes (Remnux .41)
+## Setup notes (REMnux)
 
 ```bash
 sudo apt install -y z3           # Z3 4.8.12 (CLI + python3-z3)

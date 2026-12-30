@@ -150,7 +150,7 @@ def api_reset(sha):
 
     # Remove the per-sample logs directory (stage outputs, reports, stage.logs).
     logs_root = LOGS_DIR.resolve()
-    log_dir = (case_dir(sha)).resolve()
+    log_dir = (case_dir(sha, _mode_from_request() or "ui")).resolve()
     try:
         log_dir.relative_to(logs_root)
     except ValueError:

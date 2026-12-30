@@ -128,7 +128,7 @@ React Console / CLI
             (full = domain-node substrate, 14400s ceiling)
 ```
 
-In `v2.0.0`, the core library, HTTP routes, and quality/repair passes are modularized under `revai/core/`, `revai/routes/`, and `revai/quality/`, deployed via `deploy-manifest.json` with stale-file pruning. Legacy `publish_report_v2.py` is retired (see `docs/OPERATE.md` Migration Guide).
+As of `v4.0.0`, the core library, HTTP routes, and quality/repair passes are modularized under `revai/core/`, `revai/routes/`, and `revai/quality/`, deployed via `deploy-manifest.json` (including `extensions/deobfuscation/` and `extensions/cff-deflatten/`) with stale-file pruning. Legacy `publish_report_v2.py` is retired (see `docs/OPERATE.md` Migration Guide). `v4.0.0` adds dynamic case-artifact discovery with non-blocking `relocated-citation` resolution, post-repair unified v3 verdict locking, Go/runtime stdlib skipping (`REVAI_RECOVERY_SKIP_STDLIB=1`), and an optional independent claim-reviewer model (`REVAI_LLM_REVIEWER_*`, backend + Console UI).
 
 Stages 3, 4.5, 4.6, 4.7, and 7.5 are opt-in and skip themselves when their
 variable is unset, so a static-only run executes `intake` -> `quick_scan` ->
@@ -153,11 +153,11 @@ Distinctive capabilities — the things that set RevAI apart. For the full featu
 | **Published-artifact hygiene** | Published reports mask provider/model names and high-confidence credential formats; cited run evidence retains the original values for authorized review |
 | **Run watchdog** | `scripts/run-watched.sh` streams a run, attributes each anomaly to the stage that emitted it, stops it early on a fatal error, and refuses to quarantine a live case dir |
 | **Depth gate (capability coverage)** | The deep dive must address every capability domain — as evidence or as stated 'not observed' — [`docs/architecture.md`](docs/architecture.md#10-quality-verification-gate-truly_green) |
-| **Claim-level schema & section reports** | Forced `sections` tool schema across `v2` and section-wise `v3` reports (MASTER + TECHNICAL), enforcing resolvable artifact/row citations and claim-entailment verification — [`docs/architecture.md`](docs/architecture.md#9-report-generation--the-explain-dont-dump-contract) |
+| **Claim-level schema & section reports** | Forced `sections` tool schema across section-wise `v3` reports (MASTER + TECHNICAL), enforcing resolvable artifact/row citations, dynamic cross-artifact `relocated-citation`, post-repair unified verdict lock, and claim-entailment verification (with optional independent reviewer model) — [`docs/architecture.md`](docs/architecture.md) |
 | **Publication-quality gates** | Deterministic checks ensuring cross-report consistency, verdict calibration locks, and measured whole-file entropy sanity |
 | **Agentic function recovery** | Opt-in: recovers readable function names and writes them back, with a confidence floor |
 | **Verifiable analysis scripts** | Opt-in: the LLM writes an extraction script, the pipeline runs it sandboxed and re-derives every claimed value from the sample itself |
-| **Tool Stack (28 tools)** | 28 format-aware manifest tools + 27 agent-callable tools — [`docs/tool-stack.md`](docs/tool-stack.md) |
+| **Tool Stack (28 tools)** | 28 format-aware manifest tools + 27 agent-callable tools (`16` bound to LangGraph) + `6` RE skills — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Offline API grounding** | A local Windows-API index the agent queries instead of recalling what an API does — [`docs/tool-stack.md`](docs/tool-stack.md) |
 | **Dynamic runtime corroboration** | FlareVM detonation ingesting sample PID, process tree, attributed API calls, Frida hooks, and network captures into deep dive and reports — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |
 | **Snapshot gate assurance** | `enforce`-mode snapshot gate with FlareVM clean marker verification and attestation preserves VM containment across runs — [`docs/WINRE-REMOTE.md`](docs/WINRE-REMOTE.md) |

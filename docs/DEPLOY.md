@@ -26,6 +26,10 @@ RevAI deploys to a single REMnux VM. The `revai/` package is copied to `/opt/scr
    # agentic final judge only.
    REVAI_LLM_PLANNER_MODEL=<tool-loop-model>
    REVAI_LLM_VERDICT_MODEL=<judgment-model>
+   # Optional independent claim-reviewer role (blank inherits main model).
+   # REVAI_LLM_REVIEWER_MODEL=<reviewer-model>
+   # REVAI_LLM_REVIEWER_API_URL=<reviewer-base-url>
+   # REVAI_LLM_REVIEWER_API_KEY=<REDACTED_REVIEWER_KEY>
    ```
    Depending on your configured provider, `REVAI_LLM_REASONING` selects either
    a toggle (`enabled`/`disabled`) or an effort level (`low`/`medium`/`high`).
@@ -42,7 +46,7 @@ See [`CONFIGURE.md`](CONFIGURE.md) for the full variable reference.
 ```
 
 This command:
-- Syncs all runtime modules (`revai/core/`, `revai/routes/`, `revai/quality/`, `skills/`, `prompts/`, `recovery/`, `signatures/`), `tests/`, `docs/`, and operator tools to `/opt/scripts/` using **`deploy-manifest.json`**, writes `/opt/scripts/.deploy-receipt.json`, and **prunes stale files** left over from prior deploys.
+- Syncs all runtime modules (`revai/core/`, `revai/routes/`, `revai/quality/`, `skills/`, `prompts/`, `recovery/`, `signatures/`), `extensions/deobfuscation/` → `/opt/revai/deobfuscation/`, `extensions/cff-deflatten/` → `/opt/revai/cff-deflatten/`, `tests/`, `docs/`, and operator tools to `/opt/scripts/` using **`deploy-manifest.json`**, writes `/opt/scripts/.deploy-receipt.json`, and **prunes stale files** left over from prior deploys.
 - Builds the React Console UI via npm (`revai/ui`) and deploys it to `/opt/scripts/ui/`.
 - Ships every `tests/*.py` and test helper (`_layout.py`, `conftest.py`) to `/opt/scripts/tests/`.
 - Ships `docs/` to `/opt/scripts/docs/`, so the VM runs the same documentation checks the repo does.

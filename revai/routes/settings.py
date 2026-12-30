@@ -173,7 +173,7 @@ def api_settings_reviewer_test():
     cfg = load_config()
     model = (cfg.get("reviewer_model") or os.environ.get("REVAI_LLM_REVIEWER_MODEL") or cfg.get("llm_model") or os.environ.get("REVAI_LLM_MODEL") or "").strip()
     url = (cfg.get("reviewer_api_url") or os.environ.get("REVAI_LLM_REVIEWER_API_URL") or cfg.get("llm_api_url") or os.environ.get("REVAI_LLM_API_URL") or "").strip()
-    key = (_read_reviewer_key() or cfg.get("reviewer_api_key") or "").strip()
+    key = (_read_reviewer_key() or _read_llm_key() or "").strip()
     if not model or not url or not key:
         return jsonify({"ok": False, "error": "reviewer model, API URL, or API key not configured"}), 400
     try:

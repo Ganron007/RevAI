@@ -236,7 +236,7 @@ function QualityBar({ live }: { live: OrchLive | null }) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 export default function OrchCommandCenter() {
-  const { sha, live, refreshLive, mode: runMode } = useCase()
+  const { sha, sample, live, refreshLive, mode: runMode } = useCase()
   const [, setTrace] = useState<Record<string, unknown> | null>(null)
   const [jumpStage, setJumpStage] = useState<string | null>(null)
   const [winreBusy, setWinreBusy] = useState(false)
@@ -408,15 +408,14 @@ export default function OrchCommandCenter() {
           <Button
             size="sm"
             tone="ghost"
-            disabled={!sha || winreBusy}
+            disabled={!sha || !sample || winreBusy}
             onClick={() => void runWinreDetonation()}
             title="Run the optional WinRE detonation on the configured FlareVM (Settings → Dynamic analysis)"
           >
             {winreBusy ? 'winre…' : 'Run WinRE'}
           </Button>
           <Link
-            to="../../steering"
-            relative="path"
+            to={`/cases/${sha}/steering`}
             style={{ marginLeft: 'var(--sp-2)', marginRight: 'var(--sp-2)', fontSize: 'var(--tx-xs)' }}
             title="Open L2 mid-run steering directives and L3 steering history"
           >

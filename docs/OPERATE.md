@@ -882,6 +882,7 @@ Architectural closeout and Track 1/2 empirical audit overhaul release notes for 
 - **Optional independent claim-reviewer model:** Configure `REVAI_LLM_REVIEWER_MODEL`, `REVAI_LLM_REVIEWER_API_URL`, and `REVAI_LLM_REVIEWER_API_KEY` in `/opt/revai/config/llm.env` (and test via Settings -> Independent Reviewer Model or `POST /api/settings/reviewer/test`). Leaving them blank inherits the main LLM (`reviewer_is_independent=false`); configuring a distinct model/endpoint sets `reviewer_is_independent=true`.
 - **Quality & tool wiring overhaul (Track 1/2):** Fixed `file_type.py` false binder detection, dual SQL server teardown, `lief` signature checks, `findcrypt` regex, `speakeasy` 3.x dict-typed fields, `SignatureDB` normalization, `yara_x` rule quarantine during setup, Track 1 card wiring in `quick_scan_v2`/`deep_dive_agentic`, `quick_scan` cache reuse, and `deploy-manifest.json` sync for `extensions/deobfuscation/`.
 - **Known v4.x tuning note:** `SignatureDB` `signature_matches` may remain `0` on Go/Borland binaries where symbol/string conventions differ from the default WinAPI/crypto signature table.
+- **v4.0.0 observability & artifacts:** `depth-status.json` (depth stage status/profile, surfaced in `run-watched.sh` as `run_depth rc=0 status=... profile=...` and in the Console quality-gate bar), `deep_dive/domain-findings.md` (9-domain graph findings), `publish/claim-entailment.json` (`relocated_total` / `relocated_items` for sibling-artifact matches, `reviewer_is_independent` / `reviewer_model`).
 
 ## More
 

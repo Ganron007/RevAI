@@ -82,8 +82,6 @@ additionally enables the post-scan LLM-claim sweep.
 
 ## Cross-references
 
-- v3 plan: `Tools/v3-deploy/v3-plan.md` §6, §13.1
-- v2 deep-dive: `Tools/v2-deploy/deep_dive_v2.py`
-- v2 cff detector: `Tools/v2-deploy/cff_detect.py` (heuristic; v3 wires Z3 into it)
-- CFF deflatten PoC: `Tools/v3-deploy/cff-deflatten/`
-- Z3 + angr + PyGhidra smoke tests: see SESSION 2026-07-01c
+- Deep dive integration: `revai/deep_dive_agentic.py`
+- CFF deflatten extension: `extensions/cff-deflatten/` (deployed to `/opt/revai/cff-deflatten/`)
+- Deobfuscation helpers: `extensions/deobfuscation/` (deployed to `/opt/revai/deobfuscation/` via `deploy-manifest.json`)

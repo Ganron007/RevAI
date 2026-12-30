@@ -233,7 +233,7 @@ address) as warnings when WinRE is absent — a static-only install always passe
 | SSH probe fails | `ssh -i <key> -p <port> <user>@<flare-host> echo ok` from the RevAI host; the Windows VM's OpenSSH server must be running |
 | Detonation ran but WinRE logs `dynamic=not-run` / `no fresh META from this run` | clock skew: the analysis host and the Windows VM must agree on time. Check `timedatectl` on the RevAI host and enable NTP (`sudo timedatectl set-ntp true`). A skewed control-plane clock fails WinRE's freshness check; the pack is still ingested by RevAI and the corroboration block still renders |
 | `no dumps captured`, no unpack artifact | pe-sieve had nothing to dump (sample exited early or unpacked nothing) — expected for small samples; the run is still valid evidence, reported honestly |
-| Reports unchanged after a detonation | corroboration is presence-gated: re-run publish + section for the case with the same mode (`REVAI_RUN_MODE=<mode> python3 publish_report_v2.py <sha> --template full`, then `section_publisher.py <sha>`) |
+| Reports unchanged after a detonation | corroboration is presence-gated: re-run section publish for the case with the same mode (`REVAI_RUN_MODE=<mode> python3 section_publisher.py <sha>`) — WinRE packs under `/opt/winre/logs` and `/opt/winre/config/lab.env` are auto-loaded (`winre-revai-leads/v2`; current RevAI pin `REVAI_WINRE_REF=v3.1.2`) |
 
 ## Reporting integration (RevAI side)
 

@@ -2,7 +2,7 @@
 
 The standard-mode deep dive runs **28 tools automatically** via `TOOL_MANIFEST`,
 plus **27 agent-callable tools** in the deep-dive `ToolRegistry`. The agentic deep
-dive binds the 15-tool LangGraph graph over that registry and runs the rest
+dive binds the **16-tool** LangGraph graph over that registry and runs the rest
 through the deterministic checklist. All tools are format-aware — each runs only
 when it applies to the sample's file type.
 
