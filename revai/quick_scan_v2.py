@@ -300,6 +300,7 @@ def build_prompt(session, ghidra_ev, ida_ev, capa, yara, floss, malcat,
         sha=sha,
         persist=True,
         sample_format=str(pack_tools.get("_format") or ""),
+        only_supplied_missing=True,
     )
     p.append(tool_pack)
     p.append("")
@@ -926,8 +927,13 @@ def main():
     _ftype = ""
     if isinstance(malcat, dict):
         _ftype = str((malcat.get("file_summary") or {}).get("type") or "")
-    _executable = (bool(re.search(r"pe32|pe32\+|elf|mach-?o|msil|dotnet",
-                                  _ftype, re.I)) if _ftype else None)
+    if _ftype:
+        _executable = bool(
+            re.search(r"\bpe\b|pe32|pe32\+|elf|mach-?o|msil|dotnet", _ftype, re.I)
+            or fmt in ("pe", "elf", "macho", "dotnet")
+        )
+    else:
+        _executable = True if fmt in ("pe", "elf", "macho", "dotnet") else None
     if llm_ok:
         llm_verdict = calibrate_verdict(llm_verdict, _ev_text,
                                         executable=_executable)

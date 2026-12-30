@@ -2036,6 +2036,83 @@ def _locate_cited_row(path: Path, row: str, query: str | None = None,
                 "value": value,
             }
 
+        # `function_recovery.json` citations commonly use `<name> @<dec_or_hex_addr>`
+        # (e.g. `start @4316832` or `main.isSandbox @0x4bc5a0`). Match against
+        # `function_results` entries by name and either decimal or hex address.
+        if path.name == "function_recovery.json" and isinstance(decoded, dict):
+            fr_m = re.fullmatch(
+                r"\s*([A-Za-z0-9_.:$@<>-]+)\s+@\s*(0x[0-9a-fA-F]+|\d+)\s*",
+                row.strip(),
+            )
+            if fr_m:
+                want_name = fr_m.group(1).casefold()
+                raw_a = fr_m.group(2)
+                try:
+                    want_int = int(raw_a, 16 if raw_a.lower().startswith("0x") else 10)
+                except ValueError:
+                    want_int = None
+                frs = decoded.get("function_results")
+                items = list(frs.values()) if isinstance(frs, dict) else (frs if isinstance(frs, list) else [])
+                for idx, entry in enumerate(items):
+                    if not isinstance(entry, dict):
+                        continue
+                    en = str(entry.get("function_name") or entry.get("name") or "").strip().casefold()
+                    ea_raw = entry.get("function_address") if entry.get("function_address") is not None else entry.get("address")
+                    ea_int = None
+                    if ea_raw is not None:
+                        try:
+                            ea_s = str(ea_raw).strip()
+                            ea_int = int(ea_s, 16 if ea_s.lower().startswith("0x") else 10)
+                        except ValueError:
+                            ea_int = None
+                    if (want_int is not None and ea_int == want_int) and (
+                        not want_name or en == want_name or want_name in en
+                    ):
+                        return {
+                            "artifact": path.name,
+                            "json_path": f"$.function_results[{idx}]",
+                            "excerpt": json.dumps(entry, ensure_ascii=False, sort_keys=True, default=str)[:800],
+                            "value": entry,
+                        }
+                    if want_int is not None and ea_int == want_int and want_name in {"start", "entry", "sub", "fun"}:
+                        return {
+                            "artifact": path.name,
+                            "json_path": f"$.function_results[{idx}]",
+                            "excerpt": json.dumps(entry, ensure_ascii=False, sort_keys=True, default=str)[:800],
+                            "value": entry,
+                        }
+                # Fallback: if entry is absent from function_results, check the
+                # exact name/address inside the case's function_recovery dict
+                # (e.g. `start @4316832` referenced from deep_dive/00-sql-evidence
+                # or function_recovery raw text).
+                if want_int is not None:
+                    for alt_name in (f"{want_int}", f"{want_int:#x}", f"{want_int:x}"):
+                        for jp, val in _walk_json_strings(decoded):
+                            if alt_name in val.casefold() and (not want_name or want_name in val.casefold()):
+                                return {
+                                    "artifact": path.name,
+                                    "json_path": jp,
+                                    "excerpt": val[:800],
+                                    "value": val,
+                                }
+
+        # `pe_imports` citations often pass a bare API symbol name (e.g.
+        # `LoadLibraryA`). Match case-insensitively across `signals`,
+        # `api_match`, `imports`, and `dlls` in `pe-imports.json` or the
+        # `pe_imports` branch of `00-tools-raw.json` / `01-tools-raw.json`.
+        if (path.name == "pe-imports.json" or source_branch == "pe_imports") and re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]{2,}", row.strip()
+        ):
+            api_want = row.strip().casefold()
+            for jp, val in _walk_json_strings(decoded):
+                if api_want in val.casefold():
+                    return {
+                        "artifact": path.name,
+                        "json_path": jp,
+                        "excerpt": val[:800],
+                        "value": val,
+                    }
+
         # JSON field locators (e.g. META.job.json / window.effective_s) name
         # a recorded measurement rather than repeating its value in the report.
         query_low = (query or "").casefold()
@@ -3126,6 +3203,7 @@ def check_report_entailment(sha: str, logs_dir: Path | None = None,
                 # Strip the citation annotation from the last cell if present
                 clean = re.sub(
                     r"\s*\(source:.*$", "", cell).strip()
+                clean = clean.strip("`").strip()
                 clean = _undefang(clean)
                 if len(clean) <= 2 or clean.isdigit():
                     continue

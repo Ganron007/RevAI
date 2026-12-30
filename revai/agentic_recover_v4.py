@@ -128,7 +128,23 @@ def _render_value(val: Any) -> str:
 
 
 def _addr_key(addr: Any) -> str:
-    return str(int(addr)) if addr is not None else ""
+    if addr is None:
+        return ""
+    if isinstance(addr, str):
+        s = addr.strip()
+        if not s:
+            return ""
+        try:
+            return str(int(s, 0))
+        except ValueError:
+            try:
+                return str(int(s, 16))
+            except ValueError:
+                return s
+    try:
+        return str(int(addr))
+    except (TypeError, ValueError):
+        return str(addr)
 
 
 # High-value import APIs: breakpoints on high-value Windows API calls that
@@ -456,6 +472,40 @@ def load_metrics(client, session_id: str) -> dict[str, dict]:
     return {_addr_key(r["func_addr"]): r for r in rows}
 
 
+def load_sig_context(client, session_id: str) -> dict[str, dict]:
+    """Populate per-function imports/strings for SignatureDB matching (fail-open)."""
+    ctx_map: dict[str, dict] = {}
+    try:
+        edge_rows = client.ghidra_query(
+            session_id,
+            "SELECT src_func_addr, dst_func_name FROM callgraph_edges "
+            "WHERE dst_func_name IS NOT NULL AND dst_func_name != ''",
+            max_rows=100000,
+        ).get("rows", [])
+        for r in edge_rows:
+            src = _addr_key(r.get("src_func_addr"))
+            dst = str(r.get("dst_func_name") or "").strip()
+            if src and dst and not dst.startswith(("FUN_", "func_")):
+                ctx_map.setdefault(src, {"imports": [], "strings": [], "constants": []})["imports"].append(dst)
+    except Exception:
+        pass
+    try:
+        sr_rows = client.ghidra_query(
+            session_id,
+            "SELECT sr.func_addr, s.content FROM string_refs sr "
+            "JOIN strings s ON s.addr = sr.str_addr",
+            max_rows=50000,
+        ).get("rows", [])
+        for r in sr_rows:
+            src = _addr_key(r.get("func_addr"))
+            content = str(r.get("content") or "").strip()
+            if src and content:
+                ctx_map.setdefault(src, {"imports": [], "strings": [], "constants": []})["strings"].append(content[:120])
+    except Exception:
+        pass
+    return ctx_map
+
+
 def load_call_edges(client, session_id: str) -> list[dict]:
     return client.ghidra_query(
         session_id,
@@ -577,7 +627,13 @@ def benign_recovery_cap(case_root: Path | None, max_funcs: int) -> tuple[int, st
     cap = max(1, _env_int("REVAI_BENIGN_RECOVERY_CAP", "BENIGN_RECOVERY_CAP", DEFAULT_BENIGN_RECOVERY_CAP))
     if case_root is None or max_funcs <= cap:
         return max_funcs, None
+    _benign_family_markers = (
+        "gnu coreutils", "gnu/coreutils", "coreutils utility",
+        "ls-like filesystem listing", "windows inbox", "microsoft signed",
+        "clean control", "benign gnu",
+    )
     verdict_label = ""
+    family_guess = ""
     malicious_domains = 0
     for rel in ("deep_dive/agentic_deep_dive.json", "verdict.json"):
         p = case_root / rel
@@ -591,6 +647,8 @@ def benign_recovery_cap(case_root: Path | None, max_funcs: int) -> tuple[int, st
             continue
         if not verdict_label:
             verdict_label = str(d.get("verdict") or "").strip().lower()
+        if not family_guess:
+            family_guess = str(d.get("family_guess") or "").strip().lower()
         if rel.endswith("agentic_deep_dive.json"):
             for h in (d.get("history") or []):
                 if not isinstance(h, dict) or not str(h.get("tool") or "").startswith("domain:"):
@@ -600,16 +658,24 @@ def benign_recovery_cap(case_root: Path | None, max_funcs: int) -> tuple[int, st
                 if "malicious" in ans and "not malicious" not in ans and "no malicious" not in ans:
                     malicious_domains += 1
     art_not_app = False
-    ag_path = case_root / "artifact_gen" / "artifact-gen.json"
-    if ag_path.is_file():
-        try:
-            ag = json.loads(ag_path.read_text(encoding="utf-8", errors="replace"))
-            art_not_app = bool(isinstance(ag, dict) and ag.get("not_applicable"))
-        except Exception:
-            pass
+    for ag_rel in ("artifact_gen/artifact-gen.json", "artifact_gen/artifact_gen.json", "artifact_gen.json"):
+        ag_path = case_root / ag_rel
+        if ag_path.is_file():
+            try:
+                ag = json.loads(ag_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(ag, dict) and (
+                    ag.get("not_applicable") is True
+                    or str(ag.get("status") or "").strip().lower() == "not_applicable"
+                ):
+                    art_not_app = True
+                    break
+            except Exception:
+                pass
     is_benign = verdict_label in ("benign", "clean", "legitimate", "likely_legitimate")
-    if (is_benign and malicious_domains == 0) or (art_not_app and is_benign):
-        return min(max_funcs, cap), f"benign_control_cap:{verdict_label}:{cap}"
+    family_benign = any(m in family_guess for m in _benign_family_markers)
+    if malicious_domains == 0 and verdict_label != "malicious" and (is_benign or art_not_app or family_benign):
+        tag = verdict_label or ("not_applicable" if art_not_app else "benign_family")
+        return min(max_funcs, cap), f"benign_control_cap:{tag}:{cap}"
     return max_funcs, None
 
 
@@ -751,8 +817,12 @@ def prepare_unpacked_recovery_session(sha: str, payload_path: str) -> dict | Non
         return None
 
 
-def triage_functions(funcs: list[dict], metrics: dict[str, dict],
-                     sig_db: SignatureDB) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
+def triage_functions(
+    funcs: list[dict],
+    metrics: dict[str, dict],
+    sig_db: SignatureDB,
+    sig_context: dict[str, dict] | None = None,
+) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     """Classify functions, match signatures, return (to_analyze, signatures, contexts).
 
     to_analyze: functions that still need LLM analysis.
@@ -762,18 +832,20 @@ def triage_functions(funcs: list[dict], metrics: dict[str, dict],
     to_analyze: list[dict] = []
     signatures: dict[str, dict] = {}
     contexts: dict[str, dict] = {}
+    sig_context = sig_context or {}
 
     for f in funcs:
         addr = _addr_key(f["address"])
         m = metrics.get(addr, {})
+        sc = sig_context.get(addr) or {}
         ctx = {
             "size": int(f.get("size") or 0),
             "cyclomatic_complexity": int(m.get("cyclomatic_complexity") or 0),
             "call_in_count": int(m.get("call_in_count") or 0),
             "call_out_count": int(m.get("call_out_count") or 0),
-            "strings": [],
-            "imports": [],
-            "constants": [],
+            "strings": list(sc.get("strings") or []),
+            "imports": list(sc.get("imports") or []),
+            "constants": list(sc.get("constants") or []),
         }
         contexts[addr] = ctx
 
@@ -1055,8 +1127,11 @@ def main():
             })
 
         metrics = load_metrics(client, session_id)
+        sig_context = load_sig_context(client, session_id)
         sig_db = SignatureDB(threshold=_env_float("REVAI_AGENTIC_RECOVERY_SIG_THRESHOLD", "AGENTIC_RECOVERY_SIG_THRESHOLD", 0.80))
-        to_analyze, signatures, contexts = triage_functions(all_funcs, metrics, sig_db)
+        to_analyze, signatures, contexts = triage_functions(
+            all_funcs, metrics, sig_db, sig_context=sig_context
+        )
 
         triage_report = {
             "total_functions": total_funcs,

@@ -418,8 +418,9 @@ def collect_verified_decoded_payload(
 
 
 _BENIGN_FAMILY_MARKERS = (
-    "gnu coreutils", "coreutils utility", "ls-like filesystem listing",
-    "windows inbox", "microsoft signed", "clean control",
+    "gnu coreutils", "gnu/coreutils", "benign gnu", "coreutils utility",
+    "ls-like filesystem listing", "windows inbox", "microsoft signed",
+    "clean control",
 )
 
 
@@ -438,6 +439,7 @@ def _is_benign_control(
             return True
         if case_path is not None:
             for cand in (
+                case_path / "artifact_gen" / "artifact-gen.json",
                 case_path / "artifact_gen" / "artifact_gen.json",
                 case_path / "artifact_gen.json",
             ):

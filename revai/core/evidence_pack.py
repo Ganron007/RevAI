@@ -2755,16 +2755,21 @@ def _signal_hits(text: str, signals, limit: int = 50) -> list[str]:
             if _NEGATION_RE.search(window):
                 continue
             # FORWARD: the deep dive writes its capability summary as
-            # "Persistence: not observed - no registry Run-key mutations", i.e.
-            # the label FIRST and the negation AFTER it. A backward-only guard
-            # reads that as an intent signal and keeps `malicious` standing on
-            # packer-only evidence (ghyte.exe, 2026-10-10).
-            #
-            # Deliberately narrow: the negation must appear within a short
-            # window AND before any sentence/clause boundary, so "persistence
-            # was observed via a run key" is still an intent signal.
+            # "Persistence: not observed - no registry Run-key mutations" or
+            # "Persistence mechanisms (Run/RunOnce, services, tasks, Startup): not observed".
+            # Guard a short direct window AND a colon-terminated label up to 110 chars
+            # within the same sentence/clause so routine negation headings never fire.
             fwd = t[m.end():m.end() + 30]
             if _NEGATION_RE.search(fwd.split(".")[0].split(";")[0]):
+                continue
+            fwd_clause = t[m.end():m.end() + 110].split(".")[0].split(";")[0]
+            if ":" in fwd_clause and re.search(
+                r":\s*(?:not observed|none|no\b|absent|not present|not found|not detected)",
+                fwd_clause,
+            ):
+                continue
+            # Also skip domain-graph `"tool": "domain:<name>"` labels.
+            if m.start() >= 7 and t[m.start() - 7:m.start()] == "domain:":
                 continue
             start = m.start()
             while start > 0 and not t[start - 1].isspace():
@@ -2935,7 +2940,31 @@ def calibrate_verdict(verdict: dict, evidence_text: str, *,
     # FLOOR: benign/legitimate claimed but behavioral-intent evidence exists
     if label == "benign" and executable is not False:
         hits = _signal_hits(text, _BEHAVIORAL_INTENT_SIGNALS)
-        if not hits:
+        # Routine OS / GNU coreutils capa capabilities (file listing, user/passwd
+        # lookup, process exit, stat, write) must not force a clean utility to
+        # suspicious when only low-specificity prose/role words matched and no
+        # concrete malicious/injection/C2/credential/persistence rule fired.
+        _routine_os_only = bool(
+            re.search(
+                r"\b(?:gnu\s+coreutils|gnu/coreutils|coreutils\s+utility|"
+                r"enumerate\s+files\s+on\s+linux|get\s+password\s+database\s+entry|"
+                r"standard\s+hardened\s+distro\s+build)\b",
+                text,
+            )
+            and not _signal_hits(
+                text,
+                (
+                    "win_token", "escalate_priv", "screenshot", "win_registry",
+                    "anti_dbg", "adjusttokenprivileges", "process injection",
+                    "create remote thread", "createremotethread", "writeprocessmemory",
+                    "virtualallocex", "setthreadcontext", "keylogg", "keylog",
+                    "ransomware", "cryptolocker", "password dump", "token theft",
+                    "disable defender", "disable av", "patch amsi", "lsass",
+                    "sam dump", "ntds", "data exfiltration", "command and control",
+                ),
+            )
+        )
+        if not hits or _routine_os_only:
             return verdict
         out = dict(verdict)
         out["verdict"] = "suspicious"

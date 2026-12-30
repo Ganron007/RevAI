@@ -1690,13 +1690,15 @@ not found instead of recalling an answer.
         flush=True,
     )
 
+    _flat_unpack_ctx = _unpacked_image_context(findings)
     final_answer = None
     agent_input = {
         "messages": [
             HumanMessage(
                 content=(
                     f"Analyze sample {sha}. SQL seed status sql_ok={sql_ok}. "
-                    "Run at least one useful SQL or decompile query if needed, "
+                    + (f"\n\n{_flat_unpack_ctx}\n" if _flat_unpack_ctx else "")
+                    + "Run at least one useful SQL or decompile query if needed, "
                     "then produce the final flat JSON verdict."
                 )
             )
@@ -1750,7 +1752,8 @@ not found instead of recalling an answer.
             "Produce a flat JSON object with keys verdict, confidence, summary, key_evidence. "
             "No markdown, no nested final_answer.\n\n"
             f"checklist_ok={checklist_ok} sql_ok={sql_ok}\n"
-            f"findings:\n{_truncate(json.dumps(findings, default=str), 6000)}\n"
+            + (f"\n{_flat_unpack_ctx}\n" if _flat_unpack_ctx else "")
+            + f"findings:\n{_truncate(json.dumps(findings, default=str), 6000)}\n"
         )
         try:
             resp = llm_judge(prompt, model=verdict_model)

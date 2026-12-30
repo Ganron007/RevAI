@@ -3595,6 +3595,7 @@ def package_stage_evidence(
     sha: str = "",
     persist: bool = True,
     sample_format: str = "",
+    only_supplied_missing: bool = False,
 ) -> str:
     """Ranked stage-tagged tool evidence pack (no KB passages).
 
@@ -3618,6 +3619,8 @@ def package_stage_evidence(
         if tool in tools:
             asm.add(tool, tools.get(tool))
         else:
+            if only_supplied_missing:
+                continue
             manifest_key = "r2_decomp" if tool == "r2" else tool
             if _fmt_applies is not None and not _fmt_applies(manifest_key, fmt):
                 continue

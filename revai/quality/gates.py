@@ -1201,7 +1201,37 @@ def _dynamic_absence_claim(md: str, dyn_status: dict) -> str | None:
         dynamic_claim_text = _DYN_META_AFFIRMATION_RE.sub("", dynamic_claim_text)
         dynamic_claim_text = _DYN_INNER_PAYLOAD_GAP_RE.sub("", dynamic_claim_text)
         dynamic_claim_text = _DYN_NEGATED_NEGATION_RE.sub("", dynamic_claim_text)
+        _only_emulation = (
+            emulation_ran
+            and not winre_ran
+            and not frida_ran
+            and not pcap_present
+        )
+        _denies_emulation = bool(
+            re.search(
+                r"\bno\s+(?:revai\s+|static\s+|cpu\s+)?(?:emulation|speakeasy|oracle)\b"
+                r"|\b(?:emulation|speakeasy|oracle)\b.{0,30}\b(?:was\s+not|were\s+not|did\s+not|never|unavailable)\b",
+                prose_sentence,
+                re.IGNORECASE,
+            )
+        )
+        if emulation_ran and _denies_emulation:
+            return sentence.strip()[:180]
         if _DYN_NEGATION_RE.search(dynamic_claim_text):
+            # When NO live dynamic detonation/tracing/capture ran (only static
+            # CPU emulation `emulation_ran=True`), a truthful statement that
+            # "no (live) dynamic execution/detonation was available/performed"
+            # is accurate as long as the sentence does not deny emulation too.
+            # Broad "no dynamic analysis was performed" denials remain flagged.
+            _mentions_dynamic_exec = bool(
+                re.search(
+                    r"\bno\s+(?:live\s+)?dynamic\s+(?:execution|detonation)\b",
+                    prose_sentence,
+                    re.IGNORECASE,
+                )
+            )
+            if _only_emulation and _mentions_dynamic_exec and not _denies_emulation:
+                continue
             return sentence.strip()[:180]
         if (frida_ran and not static_probe_scoped_frida_absence
                 and _DYN_FRIDA_NEGATION_RE.search(prose_sentence)):
